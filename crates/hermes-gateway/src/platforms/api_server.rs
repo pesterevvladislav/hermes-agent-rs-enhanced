@@ -5,18 +5,22 @@
 //! interact with the Hermes Agent gateway.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, Notify, RwLock};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use hermes_core::errors::GatewayError;
 use hermes_core::traits::{ParseMode, PlatformAdapter};
+use hermes_core::Message;
 
+use super::http_request::{read_request, respond};
 use crate::adapter::BasePlatformAdapter;
+use crate::gateway::Gateway;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -32,8 +36,9 @@ pub struct ApiServerConfig {
     pub auth_token: Option<String>,
 }
 
+/// Loopback unless the configuration names another address.
 fn default_host() -> String {
-    "0.0.0.0".to_string()
+    "127.0.0.1".to_string()
 }
 fn default_port() -> u16 {
     8090
@@ -149,9 +154,16 @@ pub struct ApiServerAdapter {
     stop_signal: Arc<Notify>,
     shutdown_tx: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     mailbox: Arc<RwLock<ResponseMailbox>>,
+    gateway: Weak<Gateway>,
 }
 
 impl ApiServerAdapter {
+    /// The gateway whose message handler answers the requests.
+    pub fn with_gateway(mut self, gateway: Weak<Gateway>) -> Self {
+        self.gateway = gateway;
+        self
+    }
+
     pub fn new(config: ApiServerConfig) -> Self {
         let token = config.auth_token.clone().unwrap_or_default();
         let base = BasePlatformAdapter::new(if token.is_empty() {
@@ -165,6 +177,7 @@ impl ApiServerAdapter {
             stop_signal: Arc::new(Notify::new()),
             shutdown_tx: RwLock::new(None),
             mailbox: Arc::new(RwLock::new(ResponseMailbox::default())),
+            gateway: Weak::new(),
         }
     }
 
@@ -241,35 +254,32 @@ impl ApiServerAdapter {
 #[async_trait]
 impl PlatformAdapter for ApiServerAdapter {
     async fn start(&self) -> Result<(), GatewayError> {
+        let auth_token = self.config.auth_token.clone().unwrap_or_default();
+        if auth_token.trim().is_empty() {
+            return Err(GatewayError::Auth(
+                "api_server needs an `auth_token`: every request must carry it".into(),
+            ));
+        }
         info!(
             "API server adapter starting on {}:{}",
             self.config.host, self.config.port
         );
+        // Bound here, so a taken port fails the start.
+        let listener = tokio::net::TcpListener::bind((self.config.host.as_str(), self.config.port))
+            .await
+            .map_err(|e| {
+                GatewayError::ConnectionFailed(format!(
+                    "api_server cannot listen on {}:{}: {e}",
+                    self.config.host, self.config.port
+                ))
+            })?;
 
-        let addr: SocketAddr = format!("{}:{}", self.config.host, self.config.port)
-            .parse()
-            .map_err(|e| GatewayError::ConnectionFailed(format!("Invalid address: {e}")))?;
-
-        let mailbox = self.mailbox.clone();
-        let auth_token = self.config.auth_token.clone();
+        let gateway = self.gateway.clone();
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         *self.shutdown_tx.write().await = Some(shutdown_tx);
 
         tokio::spawn(async move {
-            let mailbox = mailbox;
-            let auth_token = auth_token;
-
-            let listener = match tokio::net::TcpListener::bind(addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    error!("API server failed to bind: {e}");
-                    return;
-                }
-            };
-
-            info!("API server listening on {addr}");
-
             let mut shutdown_rx = shutdown_rx;
 
             loop {
@@ -277,10 +287,10 @@ impl PlatformAdapter for ApiServerAdapter {
                     accept = listener.accept() => {
                         match accept {
                             Ok((stream, peer)) => {
-                                let mailbox = mailbox.clone();
+                                let gateway = gateway.clone();
                                 let auth_token = auth_token.clone();
                                 tokio::spawn(async move {
-                                    if let Err(e) = handle_connection(stream, peer, mailbox, auth_token).await {
+                                    if let Err(e) = handle_connection(stream, gateway, &auth_token).await {
                                         debug!("API connection error from {peer}: {e}");
                                     }
                                 });
@@ -362,148 +372,98 @@ impl PlatformAdapter for ApiServerAdapter {
 // Connection handler (minimal HTTP/1.1 without axum dep for compilation)
 // ---------------------------------------------------------------------------
 
+fn error_body(message: &str, kind: &str, status: &str) -> serde_json::Value {
+    let code = status.split_whitespace().next().unwrap_or_default();
+    serde_json::json!({"error":{"message":message,"type":kind,"code":code}})
+}
+
 async fn handle_connection(
     stream: tokio::net::TcpStream,
-    _peer: SocketAddr,
-    _mailbox: Arc<RwLock<ResponseMailbox>>,
-    auth_token: Option<String>,
+    gateway: Weak<Gateway>,
+    auth_token: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut buf = vec![0u8; 65536];
     let (mut reader, mut writer) = stream.into_split();
-    let n = reader.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-
-    let request = String::from_utf8_lossy(&buf[..n]);
-    let first_line = request.lines().next().unwrap_or("");
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-    let method = parts.first().copied().unwrap_or("GET");
-    let path = parts.get(1).copied().unwrap_or("/");
-
-    // Extract Authorization header
-    let auth_header = request
-        .lines()
-        .find(|l| l.to_lowercase().starts_with("authorization:"))
-        .map(|l| {
-            l.split_once(':')
-                .map(|x| x.1)
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        });
-
-    if let Some(ref expected) = auth_token {
-        let valid = auth_header
-            .as_deref()
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|t| t == expected)
-            .unwrap_or(false);
-        if !valid {
-            let err = serde_json::json!({"error":{"message":"Unauthorized","type":"auth_error","code":"401"}});
-            let body = serde_json::to_string(&err)?;
-            let resp = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(), body
-            );
-            writer.write_all(resp.as_bytes()).await?;
-            return Ok(());
+    let request = match read_request(&mut reader).await {
+        Ok(request) => request,
+        Err(status) => {
+            let body = error_body(status, "invalid_request_error", status);
+            return Ok(respond(&mut writer, status, &body).await?);
         }
+    };
+
+    // Digests, so that the time of the comparison tells nothing about the token.
+    let given = request
+        .header("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if given.map(Sha256::digest) != Some(Sha256::digest(auth_token)) {
+        let status = "401 Unauthorized";
+        let body = error_body("Unauthorized", "auth_error", status);
+        return Ok(respond(&mut writer, status, &body).await?);
     }
 
-    match (method, path) {
-        ("POST", "/v1/chat/completions") | ("POST", "/v1/responses") => {
-            let body_start = request.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
-            let body_str = &request[body_start..];
-
-            let parsed: Result<ChatCompletionRequest, _> = serde_json::from_str(body_str);
-            match parsed {
-                Ok(req) => {
-                    let request_id = ApiServerAdapter::make_completion_id();
-                    let model = req.model.as_deref().unwrap_or("hermes").to_string();
-                    let last_msg = req
-                        .messages
-                        .last()
-                        .map(|m| m.content.clone())
-                        .unwrap_or_default();
-
-                    // Echo back with a placeholder response for now
-                    let reply = format!("Received: {}", last_msg);
-
-                    if req.stream {
-                        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
-                        writer.write_all(header.as_bytes()).await?;
-
-                        // Role chunk
-                        let role_chunk =
-                            ApiServerAdapter::make_stream_chunk(&request_id, &model, None, false);
-                        let data = format!("data: {}\n\n", serde_json::to_string(&role_chunk)?);
-                        writer.write_all(data.as_bytes()).await?;
-
-                        // Content chunks
-                        for chunk in reply.as_bytes().chunks(20) {
-                            let text = String::from_utf8_lossy(chunk);
-                            let sc = ApiServerAdapter::make_stream_chunk(
-                                &request_id,
-                                &model,
-                                Some(&text),
-                                false,
-                            );
-                            let data = format!("data: {}\n\n", serde_json::to_string(&sc)?);
-                            writer.write_all(data.as_bytes()).await?;
-                        }
-
-                        // Finish chunk
-                        let done_chunk =
-                            ApiServerAdapter::make_stream_chunk(&request_id, &model, None, true);
-                        let data = format!(
-                            "data: {}\n\ndata: [DONE]\n\n",
-                            serde_json::to_string(&done_chunk)?
-                        );
-                        writer.write_all(data.as_bytes()).await?;
-                    } else {
-                        let response = ApiServerAdapter::make_non_streaming_response(
-                            &request_id,
-                            &model,
-                            &reply,
-                        );
-                        let body = serde_json::to_string(&response)?;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                            body.len(), body
-                        );
-                        writer.write_all(resp.as_bytes()).await?;
-                    }
-                }
+    match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/v1/chat/completions" | "/v1/responses") => {
+            let req: ChatCompletionRequest = match serde_json::from_slice(&request.body) {
+                Ok(req) => req,
                 Err(e) => {
-                    let err = serde_json::json!({"error":{"message":format!("Invalid request: {e}"),"type":"invalid_request_error","code":"400"}});
-                    let body = serde_json::to_string(&err)?;
-                    let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(), body
-                    );
-                    writer.write_all(resp.as_bytes()).await?;
+                    let status = "400 Bad Request";
+                    let message = format!("Invalid request: {e}");
+                    let body = error_body(&message, "invalid_request_error", status);
+                    return Ok(respond(&mut writer, status, &body).await?);
                 }
+            };
+            let messages = req
+                .messages
+                .iter()
+                .map(|m| match m.role.as_str() {
+                    "system" => Message::system(&m.content),
+                    "assistant" => Message::assistant(&m.content),
+                    _ => Message::user(&m.content),
+                })
+                .collect();
+            let answer = match gateway.upgrade() {
+                Some(gateway) => gateway.complete(messages).await.map_err(|e| e.to_string()),
+                None => Err("the gateway has stopped".to_string()),
+            };
+            let reply = match answer {
+                Ok(reply) => reply,
+                Err(message) => {
+                    warn!("API request failed: {message}");
+                    let status = "500 Internal Server Error";
+                    let body = error_body(&message, "server_error", status);
+                    return Ok(respond(&mut writer, status, &body).await?);
+                }
+            };
+
+            let request_id = ApiServerAdapter::make_completion_id();
+            let model = req.model.as_deref().unwrap_or("hermes");
+            if !req.stream {
+                let response =
+                    ApiServerAdapter::make_non_streaming_response(&request_id, model, &reply);
+                let body = serde_json::to_value(&response)?;
+                return Ok(respond(&mut writer, "200 OK", &body).await?);
             }
+
+            let mut events = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".to_string();
+            // The role, the whole answer, the end.
+            for (content, finished) in [(None, false), (Some(reply.as_str()), false), (None, true)]
+            {
+                let chunk =
+                    ApiServerAdapter::make_stream_chunk(&request_id, model, content, finished);
+                events.push_str(&format!("data: {}\n\n", serde_json::to_string(&chunk)?));
+            }
+            events.push_str("data: [DONE]\n\n");
+            writer.write_all(events.as_bytes()).await?;
+            writer.shutdown().await?;
         }
-        ("GET", "/health") | ("GET", "/") => {
-            let body = r#"{"status":"ok","adapter":"api-server"}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            writer.write_all(resp.as_bytes()).await?;
+        ("GET", "/health" | "/") => {
+            let body = serde_json::json!({"status":"ok","adapter":"api-server"});
+            respond(&mut writer, "200 OK", &body).await?;
         }
         _ => {
-            let body = r#"{"error":{"message":"Not found","type":"not_found","code":"404"}}"#;
-            let resp = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(), body
-            );
-            writer.write_all(resp.as_bytes()).await?;
+            let status = "404 Not Found";
+            let body = error_body("Not found", "not_found", status);
+            respond(&mut writer, status, &body).await?;
         }
     }
 

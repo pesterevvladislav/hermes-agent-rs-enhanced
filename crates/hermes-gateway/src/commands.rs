@@ -8,7 +8,21 @@
 //! does not own the command. Extensions run **before** built-ins so custom
 //! commands can be handled without forking core routing.
 
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use hermes_core::Message;
+
+use crate::gateway::GatewayRuntimeContext;
+
+/// The reply to `/stop` when something was stopped.
+pub(crate) const STOPPED_REPLY: &str = "⚡ Stopped. You can continue this session.";
+/// The reply to `/stop` when nothing runs.
+pub(crate) const NOTHING_TO_STOP_REPLY: &str =
+    "No active task to stop. You can continue this session.";
 
 /// Result of processing a gateway slash command.
 #[derive(Debug, Clone)]
@@ -17,16 +31,21 @@ pub enum GatewayCommandResult {
     Reply(String),
     /// Reset the session and send a reply.
     ResetSession(String),
+    /// `/new`: a session in a topic of its own where the chat has topics, else a reset in
+    /// place. `topic` is the name of the topic; empty: the default name.
+    NewSession { topic: String },
     /// Switch the model and send a reply.
     SwitchModel { model: String, reply: String },
+    /// `/model` without a name: say the model of the chat.
+    ShowModel,
     /// Switch the personality and send a reply.
     SwitchPersonality { name: String, reply: String },
     /// Stop the currently running agent task.
     StopAgent(String),
+    /// Correct the running turn. With no turn the text runs as an ordinary message.
+    Steer { text: String },
     /// Show usage statistics.
     ShowUsage(String),
-    /// Compress the conversation context.
-    CompressContext(String),
     /// Show insights about the conversation.
     ShowInsights(String),
     /// List, enable, or disable tools.
@@ -47,6 +66,10 @@ pub enum GatewayCommandResult {
     ToggleYolo(String),
     /// Set the home/working directory.
     SetHome { path: String, reply: String },
+    /// Make this chat the home chat of its platform: scheduled results come here.
+    SetHomeChat,
+    /// Answer the dangerous command question of this chat (`/approve`, `/deny`).
+    AnswerApproval(bool),
     /// Show status information.
     ShowStatus(String),
     /// Show help text.
@@ -57,12 +80,12 @@ pub enum GatewayCommandResult {
     BtwTask { prompt: String },
     /// Toggle reasoning display.
     ToggleReasoning(String),
-    /// Switch to fast model.
-    SwitchFast(String),
     /// Retry the last message.
     Retry,
     /// Undo the last exchange.
     Undo,
+    /// Put back what the last undo removed.
+    Redo,
     /// Approve a user for DM access.
     ApproveUser { user_id: String },
     /// Deny and revoke a user from DM access.
@@ -77,8 +100,12 @@ pub enum GatewayCommandResult {
     SwitchBranch { branch: Option<String> },
     /// Rollback conversation messages.
     Rollback { steps: usize },
+    /// Put back the files that the last turns of this chat changed.
+    RollbackFiles { turns: usize },
     /// Check for updates.
     CheckUpdate,
+    /// A command that the program around the gateway runs for this chat (see [`ChatCommands`]).
+    Chat { command: String, args: String },
     /// Unknown command.
     Unknown(String),
     /// No-op (command handled internally).
@@ -113,6 +140,150 @@ pub trait SlashCommandExtension: Send + Sync {
 
 static SLASH_EXTENSIONS: OnceLock<RwLock<Vec<Arc<dyn SlashCommandExtension>>>> = OnceLock::new();
 
+/// The chat that a [`ChatCommands`] call belongs to.
+#[derive(Debug, Clone)]
+pub struct ChatCall {
+    /// Session key, platform, chat, user and what `/model`, `/provider` and `/personality`
+    /// set for this chat.
+    pub context: GatewayRuntimeContext,
+    /// When the session of the chat started. `/new` and an idle reset change it: what a
+    /// command kept for the old session is dead then.
+    pub session_started: DateTime<Utc>,
+    /// When the turn that ended began (for `after_turn`); the time of the call otherwise.
+    pub turn_started: Instant,
+    /// The history of the session now.
+    pub messages: Vec<Message>,
+    /// The sender is an admin of the platform.
+    pub admin: bool,
+}
+
+/// A file that a chat command gives to the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFile {
+    pub path: PathBuf,
+    pub caption: Option<String>,
+}
+
+/// What a [`ChatCommands`] call asks the gateway to do.
+#[derive(Debug, Clone, Default)]
+pub struct ChatReply {
+    /// The text for the chat. Empty: say nothing.
+    pub text: String,
+    /// The text of a message of our own that starts a turn after everything that waits in
+    /// the session (a standing goal's next prompt).
+    pub next_turn: Option<String>,
+    /// The history that replaces the one of the session (a loaded session, a rewind).
+    pub messages: Option<Vec<Message>>,
+    /// A file that goes to the chat after the text.
+    pub file: Option<ChatFile>,
+}
+
+/// How a turn of the chat ended, for [`ChatCommands::after_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// The agent answered; the text is its last message.
+    Answered(String),
+    /// The turn ended in an error.
+    Failed,
+}
+
+/// Commands that need what only the program around the gateway has: the session files, the
+/// goal judge, the folders of the host. The gateway asks it when the text is a command that no
+/// built-in command is (`handle_command` gives [`GatewayCommandResult::Chat`]).
+#[async_trait]
+pub trait ChatCommands: Send + Sync {
+    /// One row for each command that it runs: the Telegram menu and `/help` list them.
+    fn commands(&self) -> Vec<ExtensionCommandInfo>;
+
+    /// Run `command` (lower case, with the slash) for the chat of `call`.
+    async fn run(&self, call: &ChatCall, command: &str, args: &str) -> ChatReply;
+
+    /// The commands (with the slash) that change the history of the session: while a turn runs
+    /// they wait for its end, as `/undo` does. The other commands run beside the turn.
+    /// `command` runs the agent inside [`Self::run`]. The gateway then counts it as a turn
+    /// of the chat: `/stop` cancels `ChatCall::context.control`.
+    fn runs_agent(&self, _command: &str) -> bool {
+        false
+    }
+
+    fn waiting_commands(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// The model (`provider:model`) that a turn of `chat` runs on, for `/model`.
+    fn model_name(&self, chat: &GatewayRuntimeContext) -> String {
+        chat.model.clone().unwrap_or_default()
+    }
+
+    /// Why a turn of `chat` cannot run on its model, None when it can.
+    fn model_error(&self, _chat: &GatewayRuntimeContext) -> Option<String> {
+        None
+    }
+
+    /// A turn of the chat ended and its answer is delivered; a turn that the chat interrupted
+    /// does not come here.
+    async fn after_turn(&self, call: &ChatCall, end: TurnEnd) -> ChatReply;
+}
+
+/// The rows of the commands that [`ChatCommands`] of a gateway run (process-wide, like the
+/// extensions: the Telegram menu is built from them).
+static CHAT_COMMAND_ROWS: RwLock<Vec<ExtensionCommandInfo>> = RwLock::new(Vec::new());
+
+/// Add the rows of the chat commands (a row with the name of an earlier row replaces it): the
+/// program that runs them tells them again at each start.
+pub(crate) fn register_chat_command_rows(rows: Vec<ExtensionCommandInfo>) {
+    let mut known = CHAT_COMMAND_ROWS
+        .write()
+        .expect("chat command rows poisoned");
+    for row in rows {
+        let name = row_name(&row);
+        match known.iter_mut().find(|old| row_name(old) == name) {
+            Some(old) => *old = row,
+            None => known.push(row),
+        }
+    }
+}
+
+/// The command name of a row: its usage up to the first blank, lower case.
+fn row_name(row: &ExtensionCommandInfo) -> String {
+    row.usage
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+fn is_chat_command(cmd: &str) -> bool {
+    CHAT_COMMAND_ROWS
+        .read()
+        .expect("chat command rows poisoned")
+        .iter()
+        .any(|row| row_name(row) == cmd)
+}
+
+/// The chat commands that wait for the running turn (`ChatCommands::waiting_commands`).
+static WAITING_CHAT_COMMANDS: RwLock<Vec<&'static str>> = RwLock::new(Vec::new());
+
+/// Remember which chat commands wait for the running turn.
+pub(crate) fn register_waiting_chat_commands(commands: Vec<&'static str>) {
+    let mut known = WAITING_CHAT_COMMANDS
+        .write()
+        .expect("waiting chat commands poisoned");
+    for command in commands {
+        if !known.contains(&command) {
+            known.push(command);
+        }
+    }
+}
+
+/// Whether `cmd` is a chat command that waits for the running turn.
+pub(crate) fn is_waiting_chat_command(cmd: &str) -> bool {
+    WAITING_CHAT_COMMANDS
+        .read()
+        .expect("waiting chat commands poisoned")
+        .contains(&cmd)
+}
+
 fn slash_extensions() -> &'static RwLock<Vec<Arc<dyn SlashCommandExtension>>> {
     SLASH_EXTENSIONS.get_or_init(|| RwLock::new(Vec::new()))
 }
@@ -125,6 +296,28 @@ pub fn register_slash_command_extension(ext: Arc<dyn SlashCommandExtension>) {
         .push(ext);
 }
 
+/// The rows of every registered slash command extension, in the order of registration, then
+/// the rows of the chat commands.
+pub fn extension_commands() -> Vec<ExtensionCommandInfo> {
+    let mut rows: Vec<ExtensionCommandInfo> = match SLASH_EXTENSIONS.get() {
+        Some(lock) => lock
+            .read()
+            .expect("slash extensions poisoned")
+            .iter()
+            .flat_map(|ext| ext.extension_help_entries())
+            .collect(),
+        None => Vec::new(),
+    };
+    rows.extend(
+        CHAT_COMMAND_ROWS
+            .read()
+            .expect("chat command rows poisoned")
+            .iter()
+            .cloned(),
+    );
+    rows
+}
+
 fn build_help_text() -> String {
     let mut help = String::from("📖 **Available Commands:**\n\n");
     for cmd_info in all_commands() {
@@ -133,12 +326,8 @@ fn build_help_text() -> String {
             cmd_info.usage, cmd_info.description
         ));
     }
-    if let Some(lock) = SLASH_EXTENSIONS.get() {
-        for ext in lock.read().expect("slash extensions poisoned").iter() {
-            for e in ext.extension_help_entries() {
-                help.push_str(&format!("  `{}` — {}\n", e.usage, e.description));
-            }
-        }
+    for e in extension_commands() {
+        help.push_str(&format!("  `{}` — {}\n", e.usage, e.description));
     }
     help
 }
@@ -149,14 +338,20 @@ pub fn all_commands() -> Vec<CommandInfo> {
         CommandInfo {
             name: "/new",
             aliases: &[],
-            description: "Start a new conversation",
-            usage: "/new",
+            description: "Start a new conversation; in a private Telegram chat in a new topic",
+            usage: "/new [topic name]",
         },
         CommandInfo {
             name: "/reset",
-            aliases: &["/clear"],
+            aliases: &[],
             description: "Reset the current session",
             usage: "/reset",
+        },
+        CommandInfo {
+            name: "/clear",
+            aliases: &[],
+            description: "Alias for /new",
+            usage: "/clear",
         },
         CommandInfo {
             name: "/model",
@@ -183,6 +378,12 @@ pub fn all_commands() -> Vec<CommandInfo> {
             usage: "/undo",
         },
         CommandInfo {
+            name: "/redo",
+            aliases: &[],
+            description: "Put back what the last /undo removed",
+            usage: "/redo",
+        },
+        CommandInfo {
             name: "/compress",
             aliases: &[],
             description: "Compress conversation context",
@@ -197,8 +398,27 @@ pub fn all_commands() -> Vec<CommandInfo> {
         CommandInfo {
             name: "/stop",
             aliases: &["/cancel"],
-            description: "Stop the running agent",
+            description: "Stop the running turn at once and drop the messages that wait",
             usage: "/stop",
+        },
+        // Rows of their own, not aliases: the Telegram menu lists names only.
+        CommandInfo {
+            name: "/quit",
+            aliases: &[],
+            description: "Stop the running turn like /stop; the bot and this session stay",
+            usage: "/quit",
+        },
+        CommandInfo {
+            name: "/exit",
+            aliases: &[],
+            description: "Alias for /quit",
+            usage: "/exit",
+        },
+        CommandInfo {
+            name: "/steer",
+            aliases: &[],
+            description: "Correct the running turn without stopping it; the text reaches the agent after its next tool call",
+            usage: "/steer <prompt>",
         },
         CommandInfo {
             name: "/background",
@@ -219,15 +439,9 @@ pub fn all_commands() -> Vec<CommandInfo> {
             usage: "/reasoning",
         },
         CommandInfo {
-            name: "/fast",
-            aliases: &[],
-            description: "Switch to fast model",
-            usage: "/fast",
-        },
-        CommandInfo {
             name: "/verbose",
             aliases: &[],
-            description: "Toggle verbose output",
+            description: "Hide or show the tool rows",
             usage: "/verbose",
         },
         CommandInfo {
@@ -239,8 +453,8 @@ pub fn all_commands() -> Vec<CommandInfo> {
         CommandInfo {
             name: "/sethome",
             aliases: &[],
-            description: "Set the working directory",
-            usage: "/sethome <path>",
+            description: "Make this chat the home chat, or set the working directory",
+            usage: "/sethome [path]",
         },
         CommandInfo {
             name: "/status",
@@ -251,14 +465,14 @@ pub fn all_commands() -> Vec<CommandInfo> {
         CommandInfo {
             name: "/approve",
             aliases: &[],
-            description: "Authorize a user id for DM access (admin only)",
-            usage: "/approve <user_id>",
+            description: "Allow the waiting command, or authorize a user id (admin only)",
+            usage: "/approve [user_id]",
         },
         CommandInfo {
             name: "/deny",
             aliases: &[],
-            description: "Revoke a user id from DM access (admin only)",
-            usage: "/deny <user_id>",
+            description: "Refuse the waiting command, or revoke a user id (admin only)",
+            usage: "/deny [user_id]",
         },
         CommandInfo {
             name: "/reload_mcp",
@@ -287,8 +501,8 @@ pub fn all_commands() -> Vec<CommandInfo> {
         CommandInfo {
             name: "/rollback",
             aliases: &[],
-            description: "Rollback N latest messages (default 2)",
-            usage: "/rollback [steps]",
+            description: "Rollback N latest messages (default 2), or the files of N turns",
+            usage: "/rollback [steps] | /rollback files [turns]",
         },
         CommandInfo {
             name: "/update",
@@ -329,16 +543,27 @@ pub fn all_commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// The command of a chat text: its token (lower case, with the slash, without the `@bot_name`
+/// that a group client adds) and the trimmed arguments. None for an ordinary text. A text that
+/// begins with a path (`/home/x look`) and a lone `/` are ordinary texts too.
+pub(crate) fn split_command(text: &str) -> Option<(String, &str)> {
+    let text = text.trim();
+    if !text.starts_with('/') {
+        return None;
+    }
+    let (token, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let token = token.split('@').next().unwrap_or(token).to_lowercase();
+    if token.len() == 1 || token[1..].contains('/') {
+        return None;
+    }
+    Some((token, args.trim()))
+}
+
 /// Parse and dispatch a gateway slash command.
 pub fn handle_command(input: &str) -> GatewayCommandResult {
-    let trimmed = input.trim();
-    if !trimmed.starts_with('/') {
-        return GatewayCommandResult::Unknown(format!("Not a command: {}", trimmed));
-    }
-
-    let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
-    let cmd = parts[0].to_lowercase();
-    let args = parts.get(1).map(|s| s.trim()).unwrap_or("");
+    let Some((cmd, args)) = split_command(input) else {
+        return GatewayCommandResult::Unknown(format!("Not a command: {}", input.trim()));
+    };
 
     if let Some(lock) = SLASH_EXTENSIONS.get() {
         for ext in lock.read().expect("slash extensions poisoned").iter() {
@@ -348,18 +573,26 @@ pub fn handle_command(input: &str) -> GatewayCommandResult {
         }
     }
 
-    dispatch_builtin_command(cmd.as_str(), args)
+    // A built-in command always wins: the chat commands only answer what it does not know.
+    let result = dispatch_builtin_command(cmd.as_str(), args);
+    if matches!(result, GatewayCommandResult::Unknown(_)) && is_chat_command(&cmd) {
+        return GatewayCommandResult::Chat {
+            command: cmd,
+            args: args.to_string(),
+        };
+    }
+    result
 }
 
 fn dispatch_builtin_command(cmd: &str, args: &str) -> GatewayCommandResult {
     match cmd {
-        "/new" => GatewayCommandResult::ResetSession("🆕 New conversation started.".to_string()),
+        "/new" => GatewayCommandResult::NewSession {
+            topic: args.to_string(),
+        },
         "/reset" | "/clear" => GatewayCommandResult::ResetSession("🔄 Session reset.".to_string()),
         "/model" => {
             if args.is_empty() {
-                GatewayCommandResult::Reply(
-                    "Current model shown in status. Use /model <name> to switch.".to_string(),
-                )
+                GatewayCommandResult::ShowModel
             } else {
                 GatewayCommandResult::SwitchModel {
                     model: args.to_string(),
@@ -379,9 +612,10 @@ fn dispatch_builtin_command(cmd: &str, args: &str) -> GatewayCommandResult {
         }
         "/retry" => GatewayCommandResult::Retry,
         "/undo" => GatewayCommandResult::Undo,
+        "/redo" => GatewayCommandResult::Redo,
         "/approve" => {
             if args.is_empty() {
-                GatewayCommandResult::Reply("Usage: /approve <user_id>".to_string())
+                GatewayCommandResult::AnswerApproval(true)
             } else {
                 GatewayCommandResult::ApproveUser {
                     user_id: args.to_string(),
@@ -390,18 +624,33 @@ fn dispatch_builtin_command(cmd: &str, args: &str) -> GatewayCommandResult {
         }
         "/deny" => {
             if args.is_empty() {
-                GatewayCommandResult::Reply("Usage: /deny <user_id>".to_string())
+                GatewayCommandResult::AnswerApproval(false)
             } else {
                 GatewayCommandResult::DenyUser {
                     user_id: args.to_string(),
                 }
             }
         }
-        "/compress" => GatewayCommandResult::CompressContext("📦 Context compressed.".to_string()),
+        // The program that runs the agent writes the summary (`ChatCommands`).
+        "/compress" => GatewayCommandResult::Chat {
+            command: cmd.to_string(),
+            args: args.to_string(),
+        },
         "/usage" | "/cost" => {
             GatewayCommandResult::ShowUsage("Usage statistics will be shown.".to_string())
         }
-        "/stop" | "/cancel" => GatewayCommandResult::StopAgent("⏹ Agent stopped.".to_string()),
+        "/stop" | "/cancel" | "/quit" | "/exit" => {
+            GatewayCommandResult::StopAgent(STOPPED_REPLY.to_string())
+        }
+        "/steer" => {
+            if args.is_empty() {
+                GatewayCommandResult::Reply("Usage: /steer <prompt>".to_string())
+            } else {
+                GatewayCommandResult::Steer {
+                    text: args.to_string(),
+                }
+            }
+        }
         "/background" | "/bg" => {
             if args.is_empty() {
                 GatewayCommandResult::Reply("Usage: /background <prompt>".to_string())
@@ -423,14 +672,13 @@ fn dispatch_builtin_command(cmd: &str, args: &str) -> GatewayCommandResult {
         "/reasoning" | "/think" => {
             GatewayCommandResult::ToggleReasoning("🧠 Reasoning display toggled.".to_string())
         }
-        "/fast" => GatewayCommandResult::SwitchFast("⚡ Switched to fast model.".to_string()),
         "/verbose" => GatewayCommandResult::ToggleVerbose("📝 Verbose mode toggled.".to_string()),
         "/yolo" => GatewayCommandResult::ToggleYolo(
             "🤠 YOLO mode toggled. Auto-approving all actions.".to_string(),
         ),
         "/sethome" => {
             if args.is_empty() {
-                GatewayCommandResult::Reply("Usage: /sethome <path>".to_string())
+                GatewayCommandResult::SetHomeChat
             } else {
                 GatewayCommandResult::SetHome {
                     path: args.to_string(),
@@ -476,7 +724,11 @@ fn dispatch_builtin_command(cmd: &str, args: &str) -> GatewayCommandResult {
             }
         }
         "/rollback" => {
-            if args.is_empty() {
+            let mut words = args.split_whitespace();
+            if words.next() == Some("files") {
+                let turns = words.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+                GatewayCommandResult::RollbackFiles { turns }
+            } else if args.is_empty() {
                 GatewayCommandResult::Rollback { steps: 2 }
             } else {
                 let parsed = args.parse::<usize>().unwrap_or(2).max(1);
@@ -585,8 +837,8 @@ mod tests {
             other => panic!("expected Reply, got {:?}", other),
         }
         match handle_command("/new") {
-            GatewayCommandResult::ResetSession(_) => {}
-            other => panic!("expected builtin ResetSession, got {:?}", other),
+            GatewayCommandResult::NewSession { .. } => {}
+            other => panic!("expected builtin NewSession, got {:?}", other),
         }
         match handle_command("/help") {
             GatewayCommandResult::ShowHelp(h) => {
@@ -599,9 +851,9 @@ mod tests {
 
     #[test]
     fn test_new_command() {
-        match handle_command("/new") {
-            GatewayCommandResult::ResetSession(_) => {}
-            other => panic!("Expected ResetSession, got {:?}", other),
+        match handle_command("/new Trip plans") {
+            GatewayCommandResult::NewSession { topic } => assert_eq!(topic, "Trip plans"),
+            other => panic!("Expected NewSession, got {:?}", other),
         }
     }
 
@@ -634,6 +886,56 @@ mod tests {
     }
 
     #[test]
+    fn split_command_reads_the_command_in_one_way() {
+        let table: [(&str, Option<(&str, &str)>); 14] = [
+            ("/stop", Some(("/stop", ""))),
+            ("/Stop@my_bot now", Some(("/stop", "now"))),
+            ("/home/x look", None),
+            ("/", None),
+            ("/@my_bot", None),
+            ("text", None),
+            ("", None),
+            ("/steer a\nb", Some(("/steer", "a\nb"))),
+            ("/steer\na b", Some(("/steer", "a b"))),
+            ("  /new  ", Some(("/new", ""))),
+            ("  /MODEL \t gpt-4o  ", Some(("/model", "gpt-4o"))),
+            ("/model@my_bot gpt-4o", Some(("/model", "gpt-4o"))),
+            ("/a/b", None),
+            ("hello /stop", None),
+        ];
+        for (text, want) in table {
+            let got = split_command(text);
+            assert_eq!(
+                got.as_ref().map(|(token, args)| (token.as_str(), *args)),
+                want,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_with_the_name_of_the_bot_and_a_line_break_runs() {
+        match handle_command("/Stop@my_bot") {
+            GatewayCommandResult::StopAgent(_) => {}
+            other => panic!("Expected StopAgent, got {:?}", other),
+        }
+        match handle_command("/steer\nuse rg") {
+            GatewayCommandResult::Steer { text } => assert_eq!(text, "use rg"),
+            other => panic!("Expected Steer, got {:?}", other),
+        }
+        match handle_command("/stpo@my_bot") {
+            GatewayCommandResult::Unknown(text) => {
+                assert!(text.starts_with("Unknown command: /stpo."))
+            }
+            other => panic!("Expected Unknown, got {:?}", other),
+        }
+        match handle_command("/home/x look") {
+            GatewayCommandResult::Unknown(text) => assert_eq!(text, "Not a command: /home/x look"),
+            other => panic!("Expected Unknown, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_background_without_args() {
         match handle_command("/background") {
             GatewayCommandResult::Reply(msg) => {
@@ -656,8 +958,8 @@ mod tests {
     #[test]
     fn test_case_insensitive() {
         match handle_command("/NEW") {
-            GatewayCommandResult::ResetSession(_) => {}
-            other => panic!("Expected ResetSession, got {:?}", other),
+            GatewayCommandResult::NewSession { .. } => {}
+            other => panic!("Expected NewSession, got {:?}", other),
         }
     }
 
@@ -683,6 +985,17 @@ mod tests {
             GatewayCommandResult::DenyUser { user_id } => assert_eq!(user_id, "bob"),
             other => panic!("Expected DenyUser, got {:?}", other),
         }
+        // Without a user id they answer the waiting command; /sethome takes this chat.
+        for (text, allow) in [("/approve", true), ("/deny", false)] {
+            assert!(matches!(
+                handle_command(text),
+                GatewayCommandResult::AnswerApproval(answer) if answer == allow
+            ));
+        }
+        assert!(matches!(
+            handle_command("/sethome"),
+            GatewayCommandResult::SetHomeChat
+        ));
     }
 
     #[test]
@@ -772,6 +1085,101 @@ mod tests {
         match handle_command("/insights") {
             GatewayCommandResult::ShowInsights(s) => assert!(!s.is_empty()),
             other => panic!("Expected ShowInsights, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn steer_takes_its_text_and_the_help_lists_it_with_the_new_stop_text() {
+        match handle_command("/steer  use rg instead ") {
+            GatewayCommandResult::Steer { text } => assert_eq!(text, "use rg instead"),
+            other => panic!("Expected Steer, got {:?}", other),
+        }
+        match handle_command("/steer") {
+            GatewayCommandResult::Reply(text) => assert_eq!(text, "Usage: /steer <prompt>"),
+            other => panic!("Expected the usage line, got {:?}", other),
+        }
+        match handle_command("/help") {
+            GatewayCommandResult::ShowHelp(help) => {
+                assert!(
+                    help.contains("`/steer <prompt>` — Correct the running turn"),
+                    "{help}"
+                );
+                assert!(
+                    help.contains("`/stop` — Stop the running turn at once"),
+                    "{help}"
+                );
+            }
+            other => panic!("Expected ShowHelp, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_chat_command_answers_only_what_no_built_in_command_knows() {
+        let row = |usage: &str, description: &str| ExtensionCommandInfo {
+            usage: usage.into(),
+            description: description.into(),
+        };
+        register_chat_command_rows(vec![
+            row("/probe_rows [x]", "a row of the probe"),
+            row(
+                "/status",
+                "a chat row must not win over the built-in /status",
+            ),
+        ]);
+        // The same row again replaces the first one: no double entry.
+        register_chat_command_rows(vec![row("/probe_rows [x]", "a row of the probe")]);
+
+        match handle_command("/Probe_Rows@my_bot  a b") {
+            GatewayCommandResult::Chat { command, args } => {
+                assert_eq!((command.as_str(), args.as_str()), ("/probe_rows", "a b"))
+            }
+            other => panic!("Expected Chat, got {:?}", other),
+        }
+        match handle_command("/status") {
+            GatewayCommandResult::ShowStatus(_) => {}
+            other => panic!("the built-in command wins, got {:?}", other),
+        }
+        match handle_command("/not_in_any_row") {
+            GatewayCommandResult::Unknown(_) => {}
+            other => panic!("Expected Unknown, got {:?}", other),
+        }
+        let rows = extension_commands();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.usage == "/probe_rows [x]")
+                .count(),
+            1,
+            "{rows:?}"
+        );
+        match handle_command("/help") {
+            GatewayCommandResult::ShowHelp(help) => {
+                assert!(
+                    help.contains("`/probe_rows [x]` — a row of the probe"),
+                    "{help}"
+                )
+            }
+            other => panic!("Expected ShowHelp, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn clear_is_an_entry_of_its_own_and_redo_is_known() {
+        let all = all_commands();
+        let clear = all
+            .iter()
+            .find(|info| info.name == "/clear")
+            .expect("/clear has its own entry, the Telegram menu lists names only");
+        assert_eq!(clear.usage, "/clear");
+        let reset = all.iter().find(|info| info.name == "/reset").unwrap();
+        assert!(!reset.aliases.contains(&"/clear"));
+        assert!(all.iter().any(|info| info.name == "/redo"));
+        match handle_command("/clear") {
+            GatewayCommandResult::ResetSession(_) => {}
+            other => panic!("Expected ResetSession, got {:?}", other),
+        }
+        match handle_command("/redo") {
+            GatewayCommandResult::Redo => {}
+            other => panic!("Expected Redo, got {:?}", other),
         }
     }
 }

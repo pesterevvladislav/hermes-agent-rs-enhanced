@@ -1,8 +1,9 @@
 //! Gateway configuration: the top-level config struct and its sub-types.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use hermes_core::BudgetConfig;
 
@@ -25,9 +26,46 @@ pub struct GatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personality: Option<String>,
 
-    /// Maximum agent conversation turns before forced stop.
-    #[serde(default = "default_max_turns")]
+    /// IANA time zone of the cron times; without it the zone of the system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+
+    /// Maximum agent conversation turns before forced stop. `u32::MAX`, the default, is no
+    /// limit; it is not written to a saved config.
+    #[serde(default = "default_max_turns", skip_serializing_if = "is_unlimited")]
     pub max_turns: u32,
+
+    /// Model that gets one request after all retries of the main model failed:
+    /// `provider:model`, or a bare model id of the main provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
+
+    /// Context compression; an absent key keeps the built-in value.
+    #[serde(default)]
+    pub compression: CompressionSettings,
+
+    /// The built-in memory stores (`MEMORY.md`, `USER.md`).
+    #[serde(default)]
+    pub memory: MemorySettings,
+
+    /// Sub-agents of `delegate_task`: their model and limits.
+    #[serde(default)]
+    pub delegation: DelegationSettings,
+
+    /// Models of side jobs.
+    #[serde(default)]
+    pub auxiliary: AuxiliarySettings,
+
+    /// Global reasoning effort (`agent.reasoning_effort` in Python configs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+
+    /// Per-model effort overrides (`agent.reasoning_overrides`); they win over the global value.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub reasoning_overrides: HashMap<String, String>,
+
+    #[serde(default)]
+    pub goals: GoalSettings,
 
     /// Custom system prompt override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,7 +123,8 @@ pub struct GatewayConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
 
-    /// Approval / safety-gate settings.
+    /// Approval / safety-gate settings. Python Hermes calls the block `approvals`; the
+    /// loader folds it into this one (`python_yaml_compat`).
     #[serde(default)]
     pub approval: ApprovalConfig,
 
@@ -101,9 +140,22 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerEntry>,
 
+    /// Command hooks of the agent, `{event: [{command, matcher, timeout, fail_closed}]}`.
+    /// Kept as JSON: a wrong entry must not stop the config from loading.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub hooks: serde_json::Value,
+
+    /// Context window of `model` in tokens (`model.context_length`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_context_length: Option<u64>,
+
     /// Profile system: selected profile and named profile files.
     #[serde(default)]
     pub profile: ProfileConfig,
+
+    /// UI display settings (TUI skin/theme, interface language).
+    #[serde(default)]
+    pub display: DisplaySettings,
 
     /// Agent loop nudges + background review (parity with Python `memory` / `skills` cadence).
     #[serde(default)]
@@ -119,7 +171,16 @@ impl Default for GatewayConfig {
         Self {
             model: None,
             personality: None,
+            timezone: None,
             max_turns: default_max_turns(),
+            fallback_model: None,
+            compression: CompressionSettings::default(),
+            memory: MemorySettings::default(),
+            delegation: DelegationSettings::default(),
+            auxiliary: AuxiliarySettings::default(),
+            reasoning_effort: None,
+            reasoning_overrides: HashMap::new(),
+            goals: GoalSettings::default(),
             system_prompt: None,
             tools: default_tools(),
             budget: BudgetConfig::default(),
@@ -138,16 +199,50 @@ impl Default for GatewayConfig {
             skills: SkillsSettings::default(),
             tools_config: ToolsSettings::default(),
             mcp_servers: Vec::new(),
+            hooks: serde_json::Value::Null,
+            model_context_length: None,
             profile: ProfileConfig::default(),
+            display: DisplaySettings::default(),
             agent: AgentLoopBehaviorConfig::default(),
             home_dir: None,
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoalSettings {
+    pub max_turns: u8,
+}
+
+impl Default for GoalSettings {
+    fn default() -> Self {
+        Self { max_turns: 20 }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AgentLoopBehaviorConfig (Python-shaped nudge + background review)
 // ---------------------------------------------------------------------------
+
+impl GatewayConfig {
+    /// Effort for `model`: its override first, then the global value.
+    /// `false`, `off` and `disabled` mean no reasoning and read as `none`.
+    pub fn effective_reasoning_effort(&self, model: &str) -> Option<String> {
+        let bare = model.rsplit(':').next().unwrap_or(model);
+        let raw = self
+            .reasoning_overrides
+            .get(model)
+            .or_else(|| self.reasoning_overrides.get(bare))
+            .or(self.reasoning_effort.as_ref())?;
+        let level = raw.trim().to_lowercase();
+        match level.as_str() {
+            "" => None,
+            "false" | "off" | "disabled" => Some("none".into()),
+            _ => Some(level),
+        }
+    }
+}
 
 /// Mirrors Python defaults: `memory.nudge_interval` / `skills.creation_nudge_interval`,
 /// and implicit background memory/skill review when those intervals fire.
@@ -185,7 +280,20 @@ impl Default for AgentLoopBehaviorConfig {
 }
 
 fn default_max_turns() -> u32 {
-    30
+    u32::MAX
+}
+
+fn is_unlimited(max_turns: &u32) -> bool {
+    *max_turns == u32::MAX
+}
+
+/// The turn limit as a person reads it.
+pub fn turn_limit_label(max_turns: u32) -> String {
+    if is_unlimited(&max_turns) {
+        "unlimited".to_string()
+    } else {
+        max_turns.to_string()
+    }
 }
 
 fn default_tools() -> Vec<String> {
@@ -216,6 +324,22 @@ pub struct LlmProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 
+    /// Credential helper invoked with argv from a shell-quoted command line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_cmd: Option<String>,
+
+    /// API protocol selected by a custom provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+
+    /// Additional request headers for the configured provider.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra_headers: HashMap<String, String>,
+
+    /// Header carrying an identifier shared by requests in a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_affinity_header: Option<String>,
+
     /// Optional external-process command used by runtime-provider resolvers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -225,8 +349,16 @@ pub struct LlmProviderConfig {
     pub args: Vec<String>,
 
     /// Default model to use for this provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "default_model",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model: Option<String>,
+
+    /// Per-model metadata is provider-specific and must survive a config save.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub models: HashMap<String, serde_json::Value>,
 
     /// Maximum tokens in the completion response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +375,10 @@ pub struct LlmProviderConfig {
     /// Requests-per-minute rate limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<u32>,
+
+    /// Seconds without a byte from the server before a request fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_timeout_seconds: Option<u64>,
 
     /// Pool of credential identifiers for rotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -262,6 +398,10 @@ pub struct LlmProviderConfig {
     /// e.g. ["DeepInfra", "Together"]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_order: Vec<String>,
+
+    /// Context window sent with every request (ollama `options.num_ctx`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -360,8 +500,8 @@ pub struct TerminalConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal_mode: Option<String>,
 
-    /// Working directory override for command execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Working folder of the gateway (`terminal.cwd` of the Python config).
+    #[serde(default, alias = "cwd", skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
 }
 
@@ -390,23 +530,63 @@ fn default_max_output_size() -> usize {
 // ---------------------------------------------------------------------------
 
 /// Approval / safety-gate settings for dangerous operations.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalConfig {
     /// Whether the approval gate is enabled.
     #[serde(default)]
     pub enabled: bool,
 
-    /// List of command patterns that are considered dangerous.
-    #[serde(default)]
+    /// "Always ask" rules: shell-style patterns (`*`, `?`) over the command.
+    #[serde(default, alias = "ask")]
     pub dangerous_commands: Vec<String>,
 
-    /// Whether to require explicit approval for all tool calls.
-    #[serde(default)]
+    /// Ask before a dangerous command runs; `false` is yolo.
+    #[serde(default = "require_approval")]
     pub require_approval: bool,
 
-    /// Commands matching whitelist bypass confirmation.
-    #[serde(default)]
+    /// "Always allow" rules: a command that matches runs without a question.
+    #[serde(default, alias = "allow")]
     pub whitelist_commands: Vec<String>,
+
+    /// "Deny" rules: a command that matches never runs, also under yolo
+    /// (Python `approvals.deny`).
+    #[serde(default)]
+    pub deny: Vec<String>,
+
+    /// Whether the approval dialog offers "Always allow"; false hides it.
+    #[serde(default = "allow_permanent")]
+    pub allow_permanent: bool,
+
+    /// Seconds a chat question about a dangerous command waits for an answer
+    /// (Python `approvals.timeout`). The TUI dialog has no limit.
+    #[serde(default = "default_approval_timeout")]
+    pub timeout: u64,
+}
+
+fn require_approval() -> bool {
+    true
+}
+
+fn allow_permanent() -> bool {
+    true
+}
+
+fn default_approval_timeout() -> u64 {
+    300
+}
+
+impl Default for ApprovalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dangerous_commands: Vec::new(),
+            require_approval: true,
+            whitelist_commands: Vec::new(),
+            deny: Vec::new(),
+            allow_permanent: true,
+            timeout: default_approval_timeout(),
+        }
+    }
 }
 
 /// Shared shape for tool-capability routing config copied from Python's
@@ -425,6 +605,155 @@ pub struct ToolCapabilityConfig {
     /// When true, prefer the Nous Tool Gateway over direct credentials.
     #[serde(default)]
     pub use_gateway: bool,
+    /// `web.searxng_url`: own SearXNG instance for `web_search`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searxng_url: Option<String>,
+}
+
+/// `compression:` block (reference `compression.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CompressionSettings {
+    /// `false` turns the own compression off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Share of the context window at which compression starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// Cap of the trigger in tokens; `0` is no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_tokens: Option<u64>,
+    /// Share of the trigger that stays as the recent tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect_first_n: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect_last_n: Option<usize>,
+}
+
+/// `memory:` block (reference `memory.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MemorySettings {
+    /// `false` turns the notes store off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_enabled: Option<bool>,
+    /// `false` turns the user profile store off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_profile_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_char_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_char_limit: Option<usize>,
+    /// Turns between two reminders to save memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudge_interval: Option<u32>,
+}
+
+/// `delegation:` block. A value that is no positive number means "no limit", as in the
+/// reference; it never stops the file from loading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DelegationSettings {
+    /// Model of a sub-agent when the `delegate_task` call names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Turns of one sub-agent. The turn limit of the parent does not count.
+    #[serde(
+        default,
+        deserialize_with = "turn_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_iterations: Option<u32>,
+    /// Seconds without progress of a sub-agent until it is stopped; not its total run time.
+    #[serde(
+        default,
+        deserialize_with = "positive_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub child_timeout_seconds: Option<f64>,
+}
+
+impl DelegationSettings {
+    /// `provider:model`, or the bare model id of the main provider.
+    pub fn spec(&self) -> Option<String> {
+        ModelChoice {
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+        }
+        .spec()
+    }
+
+    /// How long a sub-agent may make no progress, 30 s at least; `Duration::MAX` = no limit.
+    pub fn child_timeout(&self) -> Duration {
+        self.child_timeout_seconds
+            .and_then(|secs| Duration::try_from_secs_f64(secs.max(30.0)).ok())
+            .unwrap_or(Duration::MAX)
+    }
+}
+
+/// A number above zero, also as text (`"900"`).
+fn positive_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let number = match &value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    let unlimited = value.as_str().is_some_and(|text| {
+        matches!(
+            text.trim().to_lowercase().as_str(),
+            "" | "none" | "null" | "unlimited" | "infinite" | "∞"
+        )
+    });
+    if number.is_none() && !value.is_null() && !unlimited {
+        tracing::warn!("delegation: {value} is not a number; no limit is set");
+    }
+    Ok(number.filter(|number| *number > 0.0))
+}
+
+fn turn_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    Ok(positive_number(deserializer)?
+        // The cast cuts the fraction off and stops at `u32::MAX`, which means "no limit".
+        .map(|number| number as u32)
+        .filter(|turns| *turns > 0))
+}
+
+/// A model picked for one job (`delegation`, `auxiliary.compression`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ModelChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+impl ModelChoice {
+    /// `provider:model`, or the bare model id of the main provider.
+    pub fn spec(&self) -> Option<String> {
+        let set = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        let model = set(&self.model)?;
+        Some(
+            match set(&self.provider).filter(|p| p != "auto" && p != "main") {
+                Some(provider) => format!("{provider}:{model}"),
+                None => model,
+            },
+        )
+    }
+}
+
+/// `auxiliary:` block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AuxiliarySettings {
+    /// Model that writes compression summaries.
+    #[serde(default)]
+    pub compression: ModelChoice,
 }
 
 /// Skills configuration.
@@ -450,11 +779,40 @@ pub struct ToolsSettings {
 /// MCP server entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct McpServerEntry {
+    #[serde(default)]
     pub name: String,
+    /// Program of a stdio server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Endpoint of a remote server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Seconds a tool call may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<f64>,
+    /// Seconds the handshake may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Which tools of the server the model gets.
+    #[serde(default)]
+    pub tools: McpToolFilter,
+}
+
+/// `include` wins over `exclude`; both empty means every tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct McpToolFilter {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 /// Active profile info.
@@ -464,6 +822,55 @@ pub struct ProfileConfig {
     pub current: Option<String>,
     #[serde(default)]
     pub available: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// DisplaySettings
+// ---------------------------------------------------------------------------
+
+/// UI display settings for the TUI.
+///
+/// `skin` and `theme` override the `HERMES_TUI_*` environment variables read by
+/// the CLI skin engine. `language` is a BCP-47-ish interface language code
+/// ("en", "ru"); empty/`None` means "en".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplaySettings {
+    /// `@` file search skips paths ignored by `.gitignore` (default on).
+    pub respect_gitignore: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// `[HH:MM]` stamps on user and assistant rows (reference `display.timestamps`, default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timestamps: bool,
+    /// Tool rows start with an emoji and show argument previews in the TUI (default on);
+    /// off = a plain `●`.
+    pub tool_icons: bool,
+    /// Show the model's reasoning live in the TUI (reference `display.show_reasoning`, default on).
+    pub show_reasoning: bool,
+    /// Shell command the TUI runs when a turn ends or a question waits, with the message as
+    /// `$1`; unset = the terminal bell and an OSC 9 notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_command: Option<String>,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            respect_gitignore: true,
+            skin: None,
+            theme: None,
+            language: None,
+            timestamps: false,
+            tool_icons: true,
+            show_reasoning: true,
+            notify_command: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,9 +898,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delegation_limits_are_read_like_in_the_reference() {
+        let of = |block: &str| {
+            serde_yaml::from_str::<GatewayConfig>(&format!("delegation: {block}\n"))
+                .unwrap_or_else(|e| panic!("{block}: {e}"))
+                .delegation
+        };
+        let none = DelegationSettings::default();
+        assert_eq!(none.child_timeout(), Duration::MAX, "no timer by default");
+        for block in [
+            "{}",
+            "{max_iterations: null, child_timeout_seconds: 0}",
+            "{max_iterations: 0, child_timeout_seconds: -5}",
+            "{max_iterations: unlimited, child_timeout_seconds: soon}",
+            "{max_iterations: true, child_timeout_seconds: [1]}",
+            "{max_iterations: 0.5, some_python_key: 1}",
+        ] {
+            assert_eq!(of(block), none, "{block}");
+        }
+
+        let set = of("{max_iterations: 5, child_timeout_seconds: 0, model: m, provider: p}");
+        assert_eq!(set.max_iterations, Some(5));
+        assert_eq!(set.child_timeout(), Duration::MAX);
+        assert_eq!(set.spec().as_deref(), Some("p:m"));
+
+        let text = of("{max_iterations: \"7\", child_timeout_seconds: \"900\"}");
+        assert_eq!(text.max_iterations, Some(7));
+        assert_eq!(text.child_timeout(), Duration::from_secs(900));
+        // The floor of the reference; `inf` must not panic.
+        let low = of("{child_timeout_seconds: 5}");
+        assert_eq!(low.child_timeout(), Duration::from_secs(30));
+        let endless = of("{max_iterations: .inf, child_timeout_seconds: \"inf\"}");
+        assert_eq!(endless.child_timeout(), Duration::MAX);
+    }
+
+    #[test]
     fn gateway_config_default() {
         let cfg = GatewayConfig::default();
-        assert_eq!(cfg.max_turns, 30);
+        assert_eq!(cfg.max_turns, u32::MAX, "no turn limit by default");
+        assert!(serde_json::to_value(&cfg)
+            .unwrap()
+            .get("max_turns")
+            .is_none());
         assert!(!cfg.tools.is_empty());
         assert!(cfg.model.is_none());
         assert!(cfg.proxy.is_none());
@@ -521,8 +967,50 @@ mod tests {
     fn approval_config_default() {
         let a = ApprovalConfig::default();
         assert!(!a.enabled);
-        assert!(!a.require_approval);
+        assert!(a.require_approval, "a dangerous command asks by default");
+        // A block without the key keeps the default too.
+        let partial: ApprovalConfig = serde_yaml::from_str("timeout: 5").unwrap();
+        assert!(partial.require_approval);
         assert!(a.dangerous_commands.is_empty());
+        assert_eq!(a.timeout, 300);
+    }
+
+    /// Parse a YAML document the way the loader does: Python-format normalization first.
+    fn from_python_yaml(yaml: &str) -> GatewayConfig {
+        let mut root: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        crate::python_yaml_compat::normalize_config_yaml_root(root.as_mapping_mut().unwrap());
+        serde_yaml::from_value(root).unwrap()
+    }
+
+    #[test]
+    fn approval_timeout_is_read_from_both_block_names() {
+        let own = from_python_yaml("approval:\n  timeout: 45\n");
+        assert_eq!(own.approval.timeout, 45);
+        let python = from_python_yaml("approvals:\n  timeout: 45\n");
+        assert_eq!(python.approval.timeout, 45);
+        let none = from_python_yaml("approval:\n  enabled: true\n");
+        assert_eq!(none.approval.timeout, 300);
+    }
+
+    #[test]
+    fn python_approvals_block_keeps_its_unknown_keys_out_of_the_way() {
+        let yaml = "approvals:\n  mode: smart\n  timeout: 120\n  cron_mode: deny\n  mcp_reload_confirm: true\n";
+        let cfg = from_python_yaml(yaml);
+        assert_eq!(
+            cfg.approval,
+            ApprovalConfig {
+                timeout: 120,
+                ..ApprovalConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn both_approval_block_names_in_one_document_load_and_the_own_block_wins() {
+        let yaml = "max_turns: 7\napproval:\n  timeout: 45\napprovals:\n  timeout: 120\n";
+        let cfg = from_python_yaml(yaml);
+        assert_eq!(cfg.approval.timeout, 45);
+        assert_eq!(cfg.max_turns, 7);
     }
 
     #[test]
@@ -535,5 +1023,71 @@ mod tests {
         let back: ProxyConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.http_proxy, Some("http://proxy:8080".to_string()));
         assert_eq!(back.socks_proxy, None);
+    }
+
+    #[test]
+    fn display_settings_yaml_parses() {
+        let yaml = "\
+display:
+  skin: dark
+  theme: gruvbox
+  language: ru
+";
+        let cfg: GatewayConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.display.skin.as_deref(), Some("dark"));
+        assert_eq!(cfg.display.theme.as_deref(), Some("gruvbox"));
+        assert_eq!(cfg.display.language.as_deref(), Some("ru"));
+    }
+
+    #[test]
+    fn display_settings_json_parses() {
+        let json = r#"{"display": {"skin": "light", "theme": "solarized", "language": "en"}}"#;
+        let cfg: GatewayConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.display.skin.as_deref(), Some("light"));
+        assert_eq!(cfg.display.theme.as_deref(), Some("solarized"));
+        assert_eq!(cfg.display.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn display_tool_icons_default_on_and_roundtrip_opt_out() {
+        let default = serde_yaml::to_value(GatewayConfig::default()).unwrap();
+        assert_eq!(default["display"]["tool_icons"].as_bool(), Some(true));
+        let config: GatewayConfig = serde_yaml::from_str("display: {tool_icons: false}").unwrap();
+        let serialized = serde_yaml::to_value(config).unwrap();
+        assert_eq!(serialized["display"]["tool_icons"].as_bool(), Some(false));
+        let config: GatewayConfig = serde_yaml::from_str("display: {language: ru}").unwrap();
+        let serialized = serde_yaml::to_value(config).unwrap();
+        assert_eq!(serialized["display"]["tool_icons"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn display_show_reasoning_defaults_on_and_roundtrips_opt_out() {
+        let default = serde_yaml::to_value(GatewayConfig::default()).unwrap();
+        assert_eq!(default["display"]["show_reasoning"].as_bool(), Some(true));
+        let config: GatewayConfig =
+            serde_yaml::from_str("display: {show_reasoning: false}").unwrap();
+        assert!(!config.display.show_reasoning);
+        let serialized = serde_yaml::to_value(config).unwrap();
+        assert_eq!(
+            serialized["display"]["show_reasoning"].as_bool(),
+            Some(false)
+        );
+        let config: GatewayConfig = serde_yaml::from_str("display: {language: ru}").unwrap();
+        assert!(config.display.show_reasoning);
+    }
+
+    #[test]
+    fn terminal_cwd_of_the_python_config_is_the_working_folder() {
+        let cfg: GatewayConfig = serde_yaml::from_str("terminal:\n  cwd: /srv/bot").unwrap();
+        assert_eq!(cfg.terminal.workdir.as_deref(), Some("/srv/bot"));
+    }
+
+    #[test]
+    fn display_settings_defaults_without_section() {
+        let cfg: GatewayConfig = serde_yaml::from_str("max_turns: 5").unwrap();
+        assert_eq!(cfg.display, DisplaySettings::default());
+        assert!(cfg.display.skin.is_none());
+        assert!(cfg.display.theme.is_none());
+        assert!(cfg.display.language.is_none());
     }
 }

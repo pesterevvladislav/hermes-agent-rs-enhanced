@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hermes_core::AgentError;
+use tokio::sync::watch;
 
 /// Thread-safe interrupt controller for the agent loop.
 ///
@@ -30,18 +31,25 @@ use hermes_core::AgentError;
 /// ```
 #[derive(Debug, Clone)]
 pub struct InterruptController {
-    /// Atomic flag — set to `true` when an interrupt is requested.
-    flag: Arc<AtomicBool>,
+    /// Interrupt flag — `true` when an interrupt is requested. A watch channel
+    /// (not `Notify`) keeps a signal that arrives before anyone waits for it,
+    /// which [`Self::cancelled`] relies on.
+    flag: Arc<watch::Sender<bool>>,
     /// Optional redirect message that triggered the interrupt.
     redirect_message: Arc<Mutex<Option<String>>>,
+    /// The pending interrupt hands the turn over to a queued input instead of
+    /// stopping the work (Ctrl+Enter in the TUI). Kept apart from `flag`: the
+    /// agent loop clears the interrupt on its way out, before its caller asks.
+    hand_over: Arc<AtomicBool>,
 }
 
 impl InterruptController {
     /// Create a new interrupt controller in the non-interrupted state.
     pub fn new() -> Self {
         Self {
-            flag: Arc::new(AtomicBool::new(false)),
+            flag: Arc::new(watch::channel(false).0),
             redirect_message: Arc::new(Mutex::new(None)),
+            hand_over: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -50,17 +58,41 @@ impl InterruptController {
     /// Optionally provide a redirect message (e.g. new user input that
     /// should be processed instead of continuing the current tool chain).
     pub fn interrupt(&self, message: Option<String>) {
+        self.raise(message, false);
+    }
+
+    /// Interrupt the loop so that a queued input can run next. Same as
+    /// [`Self::interrupt`], and the caller can tell it apart with
+    /// [`Self::take_hand_over`]: a goal stays active over such an interrupt.
+    pub fn interrupt_for_next_input(&self) {
+        // A stop that is already pending (Ctrl+C, /stop) stays a stop.
+        if self.is_interrupted() && !self.hand_over.load(Ordering::SeqCst) {
+            return;
+        }
+        self.raise(None, true);
+    }
+
+    /// Whether the last interrupt came from [`Self::interrupt_for_next_input`].
+    /// Takes the mark, so it never reaches the next turn.
+    pub fn take_hand_over(&self) -> bool {
+        self.hand_over.swap(false, Ordering::SeqCst)
+    }
+
+    fn raise(&self, message: Option<String>, hand_over: bool) {
         if let Ok(mut guard) = self.redirect_message.lock() {
             *guard = message;
         }
+        // A later plain interrupt (Ctrl+C) overrules an earlier hand-over.
+        self.hand_over.store(hand_over, Ordering::SeqCst);
         // Set the flag AFTER storing the message so readers always see
-        // a consistent (flag=true, message=Some) pair.
-        self.flag.store(true, Ordering::Release);
+        // a consistent (flag=true, message=Some) pair. `send_replace` stores
+        // the value even when no receiver exists and needs no async context.
+        self.flag.send_replace(true);
     }
 
     /// Clear any pending interrupt request.
     pub fn clear_interrupt(&self) {
-        self.flag.store(false, Ordering::Release);
+        self.flag.send_replace(false);
         if let Ok(mut guard) = self.redirect_message.lock() {
             *guard = None;
         }
@@ -68,7 +100,17 @@ impl InterruptController {
 
     /// Check whether an interrupt has been requested.
     pub fn is_interrupted(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        *self.flag.borrow()
+    }
+
+    /// Resolve when an interrupt is requested; at once if one is already pending.
+    ///
+    /// Does not consume the interrupt: the caller still takes it with
+    /// [`Self::take_interrupt_graceful`] or [`Self::check_interrupt`].
+    pub async fn cancelled(&self) {
+        let mut rx = self.flag.subscribe();
+        // The sender lives in `self`, so the channel cannot close while we wait.
+        let _ = rx.wait_for(|interrupted| *interrupted).await;
     }
 
     /// If an interrupt is pending, consume it (clear flag + redirect) and return `Some(redirect)`.
@@ -117,6 +159,7 @@ impl Default for InterruptController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn test_new_controller_is_not_interrupted() {
@@ -177,5 +220,89 @@ mod tests {
 
         ctrl1.interrupt(Some("shared".into()));
         assert!(ctrl2.is_interrupted());
+    }
+
+    #[tokio::test]
+    async fn cancelled_resolves_when_interrupt_came_before_the_call() {
+        let ctrl = InterruptController::new();
+        ctrl.interrupt(None);
+
+        // Only a guard against a hang; the wait resolves at once.
+        tokio::time::timeout(Duration::from_secs(10), ctrl.cancelled())
+            .await
+            .expect("cancelled() must resolve at once for a pending interrupt");
+        // The wait does not consume the interrupt.
+        assert!(ctrl.is_interrupted());
+    }
+
+    #[tokio::test]
+    async fn cancelled_resolves_when_interrupt_comes_later_from_another_thread() {
+        let ctrl = InterruptController::new();
+        let remote = ctrl.clone();
+        let waiter = tokio::spawn(async move { ctrl.cancelled().await });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        std::thread::spawn(move || remote.interrupt(Some("later".into())))
+            .join()
+            .unwrap();
+
+        // Only a guard against a hang; the waiter resolves right after the interrupt.
+        tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("cancelled() must resolve after the interrupt")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_does_not_resolve_without_interrupt() {
+        let ctrl = InterruptController::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), ctrl.cancelled())
+                .await
+                .is_err()
+        );
+
+        // A cleared interrupt is no interrupt.
+        ctrl.interrupt(None);
+        ctrl.clear_interrupt();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), ctrl.cancelled())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn hand_over_interrupt_is_marked_and_the_mark_is_taken_once() {
+        let ctrl = InterruptController::new();
+        assert!(!ctrl.take_hand_over());
+
+        ctrl.interrupt_for_next_input();
+        assert!(ctrl.is_interrupted());
+        // The agent loop clears the interrupt on its way out; the mark stays.
+        assert!(ctrl.take_interrupt_graceful().is_some());
+        assert!(ctrl.take_hand_over());
+        assert!(
+            !ctrl.take_hand_over(),
+            "the mark must not reach the next turn"
+        );
+    }
+
+    #[test]
+    fn plain_interrupt_is_not_a_hand_over_and_overrules_one() {
+        let ctrl = InterruptController::new();
+        ctrl.interrupt(None);
+        assert!(!ctrl.take_hand_over());
+
+        // Ctrl+C after Ctrl+Enter, and Ctrl+Enter after Ctrl+C: both stop.
+        ctrl.clear_interrupt();
+        ctrl.interrupt_for_next_input();
+        ctrl.interrupt(None);
+        assert!(!ctrl.take_hand_over());
+        ctrl.clear_interrupt();
+        ctrl.interrupt(None);
+        ctrl.interrupt_for_next_input();
+        assert!(!ctrl.take_hand_over());
     }
 }

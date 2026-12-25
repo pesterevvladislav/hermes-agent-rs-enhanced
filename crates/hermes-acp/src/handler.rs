@@ -3,9 +3,10 @@
 //! Mirrors the Python `acp_adapter/server.py` HermesACPAgent class.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::events::{AcpEvent, EventSink};
 use crate::permissions::PermissionStore;
@@ -16,6 +17,40 @@ use crate::session::{SessionManager, SessionPhase};
 #[async_trait::async_trait]
 pub trait AcpHandler: Send + Sync {
     async fn handle_request(&self, request: AcpRequest) -> AcpResponse;
+}
+
+/// One prompt of the editor for the agent.
+pub struct PromptTurn {
+    pub session_id: String,
+    pub cwd: String,
+    /// The messages of the earlier turns of the session.
+    pub history: Vec<Value>,
+    pub text: String,
+    /// Fires when the editor cancels the turn.
+    pub cancel: CancellationToken,
+}
+
+pub struct PromptReply {
+    pub answer: String,
+    /// The messages of the session with this turn.
+    pub history: Vec<Value>,
+}
+
+/// Runs the agent for a prompt. The binary that has the agent implements it.
+#[async_trait::async_trait]
+pub trait PromptRunner: Send + Sync {
+    async fn run(&self, turn: PromptTurn) -> Result<PromptReply, String>;
+}
+
+/// `sessionId` of the protocol; `session_id` as this server wrote it before.
+fn session_param(p: &serde_json::Map<String, Value>) -> &str {
+    param_str(p, "sessionId")
+        .or_else(|| param_str(p, "session_id"))
+        .unwrap_or("")
+}
+
+fn stopped(id: Option<Value>, reason: &str) -> AcpResponse {
+    AcpResponse::success(id, json!({"stopReason": reason, "stop_reason": reason}))
 }
 
 // ---------------------------------------------------------------------------
@@ -77,6 +112,8 @@ pub struct HermesAcpHandler {
     pub event_sink: Arc<EventSink>,
     pub permission_store: Arc<PermissionStore>,
     version: String,
+    runner: Option<Arc<dyn PromptRunner>>,
+    running: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl HermesAcpHandler {
@@ -90,6 +127,65 @@ impl HermesAcpHandler {
             event_sink,
             permission_store,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            runner: None,
+            running: Mutex::default(),
+        }
+    }
+
+    pub fn with_runner(mut self, runner: Arc<dyn PromptRunner>) -> Self {
+        self.runner = Some(runner);
+        self
+    }
+
+    async fn run_prompt(&self, id: Option<Value>, session_id: &str, text: String) -> AcpResponse {
+        let Some(runner) = self.runner.clone() else {
+            return AcpResponse::error(id, -32603, "No agent is connected to this server");
+        };
+        let Some(state) = self.session_manager.get_session(session_id) else {
+            return AcpResponse::error(id, -32602, format!("Session not found: {session_id}"));
+        };
+        let cancel = CancellationToken::new();
+        {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if running.contains_key(session_id) {
+                return AcpResponse::error(id, -32603, "A prompt already runs in this session");
+            }
+            running.insert(session_id.to_string(), cancel.clone());
+        }
+        self.session_manager
+            .set_phase(session_id, SessionPhase::Active);
+        let reply = runner
+            .run(PromptTurn {
+                session_id: session_id.to_string(),
+                cwd: state.cwd,
+                history: state.history,
+                text,
+                cancel: cancel.clone(),
+            })
+            .await;
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        self.session_manager
+            .set_phase(session_id, SessionPhase::Idle);
+        match reply {
+            Ok(reply) => {
+                self.session_manager.set_history(session_id, reply.history);
+                if !reply.answer.is_empty() {
+                    self.event_sink
+                        .push(AcpEvent::message_complete(session_id, &reply.answer));
+                }
+                stopped(
+                    id,
+                    if cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "end_turn"
+                    },
+                )
+            }
+            Err(e) => AcpResponse::error(id, -32603, e),
         }
     }
 
@@ -217,7 +313,10 @@ impl AcpHandler for HermesAcpHandler {
                     .and_then(|p| param_str(p, "cwd"))
                     .unwrap_or(".");
                 let state = self.session_manager.create_session(cwd);
-                AcpResponse::success(request.id, json!({"session_id": state.session_id}))
+                AcpResponse::success(
+                    request.id,
+                    json!({"sessionId": state.session_id, "session_id": state.session_id}),
+                )
             }
 
             AcpMethod::LoadSession => {
@@ -289,9 +388,15 @@ impl AcpHandler for HermesAcpHandler {
             }
 
             AcpMethod::Cancel => {
-                let session_id = params_obj(&request.params)
-                    .and_then(|p| param_str(p, "session_id"))
-                    .unwrap_or("");
+                let session_id = params_obj(&request.params).map(session_param).unwrap_or("");
+                if let Some(cancel) = self
+                    .running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(session_id)
+                {
+                    cancel.cancel();
+                }
                 self.session_manager
                     .set_phase(session_id, SessionPhase::Cancelled);
                 tracing::info!("Cancelled session {}", session_id);
@@ -303,7 +408,7 @@ impl AcpHandler for HermesAcpHandler {
                 let Some(p) = params_obj(&request.params) else {
                     return AcpResponse::error(request.id, -32602, "Missing params");
                 };
-                let session_id = param_str(p, "session_id").unwrap_or("");
+                let session_id = session_param(p);
 
                 if self.session_manager.get_session(session_id).is_none() {
                     return AcpResponse::error(
@@ -333,7 +438,7 @@ impl AcpHandler for HermesAcpHandler {
                 };
 
                 if user_text.trim().is_empty() {
-                    return AcpResponse::success(request.id, json!({"stop_reason": "end_turn"}));
+                    return stopped(request.id, "end_turn");
                 }
 
                 // Intercept slash commands
@@ -341,30 +446,11 @@ impl AcpHandler for HermesAcpHandler {
                     if let Some(response_text) = self.handle_slash_command(&user_text, session_id) {
                         self.event_sink
                             .push(AcpEvent::message_complete(session_id, &response_text));
-                        return AcpResponse::success(
-                            request.id,
-                            json!({"stop_reason": "end_turn"}),
-                        );
+                        return stopped(request.id, "end_turn");
                     }
                 }
 
-                self.session_manager
-                    .set_phase(session_id, SessionPhase::Active);
-
-                // For now, echo a placeholder response.
-                // Real integration would dispatch to the agent loop here.
-                let response_text = format!(
-                    "Received prompt on session {}: {}",
-                    session_id,
-                    &user_text[..user_text.len().min(100)]
-                );
-                self.event_sink
-                    .push(AcpEvent::message_complete(session_id, &response_text));
-
-                self.session_manager
-                    .set_phase(session_id, SessionPhase::Idle);
-
-                AcpResponse::success(request.id, json!({"stop_reason": "end_turn"}))
+                self.run_prompt(request.id, session_id, user_text).await
             }
 
             // -- Session configuration --------------------------------------
@@ -642,6 +728,48 @@ mod tests {
             resp.result.unwrap()["stop_reason"].as_str().unwrap(),
             "end_turn"
         );
+    }
+
+    /// Answers a prompt with its own text.
+    struct Echo;
+
+    #[async_trait::async_trait]
+    impl PromptRunner for Echo {
+        async fn run(&self, turn: PromptTurn) -> Result<PromptReply, String> {
+            Ok(PromptReply {
+                answer: turn.text,
+                history: turn.history,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn long_cyrillic_prompt_does_not_panic() {
+        let handler = make_handler().with_runner(Arc::new(Echo));
+        let req = AcpRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "session/new".into(),
+            params: Some(json!({"cwd": "."})),
+        };
+        let resp = handler.handle_request(req).await;
+        let session_id = resp.result.unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // One ASCII letter puts byte 100 inside a two-byte letter.
+        let req = AcpRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(2)),
+            method: "prompt".into(),
+            params: Some(json!({
+                "session_id": session_id,
+                "text": format!("a{}", "я".repeat(200)),
+            })),
+        };
+        let resp = handler.handle_request(req).await;
+        assert!(resp.result.is_some());
     }
 
     #[tokio::test]

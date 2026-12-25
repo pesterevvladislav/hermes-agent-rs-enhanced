@@ -4,14 +4,18 @@
 //! reset policies, cross-platform session continuity, and group-session
 //! per-user isolation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+use tracing::warn;
 use uuid::Uuid;
 
-use chrono::Timelike;
 use hermes_config::session::{SessionResetPolicy, SessionType};
 use hermes_core::types::Message;
 
@@ -56,6 +60,39 @@ pub struct Session {
 
     /// The type of this session (DM, Group, Thread).
     pub session_type: SessionType,
+
+    /// What the chat set with its commands (`/model`, `/yolo` ...), as the gateway wrote it.
+    /// It is kept here so that it is stored with the session.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub settings: serde_json::Value,
+
+    /// The turn that runs now. Found in a stored session, it is a turn that a restart cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_turn: Option<RunningTurn>,
+
+    /// The reset policy dropped messages and the chat has not heard of it yet.
+    #[serde(default)]
+    pub policy_reset: bool,
+}
+
+/// Who started a turn: the rest of the address is in the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningTurn {
+    pub user_id: String,
+    pub is_dm: bool,
+}
+
+/// Whether the clock passed `at_hour` between `last` and `now` (both local time).
+fn passed_hour(last: NaiveDateTime, now: NaiveDateTime, at_hour: u8) -> bool {
+    let Some(today) = now.date().and_hms_opt(u32::from(at_hour), 0, 0) else {
+        return false;
+    };
+    let latest = if now < today {
+        today - chrono::Duration::days(1)
+    } else {
+        today
+    };
+    last < latest
 }
 
 impl Session {
@@ -78,6 +115,9 @@ impl Session {
             last_active_at: now,
             reset_policy,
             session_type,
+            settings: serde_json::Value::Null,
+            running_turn: None,
+            policy_reset: false,
         }
     }
 
@@ -86,36 +126,42 @@ impl Session {
         self.last_active_at = Utc::now();
     }
 
+    /// Drop the messages and begin anew.
+    fn reset(&mut self) {
+        self.messages.clear();
+        self.created_at = Utc::now();
+        self.last_active_at = self.created_at;
+    }
+
+    /// `reset` by the reset policy: the chat hears of it when something was dropped.
+    fn reset_by_policy(&mut self) {
+        self.policy_reset |= !self.messages.is_empty();
+        self.reset();
+    }
+
     /// Check whether this session should be reset based on its reset policy
     /// and the current time.
     pub fn should_reset(&self) -> bool {
+        let idle = |minutes: u64| {
+            let elapsed = Utc::now().signed_duration_since(self.last_active_at);
+            elapsed.num_minutes() >= minutes as i64
+        };
+        // The hour of the config is the hour of the user's clock.
+        let daily = |at_hour: u8| {
+            passed_hour(
+                self.last_active_at.with_timezone(&Local).naive_local(),
+                Local::now().naive_local(),
+                at_hour,
+            )
+        };
         match &self.reset_policy {
             SessionResetPolicy::None => false,
-            SessionResetPolicy::Idle { timeout_minutes } => {
-                let elapsed = Utc::now()
-                    .signed_duration_since(self.last_active_at)
-                    .num_minutes();
-                elapsed >= *timeout_minutes as i64
-            }
-            SessionResetPolicy::Daily { at_hour } => {
-                // Reset if current hour matches and we haven't reset today
-                let now = Utc::now();
-                now.time().hour() as u8 == *at_hour
-                    && now.date_naive() != self.last_active_at.date_naive()
-            }
+            SessionResetPolicy::Idle { timeout_minutes } => idle(*timeout_minutes),
+            SessionResetPolicy::Daily { at_hour } => daily(*at_hour),
             SessionResetPolicy::Both {
                 daily: DailyReset { at_hour },
                 idle: IdleReset { timeout_minutes },
-            } => {
-                // Reset if either condition is met
-                let idle_elapsed = Utc::now()
-                    .signed_duration_since(self.last_active_at)
-                    .num_minutes();
-                let now = Utc::now();
-                idle_elapsed >= *timeout_minutes as i64
-                    || (now.time().hour() as u8 == *at_hour
-                        && now.date_naive() != self.last_active_at.date_naive())
-            }
+            } => idle(*timeout_minutes) || daily(*at_hour),
         }
     }
 }
@@ -261,28 +307,283 @@ pub struct SessionManager {
 
     /// Whether group sessions use per-user isolation.
     group_sessions_per_user: bool,
+
+    /// Platforms whose groups share one session although `group_sessions_per_user` is on.
+    shared_group_platforms: HashSet<String>,
+
+    /// Folder with one file per session. `None`: the sessions live in memory only.
+    store: Option<PathBuf>,
+
+    /// Counts the changes that go to the store, so that an older one never replaces a newer.
+    changes: AtomicU64,
+
+    /// The lock of each file of the store, with the number of the change that it holds.
+    files: std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex<u64>>>>,
+}
+
+/// A change of a session file: taken under the lock of the sessions, written outside of it.
+struct StoreWrite {
+    key: String,
+    path: PathBuf,
+    change: u64,
+    /// `None`: the session has nothing to keep, the file goes.
+    text: Option<Vec<u8>>,
+    file: Arc<std::sync::Mutex<u64>>,
+}
+
+impl StoreWrite {
+    fn run(self) {
+        let mut written = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if *written > self.change {
+            return;
+        }
+        let saved = match &self.text {
+            Some(text) => write_private(&self.path, text),
+            None => match std::fs::remove_file(&self.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        match saved {
+            Ok(()) => *written = self.change,
+            Err(e) => {
+                warn!(session = %self.key, file = %self.path.display(), error = %e, "the chat session was not stored")
+            }
+        }
+    }
+}
+
+/// Write `text` to `path` in one step: a crash leaves the old file or the new one. The folder
+/// and the file are for the owner only, because a chat can hold secrets.
+fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    if let Some(dir) = path.parent() {
+        folder.create(dir)?;
+    }
+    let aside = path.with_extension("tmp");
+    let mut file = options.open(&aside)?;
+    file.write_all(text)?;
+    file.sync_all()?;
+    std::fs::rename(&aside, path)
 }
 
 impl SessionManager {
     /// Create a new `SessionManager` with the given config.
     pub fn new(config: SessionConfig) -> Self {
-        let group_sessions_per_user = false; // Will be overridden per-platform
         Self {
             sessions: RwLock::new(HashMap::new()),
             config,
             user_sessions: RwLock::new(HashMap::new()),
-            group_sessions_per_user,
+            group_sessions_per_user: false,
+            shared_group_platforms: HashSet::new(),
+            store: None,
+            changes: AtomicU64::new(0),
+            files: std::sync::Mutex::default(),
         }
     }
 
-    /// Create a `SessionManager` with explicit group_sessions_per_user setting.
-    pub fn with_group_isolation(config: SessionConfig, group_sessions_per_user: bool) -> Self {
+    /// Create a `SessionManager` where each member of a group has an own session, except on
+    /// the platforms `shared`.
+    pub fn with_group_isolation(
+        config: SessionConfig,
+        shared: impl IntoIterator<Item = String>,
+    ) -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
-            config,
-            user_sessions: RwLock::new(HashMap::new()),
-            group_sessions_per_user,
+            group_sessions_per_user: true,
+            shared_group_platforms: shared.into_iter().collect(),
+            ..Self::new(config)
         }
+    }
+
+    /// Keep the sessions in the folder `dir` and go on with those that are there. A file that
+    /// cannot be read is a line in the log, never a reason not to start.
+    pub fn with_store(mut self, dir: PathBuf) -> Self {
+        let mut sessions = HashMap::new();
+        let mut user_sessions: HashMap<String, Vec<String>> = HashMap::new();
+        let files = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                warn!(folder = %dir.display(), error = %e, "cannot read the stored chat sessions");
+                Vec::new()
+            }
+        };
+        for path in files {
+            let read = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    serde_json::from_slice::<(String, Session)>(&text).map_err(|e| e.to_string())
+                });
+            match read {
+                Ok((key, mut session)) => {
+                    // The policy of the config counts now, not the one of the last run.
+                    session.reset_policy =
+                        self.effective_reset_policy(&session.platform, session.session_type);
+                    user_sessions
+                        .entry(session.user_id.clone())
+                        .or_default()
+                        .push(key.clone());
+                    sessions.insert(key, session);
+                }
+                Err(e) => {
+                    warn!(file = %path.display(), error = %e, "a stored chat session was skipped");
+                }
+            }
+        }
+        self.sessions = RwLock::new(sessions);
+        self.user_sessions = RwLock::new(user_sessions);
+        self.store = Some(dir);
+        self
+    }
+
+    /// The file of the session `key`: a chat id can hold any character, so the name is a hash.
+    fn file_of(&self, key: &str) -> Option<PathBuf> {
+        let hash: String = Sha256::digest(key)
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Some(self.store.as_ref()?.join(format!("{hash}.json")))
+    }
+
+    /// What the store has to write for `session`; `None` without a store. Call it under the
+    /// lock of the sessions: the order of the calls is the order of the changes. A session with
+    /// nothing to keep has no file.
+    // Every change writes the whole session, about twice per turn; append to a log
+    // per session if chats with megabytes of history slow the bot down.
+    fn snapshot(&self, key: &str, session: &Session) -> Option<StoreWrite> {
+        let path = self.file_of(key)?;
+        let empty = session.messages.is_empty()
+            && session.settings.is_null()
+            && session.running_turn.is_none()
+            && !session.policy_reset;
+        let text = if empty {
+            None
+        } else {
+            match serde_json::to_vec(&(key, session)) {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    warn!(session = key, error = %e, "the chat session was not stored");
+                    return None;
+                }
+            }
+        };
+        Some(self.write_of(key, path, text))
+    }
+
+    fn write_of(&self, key: &str, path: PathBuf, text: Option<Vec<u8>>) -> StoreWrite {
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        StoreWrite {
+            key: key.to_string(),
+            change: self.changes.fetch_add(1, Ordering::Relaxed) + 1,
+            file: files.entry(path.clone()).or_default().clone(),
+            path,
+            text,
+        }
+    }
+
+    /// Write changes to the store, outside of the lock of the sessions: a slow disk must not
+    /// stop the other chats.
+    async fn store(&self, writes: impl IntoIterator<Item = StoreWrite>) {
+        for write in writes {
+            if let Err(e) = tokio::task::spawn_blocking(move || write.run()).await {
+                warn!(error = %e, "a chat session was not stored");
+            }
+        }
+    }
+
+    /// Change the session `key` and store it. None when there is no such session.
+    async fn change<R>(&self, key: &str, change: impl FnOnce(&mut Session) -> R) -> Option<R> {
+        let (result, write) = {
+            let mut sessions = self.sessions.write().await;
+            let session = sessions.get_mut(key)?;
+            (change(session), self.snapshot(key, session))
+        };
+        self.store(write).await;
+        Some(result)
+    }
+
+    /// Keep what the chat of `key` set with its commands.
+    pub async fn set_settings(&self, key: &str, settings: serde_json::Value) {
+        let known = self.sessions.read().await;
+        if known.get(key).is_none_or(|s| s.settings == settings) {
+            return;
+        }
+        drop(known);
+        self.change(key, |session| session.settings = settings)
+            .await;
+    }
+
+    /// The settings of every session that has some, by session key. For the start of the
+    /// gateway, before anything else uses the sessions.
+    pub fn stored_settings(&self) -> Vec<(String, serde_json::Value)> {
+        let Ok(sessions) = self.sessions.try_read() else {
+            return Vec::new();
+        };
+        sessions
+            .iter()
+            .filter(|(_, session)| !session.settings.is_null())
+            .map(|(key, session)| (key.clone(), session.settings.clone()))
+            .collect()
+    }
+
+    /// Say which turn runs in the session `key`; `None` when it ended.
+    pub async fn set_running_turn(&self, key: &str, turn: Option<RunningTurn>) {
+        self.change(key, |session| session.running_turn = turn)
+            .await;
+    }
+
+    /// The sessions whose turn was cut by the end of the last run. Their marks are gone from
+    /// the store before anyone acts on them, so a turn that kills the bot is not tried again.
+    pub async fn take_cut_turns(&self) -> Vec<(Session, RunningTurn)> {
+        let mut sessions = self.sessions.write().await;
+        let mut cut = Vec::new();
+        let mut writes = Vec::new();
+        for (key, session) in sessions.iter_mut() {
+            if let Some(turn) = session.running_turn.take() {
+                writes.extend(self.snapshot(key, session));
+                cut.push((session.clone(), turn));
+            }
+        }
+        drop(sessions);
+        self.store(writes).await;
+        cut
+    }
+
+    /// Whether the reset policy dropped the messages of `key` since the last call.
+    pub async fn take_policy_reset(&self, key: &str) -> bool {
+        let sessions = self.sessions.read().await;
+        if !sessions.get(key).is_some_and(|s| s.policy_reset) {
+            return false;
+        }
+        drop(sessions);
+        self.change(key, |session| std::mem::take(&mut session.policy_reset))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Whether the members of the group `chat_id` have one session together.
+    pub fn is_shared_group(&self, platform: &str, chat_id: &str) -> bool {
+        // As in the reference, a topic of a group is one conversation of all its members.
+        let topic = platform == "telegram" && chat_id.contains(':');
+        Self::infer_session_type(chat_id) == SessionType::Group
+            && (topic
+                || !self.group_sessions_per_user
+                || self.shared_group_platforms.contains(platform))
     }
 
     /// Determine the effective reset policy for a session, applying
@@ -306,8 +607,9 @@ impl SessionManager {
 
     /// Compose the canonical session key for platform/chat/user.
     pub fn compose_session_key(&self, platform: &str, chat_id: &str, user_id: &str) -> String {
-        let session_type = Self::infer_session_type(chat_id);
-        if self.group_sessions_per_user && session_type == SessionType::Group {
+        if Self::infer_session_type(chat_id) == SessionType::Group
+            && !self.is_shared_group(platform, chat_id)
+        {
             format!("{}:{}:{}", platform, chat_id, user_id)
         } else {
             format!("{}:{}", platform, chat_id)
@@ -333,16 +635,19 @@ impl SessionManager {
         let mut sessions = self.sessions.write().await;
 
         if let Some(session) = sessions.get_mut(&session_key) {
+            let mut write = None;
             // Check if reset is needed
             if session.should_reset() {
                 // Reset: clear messages but keep the session alive
-                session.messages.clear();
-                session.created_at = Utc::now();
-                session.last_active_at = Utc::now();
+                session.reset_by_policy();
+                write = self.snapshot(&session_key, session);
             } else {
                 session.touch();
             }
-            return session.clone();
+            let session = session.clone();
+            drop(sessions);
+            self.store(write).await;
+            return session;
         }
 
         // Create new session
@@ -363,21 +668,21 @@ impl SessionManager {
 
     /// Reset a session by ID, clearing all messages.
     pub async fn reset_session(&self, session_id: &str) {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(session_id) {
-            session.messages.clear();
-            session.created_at = Utc::now();
-            session.last_active_at = Utc::now();
-        }
+        self.change(session_id, Session::reset).await;
     }
 
     /// Add a message to a session.
     pub async fn add_message(&self, session_id: &str, message: Message) {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(session_id) {
-            session.messages.push(message);
-            session.last_active_at = Utc::now();
-        }
+        self.add_messages(session_id, vec![message]).await;
+    }
+
+    /// Add several messages to a session with one write to the store.
+    pub async fn add_messages(&self, session_id: &str, messages: Vec<Message>) {
+        self.change(session_id, |session| {
+            session.messages.extend(messages);
+            session.touch();
+        })
+        .await;
     }
 
     /// Retrieve all messages for a session.
@@ -391,25 +696,25 @@ impl SessionManager {
 
     /// Replace all messages for a session.
     pub async fn replace_messages(&self, session_id: &str, messages: Vec<Message>) -> bool {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(session_id) {
+        self.change(session_id, |session| {
             session.messages = messages;
-            session.last_active_at = Utc::now();
-            return true;
-        }
-        false
+            session.touch();
+        })
+        .await
+        .is_some()
     }
 
     /// Pop the latest message from a session.
     pub async fn pop_last_message(&self, session_id: &str) -> Option<Message> {
-        let mut sessions = self.sessions.write().await;
-        sessions.get_mut(session_id).and_then(|s| {
-            let popped = s.messages.pop();
+        self.change(session_id, |session| {
+            let popped = session.messages.pop();
             if popped.is_some() {
-                s.last_active_at = Utc::now();
+                session.touch();
             }
             popped
         })
+        .await
+        .flatten()
     }
 
     /// Get a session by its ID.
@@ -447,13 +752,20 @@ impl SessionManager {
     /// Remove a session entirely.
     pub async fn remove_session(&self, session_id: &str) {
         let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.remove(session_id) {
-            // Clean up user_sessions index
-            let mut user_sessions = self.user_sessions.write().await;
-            if let Some(ids) = user_sessions.get_mut(&session.user_id) {
-                ids.retain(|id| id != session_id);
-            }
+        let Some(session) = sessions.remove(session_id) else {
+            return;
+        };
+        let gone = self
+            .file_of(session_id)
+            .map(|path| self.write_of(session_id, path, None));
+        // Clean up user_sessions index
+        let mut user_sessions = self.user_sessions.write().await;
+        if let Some(ids) = user_sessions.get_mut(&session.user_id) {
+            ids.retain(|id| id != session_id);
         }
+        drop(user_sessions);
+        drop(sessions);
+        self.store(gone).await;
     }
 
     /// Return the number of active sessions.
@@ -469,16 +781,18 @@ impl SessionManager {
     /// Check whether a session should be reset and perform reset if needed.
     /// Called periodically or before each interaction.
     pub async fn check_and_reset_if_needed(&self, session_id: &str) -> bool {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(session_id) {
-            if session.should_reset() {
-                session.messages.clear();
-                session.created_at = Utc::now();
-                session.last_active_at = Utc::now();
-                return true;
+        let write = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get_mut(session_id) {
+                Some(session) if session.should_reset() => {
+                    session.reset_by_policy();
+                    self.snapshot(session_id, session)
+                }
+                _ => return false,
             }
-        }
-        false
+        };
+        self.store(write).await;
+        true
     }
 
     /// Build a `SessionContext` for the given session, populating it with
@@ -508,21 +822,25 @@ impl SessionManager {
         all
     }
 
-    /// Expire idle sessions according to their reset policy.
+    /// Reset the sessions that are due according to their reset policy: the messages go, the
+    /// entry stays, so that the next message of the chat can tell it.
     ///
-    /// Returns the number of removed sessions.
-    pub async fn expire_idle_sessions(&self) -> usize {
+    /// Returns the number of sessions that lost messages.
+    /// `running` names the sessions with a turn in work: they stay.
+    pub async fn expire_idle_sessions(&self, running: impl Fn(&str) -> bool) -> usize {
         let mut sessions = self.sessions.write().await;
-        let before = sessions.len();
-        let stale_ids: Vec<String> = sessions
-            .iter()
-            .filter(|(_, s)| s.should_reset())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &stale_ids {
-            sessions.remove(id);
+        let mut expired = 0;
+        let mut writes = Vec::new();
+        for (key, session) in sessions.iter_mut() {
+            if !session.messages.is_empty() && session.should_reset() && !running(key) {
+                session.reset_by_policy();
+                writes.extend(self.snapshot(key, session));
+                expired += 1;
+            }
         }
-        before.saturating_sub(sessions.len())
+        drop(sessions);
+        self.store(writes).await;
+        expired
     }
 
     /// Infer the session type from the chat_id format.
@@ -674,6 +992,158 @@ mod tests {
         let ctx = ctx.unwrap();
         assert_eq!(ctx.platform, "telegram");
         assert_eq!(ctx.user_id, "user1");
+    }
+
+    fn stored_in(dir: &Path) -> SessionManager {
+        SessionManager::new(SessionConfig::default()).with_store(dir.to_path_buf())
+    }
+
+    fn files_in(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_stored_session_comes_back_and_a_reset_replaces_its_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let key = "telegram:42";
+        let manager = stored_in(&dir);
+        let first = manager.get_or_create_session("telegram", "42", "5").await;
+        manager.add_message(key, Message::user("hello")).await;
+        manager
+            .set_settings(key, serde_json::json!({"model": "second:m"}))
+            .await;
+
+        let again = stored_in(&dir);
+        assert_eq!(again.get_messages(key).await, vec![Message::user("hello")]);
+        let session = again.get_session(key).await.unwrap();
+        assert_eq!(
+            (session.id, session.created_at),
+            (first.id, first.created_at)
+        );
+        assert_eq!(
+            again.stored_settings(),
+            [(key.to_string(), serde_json::json!({"model": "second:m"}))]
+        );
+        assert_eq!(again.get_user_sessions("5").await.len(), 1);
+
+        again.reset_session(key).await;
+        assert!(stored_in(&dir).get_messages(key).await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stored_sessions_are_for_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let manager = stored_in(&dir);
+        manager.get_or_create_session("telegram", "42", "5").await;
+        manager
+            .add_message("telegram:42", Message::user("secret"))
+            .await;
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let files = files_in(&dir);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!((mode(&dir), mode(&files[0])), (0o700, 0o600));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_file_is_skipped_and_the_other_sessions_load() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = stored_in(home.path());
+        manager.get_or_create_session("telegram", "42", "5").await;
+        manager
+            .add_message("telegram:42", Message::user("hello"))
+            .await;
+        std::fs::write(home.path().join("broken.json"), "{\"half\":").unwrap();
+
+        let again = stored_in(home.path());
+        assert_eq!(again.session_count().await, 1);
+        assert_eq!(again.get_messages("telegram:42").await.len(), 1);
+        // The owner can still look at it.
+        assert!(home.path().join("broken.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_cut_turn_is_given_out_once_even_after_another_crash() {
+        let home = tempfile::tempdir().unwrap();
+        let turn = RunningTurn {
+            user_id: "5".into(),
+            is_dm: true,
+        };
+        let manager = stored_in(home.path());
+        manager.get_or_create_session("telegram", "42", "5").await;
+        manager
+            .set_running_turn("telegram:42", Some(turn.clone()))
+            .await;
+
+        let after_crash = stored_in(home.path());
+        let cut = after_crash.take_cut_turns().await;
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].1, turn);
+        // The bot dies again at once: the next start finds no mark.
+        assert!(stored_in(home.path()).take_cut_turns().await.is_empty());
+    }
+
+    #[test]
+    fn a_daily_reset_fires_once_after_the_hour_has_passed() {
+        let at = |text: &str| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap();
+        let last = at("2026-12-23 22:00");
+        assert!(!passed_hour(last, at("2026-12-24 03:59"), 4));
+        assert!(passed_hour(last, at("2026-12-24 04:00"), 4));
+        // The first message of the day comes long after the hour.
+        assert!(passed_hour(last, at("2026-12-24 17:30"), 4));
+        // The chat was active after the hour: not again on this day.
+        assert!(!passed_hour(
+            at("2026-12-24 04:01"),
+            at("2026-12-24 23:59"),
+            4
+        ));
+        assert!(passed_hour(
+            at("2026-12-24 03:00"),
+            at("2026-12-24 04:30"),
+            4
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_policy_reset_is_told_once_and_only_when_messages_were_dropped() {
+        let config = SessionConfig {
+            reset_policy: SessionResetPolicy::Idle { timeout_minutes: 0 },
+            ..SessionConfig::default()
+        };
+        let manager = SessionManager::new(config);
+        let key = "telegram:42";
+        manager.get_or_create_session("telegram", "42", "5").await;
+        manager.get_or_create_session("telegram", "42", "5").await;
+        assert!(!manager.take_policy_reset(key).await);
+
+        manager.add_message(key, Message::user("hello")).await;
+        assert_eq!(manager.expire_idle_sessions(|_| true).await, 0);
+        assert_eq!(manager.expire_idle_sessions(|_| false).await, 1);
+        assert!(manager.get_messages(key).await.is_empty());
+        assert!(manager.take_policy_reset(key).await);
+        assert!(!manager.take_policy_reset(key).await);
+    }
+
+    #[test]
+    fn group_members_have_own_sessions_except_in_topics_and_on_shared_platforms() {
+        let manager =
+            SessionManager::with_group_isolation(SessionConfig::default(), ["slack".to_string()]);
+        let key = |platform, chat| manager.compose_session_key(platform, chat, "5");
+        assert_eq!(key("telegram", "-100"), "telegram:-100:5");
+        assert_eq!(key("telegram", "-100:7"), "telegram:-100:7");
+        assert_eq!(key("telegram", "42"), "telegram:42");
+        assert_eq!(key("slack", "-100"), "slack:-100");
+        assert!(!manager.is_shared_group("telegram", "-100"));
+        assert!(manager.is_shared_group("telegram", "-100:7"));
+        assert!(manager.is_shared_group("slack", "-100"));
+        assert!(!manager.is_shared_group("slack", "42"));
     }
 
     #[tokio::test]

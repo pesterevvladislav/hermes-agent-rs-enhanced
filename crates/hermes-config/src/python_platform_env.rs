@@ -81,10 +81,22 @@ fn apply_dingtalk_env(config: &mut GatewayConfig) {
     }
 }
 
-/// 应用与 Python 文档一致的 `WEIXIN_*` / `DINGTALK_*` 环境变量到 `platforms`。
+/// `TELEGRAM_HOME_CHANNEL` (Python name) fills the home channel of a telegram block that
+/// the config already has: the variable alone must not create a block.
+fn apply_telegram_env(config: &mut GatewayConfig) {
+    if let (Some(v), Some(tg)) = (
+        env_nonempty("TELEGRAM_HOME_CHANNEL"),
+        config.platforms.get_mut("telegram"),
+    ) {
+        tg.home_channel = Some(v);
+    }
+}
+
+/// 应用与 Python 文档一致的 `WEIXIN_*` / `DINGTALK_*` / `TELEGRAM_HOME_CHANNEL` 环境变量到 `platforms`。
 pub fn apply_python_named_platform_env(config: &mut GatewayConfig) {
     apply_weixin_env(config);
     apply_dingtalk_env(config);
+    apply_telegram_env(config);
 }
 
 #[cfg(test)]
@@ -124,6 +136,33 @@ mod tests {
             std::env::remove_var("WEIXIN_TOKEN");
             std::env::remove_var("WEIXIN_DM_POLICY");
             std::env::remove_var("WEIXIN_ALLOWED_USERS");
+        }
+    }
+
+    #[test]
+    fn telegram_home_channel_env_fills_an_existing_block_only() {
+        unsafe {
+            std::env::set_var("TELEGRAM_HOME_CHANNEL", " 123456789 ");
+        }
+        let mut without_block = GatewayConfig::default();
+        apply_python_named_platform_env(&mut without_block);
+        assert!(
+            !without_block.platforms.contains_key("telegram"),
+            "the variable must not create a telegram block"
+        );
+
+        let mut with_block = GatewayConfig::default();
+        let yaml_block = PlatformConfig {
+            home_channel: Some("from-yaml".into()),
+            ..Default::default()
+        };
+        with_block.platforms.insert("telegram".into(), yaml_block);
+        apply_python_named_platform_env(&mut with_block);
+        let tg = with_block.platforms.get("telegram").unwrap();
+        assert_eq!(tg.home_channel.as_deref(), Some("123456789"));
+        assert!(!tg.enabled, "the variable only sets the address");
+        unsafe {
+            std::env::remove_var("TELEGRAM_HOME_CHANNEL");
         }
     }
 

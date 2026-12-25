@@ -6,6 +6,12 @@
 #[cfg(feature = "telegram")]
 pub mod telegram;
 
+#[cfg(feature = "telegram")]
+pub mod telegram_format;
+
+#[cfg(feature = "telegram")]
+pub mod telegram_lock;
+
 #[cfg(feature = "discord")]
 pub mod discord;
 
@@ -59,5 +65,8 @@ pub mod api_server;
 
 #[cfg(feature = "webhook")]
 pub mod webhook;
+
+#[cfg(any(feature = "api-server", feature = "webhook"))]
+mod http_request;
 
 pub mod helpers;

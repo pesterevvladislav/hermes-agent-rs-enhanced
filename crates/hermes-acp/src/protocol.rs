@@ -115,7 +115,7 @@ impl From<&str> for AcpMethod {
             "session/fork" | "fork_session" => Self::ForkSession,
             "session/list" | "list_sessions" => Self::ListSessions,
             "session/cancel" | "cancel" => Self::Cancel,
-            "prompt" => Self::Prompt,
+            "session/prompt" | "prompt" => Self::Prompt,
             "session/set_model" | "set_session_model" => Self::SetSessionModel,
             "session/set_mode" | "set_session_mode" => Self::SetSessionMode,
             "session/set_config" | "set_config_option" => Self::SetConfigOption,

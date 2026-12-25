@@ -86,6 +86,13 @@ impl BasePlatformAdapter {
 
     /// Build a `reqwest::Client` configured with proxy settings if any.
     pub fn build_client(&self) -> Result<Client, GatewayError> {
+        self.client_builder()?.build().map_err(|e| {
+            GatewayError::ConnectionFailed(format!("Failed to build HTTP client: {}", e))
+        })
+    }
+
+    /// The same client before `build`, for an adapter with its own settings.
+    pub fn client_builder(&self) -> Result<reqwest::ClientBuilder, GatewayError> {
         let mut builder = Client::builder();
 
         if let Some(ref http_proxy) = self.proxy.http_proxy {
@@ -102,9 +109,7 @@ impl BasePlatformAdapter {
             builder = builder.proxy(proxy);
         }
 
-        builder.build().map_err(|e| {
-            GatewayError::ConnectionFailed(format!("Failed to build HTTP client: {}", e))
-        })
+        Ok(builder)
     }
 
     /// Mark the adapter as running.

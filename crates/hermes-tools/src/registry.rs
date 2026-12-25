@@ -9,9 +9,44 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use hermes_core::{ToolHandler, ToolSchema};
+use hermes_core::output::truncate_head_tail;
+use hermes_core::tool_cancel::current_tool_cancel;
+use hermes_core::{ToolError, ToolHandler, ToolSchema};
 use serde_json::Value;
 use tracing::warn;
+
+/// Default cap of one tool result, in bytes.
+pub const DEFAULT_MAX_RESULT_SIZE: usize = 50_000;
+
+/// These stop on an interrupt by themselves, or must not be cut in the middle
+/// of a kill sequence.
+const STOPS_ITSELF: [&str; 4] = [
+    "terminal",
+    "execute_code",
+    "delegate_task",
+    "process_registry",
+];
+
+/// Run the handler unless the turn is interrupted first.
+async fn execute_cancellable(
+    name: &str,
+    handler: &dyn ToolHandler,
+    params: Value,
+) -> Result<String, ToolError> {
+    let interrupted = || ToolError::ExecutionFailed("Interrupted by the user".to_string());
+    let cancel = current_tool_cancel();
+    if cancel.is_cancelled() {
+        return Err(interrupted());
+    }
+    if STOPS_ITSELF.contains(&name) {
+        return handler.execute(params).await;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(interrupted()),
+        result = handler.execute(params) => result,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ToolEntry
@@ -49,6 +84,8 @@ pub struct ToolEntry {
 pub struct ToolRegistryInner {
     /// Registered tools keyed by name.
     tools: HashMap<String, ToolEntry>,
+    /// Tool and toolset names that `register` skips.
+    disabled: std::collections::HashSet<String>,
     /// Global default max result size in characters.
     pub global_max_result_size_chars: usize,
 }
@@ -65,9 +102,22 @@ impl ToolRegistry {
         Self {
             inner: Arc::new(Mutex::new(ToolRegistryInner {
                 tools: HashMap::new(),
-                global_max_result_size_chars: 50_000,
+                disabled: Default::default(),
+                global_max_result_size_chars: DEFAULT_MAX_RESULT_SIZE,
             })),
         }
+    }
+
+    /// `tools_config.disabled` of the config: the model never gets these tools and
+    /// toolsets, also when an MCP server registers them later.
+    pub fn disable(&self, names: &[String]) {
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        inner.disabled.extend(names.iter().cloned());
+        let disabled = &inner.disabled;
+        inner
+            .tools
+            .retain(|name, tool| !disabled.contains(name) && !disabled.contains(&tool.toolset));
     }
 
     /// Create a new registry with a custom global max result size.
@@ -75,6 +125,7 @@ impl ToolRegistry {
         Self {
             inner: Arc::new(Mutex::new(ToolRegistryInner {
                 tools: HashMap::new(),
+                disabled: Default::default(),
                 global_max_result_size_chars: max,
             })),
         }
@@ -97,7 +148,11 @@ impl ToolRegistry {
         max_result_size_chars: Option<usize>,
     ) {
         let name = name.into();
+        let toolset = toolset.into();
         let mut inner = self.inner.lock().unwrap();
+        if inner.disabled.contains(&name) || inner.disabled.contains(&toolset) {
+            return;
+        }
         if inner.tools.contains_key(&name) {
             warn!("Tool '{}' already registered; overwriting", name);
         }
@@ -105,7 +160,7 @@ impl ToolRegistry {
             name.clone(),
             ToolEntry {
                 name: name.clone(),
-                toolset: toolset.into(),
+                toolset,
                 schema,
                 handler,
                 check_fn,
@@ -157,21 +212,15 @@ impl ToolRegistry {
 
         // Use tokio to run the async handler
         let result = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async { handler.execute(params).await })
+            tokio::runtime::Handle::current().block_on(execute_cancellable(
+                name,
+                handler.as_ref(),
+                params,
+            ))
         });
 
         match result {
-            Ok(output) => {
-                if output.len() > max_chars {
-                    Self::tool_result(&format!(
-                        "{}\n\n[... truncated {} characters ...]",
-                        &output[..max_chars],
-                        output.len() - max_chars
-                    ))
-                } else {
-                    Self::tool_result(&output)
-                }
-            }
+            Ok(output) => Self::tool_result(&truncate_head_tail(&output, max_chars)),
             Err(e) => Self::tool_error(&e.to_string()),
         }
     }
@@ -190,18 +239,8 @@ impl ToolRegistry {
             }
         };
 
-        match handler.execute(params).await {
-            Ok(output) => {
-                if output.len() > max_chars {
-                    Self::tool_result(&format!(
-                        "{}\n\n[... truncated {} characters ...]",
-                        &output[..max_chars],
-                        output.len() - max_chars
-                    ))
-                } else {
-                    Self::tool_result(&output)
-                }
-            }
+        match execute_cancellable(name, handler.as_ref(), params).await {
+            Ok(output) => Self::tool_result(&truncate_head_tail(&output, max_chars)),
             Err(e) => Self::tool_error(&e.to_string()),
         }
     }
@@ -310,6 +349,117 @@ mod tests {
         }
         fn schema(&self) -> ToolSchema {
             tool_schema("echo", "Echo back input", JsonSchema::new("object"))
+        }
+    }
+
+    fn register_one(registry: &ToolRegistry, handler: Arc<dyn ToolHandler>) -> String {
+        let schema = handler.schema();
+        let name = schema.name.clone();
+        registry.register(
+            name.clone(),
+            "test",
+            schema,
+            handler,
+            Arc::new(|| true),
+            vec![],
+            false,
+            "",
+            "",
+            None,
+        );
+        name
+    }
+
+    /// A tool that waits for a server that never answers.
+    struct Hanging;
+
+    #[async_trait::async_trait]
+    impl ToolHandler for Hanging {
+        async fn execute(&self, _params: Value) -> Result<String, ToolError> {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok("late".into())
+        }
+        fn schema(&self) -> ToolSchema {
+            tool_schema("web_extract", "hangs", JsonSchema::new("object"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupt_ends_a_hanging_tool_at_once() {
+        use hermes_core::tool_cancel::{CancellationToken, TOOL_CANCEL};
+        let registry = ToolRegistry::new();
+        let name = register_one(&registry, Arc::new(Hanging));
+        let token = CancellationToken::new();
+        let fire = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            fire.cancel();
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            TOOL_CANCEL.scope(token, registry.dispatch_async(&name, Value::Null)),
+        )
+        .await
+        .expect("the tool ran on after the interrupt");
+        assert!(result.contains("Interrupted"), "{result}");
+    }
+
+    /// A tool that changes a file, like `write_file` and `patch`.
+    struct Writer(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl ToolHandler for Writer {
+        async fn execute(&self, _params: Value) -> Result<String, ToolError> {
+            std::fs::write(&self.0, "data").unwrap();
+            Ok("written".into())
+        }
+        fn schema(&self) -> ToolSchema {
+            tool_schema("write_file", "writes", JsonSchema::new("object"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_batch_does_not_write_the_file() {
+        use hermes_core::tool_cancel::{CancellationToken, TOOL_CANCEL};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.txt");
+        let registry = ToolRegistry::new();
+        let name = register_one(&registry, Arc::new(Writer(path.clone())));
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = TOOL_CANCEL
+            .scope(token, async { registry.dispatch(&name, Value::Null) })
+            .await;
+        assert!(!path.exists(), "written after the interrupt: {result}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn long_cyrillic_result_is_cut_between_letters() {
+        let registry = ToolRegistry::with_max_result_size(100);
+        let handler = Arc::new(EchoHandler);
+        let schema = handler.schema();
+        registry.register(
+            "echo",
+            "test",
+            schema,
+            handler,
+            Arc::new(|| true),
+            vec![],
+            false,
+            "Echo tool",
+            "🔊",
+            None,
+        );
+        // Two paddings so that one of them puts byte 100 inside a letter.
+        for pad in ["", "a"] {
+            let params = Value::String(format!("{pad}{}", "я".repeat(600)));
+            assert!(registry
+                .dispatch("echo", params.clone())
+                .contains("truncated"));
+            assert!(registry
+                .dispatch_async("echo", params)
+                .await
+                .contains("truncated"));
         }
     }
 

@@ -232,6 +232,9 @@ mod tests {
             name: None,
             reasoning_content: None,
             cache_control: None,
+            reasoning_signature: None,
+            sent_at: None,
+            finish_reason: None,
         }];
         strip_budget_warnings_from_messages(&mut messages);
         let parsed: serde_json::Value =

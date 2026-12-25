@@ -3,7 +3,7 @@
 //!
 //! Requirement 22.3
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use hermes_core::ToolError;
@@ -24,6 +24,8 @@ const PROTECTED_FILE_NAMES: &[&str] = &[
     ".env.test",
     "credentials",
     "credentials.json",
+    "auth.json",
+    "tokens.json",
     "secrets",
     "secrets.json",
     "secrets.yaml",
@@ -173,6 +175,13 @@ impl CredentialGuard {
             )));
         }
 
+        if is_control_file(path) {
+            return Err(ToolError::ExecutionFailed(format!(
+                "Write denied: '{}' controls what the agent or a new shell runs",
+                path.display()
+            )));
+        }
+
         // Optionally scan content for secrets
         if self.scan_content {
             if let Some(detection) = detect_secrets(content) {
@@ -203,8 +212,116 @@ pub fn is_protected_file(path: &Path) -> bool {
     is_protected_file_with_extra(path, &[])
 }
 
+/// The name of a file says nothing about what a link leads to, so both the
+/// path as written and the file it reaches are checked.
 fn is_protected_file_with_extra(path: &Path, extra: &[String]) -> bool {
+    has_protected_name(path, extra) || has_protected_name(&resolve(path), extra)
+}
+
+fn follow(mut out: PathBuf, path: &Path, hops: u8) -> PathBuf {
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => out.push(part),
+            Component::Normal(name) => {
+                out.push(name);
+                if let (Ok(target), Some(hops)) = (std::fs::read_link(&out), hops.checked_sub(1)) {
+                    out.pop();
+                    out = follow(out, &target, hops);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `path` as the system reaches it: absolute, without `.` and `..`, with every
+/// link followed, also when the file does not exist yet.
+fn resolve(path: &Path) -> PathBuf {
+    follow(std::env::current_dir().unwrap_or_default(), path, 40)
+}
+
+/// Files of a Hermes home that say what runs without a question, or run code.
+const HOME_CONTROL: &[&str] = &[
+    "approval_allow.yaml",
+    "config.yaml",
+    "cli-config.yaml",
+    "gateway.json",
+    "mcp_servers.json",
+    "gateway-restart.request",
+    "shell-hooks-allowlist.json",
+    "hooks",
+    "pairing",
+    "plugins",
+    "auth",
+    "profiles",
+];
+
+/// Files that a new shell runs.
+const SHELL_STARTUP: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+];
+
+/// A file that a tool never writes: it would give the model its own approval,
+/// or code that runs later without one.
+fn is_control_file(path: &Path) -> bool {
+    let path = resolve(path);
+    let user = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(user) = &user {
+        if SHELL_STARTUP
+            .iter()
+            .any(|name| path == resolve(&user.join(name)))
+        {
+            return true;
+        }
+    }
+    let active = hermes_config::hermes_home();
+    // A profile home is `<root>/profiles/<name>`; the root counts too.
+    let root = active
+        .parent()
+        .filter(|parent| parent.ends_with("profiles"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let mut homes = vec![active];
+    homes.extend(root);
+    homes.extend(user.map(|user| user.join(".hermes")));
+    homes.iter().any(|home| {
+        HOME_CONTROL.iter().any(|name| {
+            // The profile itself is under `profiles`: only other files there count.
+            let control = resolve(&home.join(name));
+            if *name == "profiles" {
+                path.strip_prefix(&control).is_ok_and(|rest| {
+                    rest.components()
+                        .nth(1)
+                        .and_then(|part| part.as_os_str().to_str())
+                        .is_some_and(|part| HOME_CONTROL.contains(&part))
+                })
+            } else {
+                path.starts_with(&control)
+            }
+        })
+    })
+}
+
+fn has_protected_name(path: &Path, extra: &[String]) -> bool {
     let path_str = path.to_string_lossy();
+
+    // The environment of a process holds its keys.
+    if path.starts_with("/proc") && path.ends_with("environ") {
+        return true;
+    }
 
     // Check directory components
     for component in path.components() {
@@ -276,6 +393,48 @@ pub fn detect_secrets(content: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_protected_file_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "A=1").unwrap();
+        std::os::unix::fs::symlink(".env", dir.path().join("notes.txt")).unwrap();
+        assert!(is_protected_file(&dir.path().join("notes.txt")));
+    }
+
+    #[test]
+    fn the_environment_of_a_process_is_protected() {
+        assert!(is_protected_file(Path::new("/proc/self/environ")));
+        assert!(is_protected_file(Path::new("/proc/1/task/1/environ")));
+        assert!(!is_protected_file(Path::new("/proc/self/status")));
+    }
+
+    #[test]
+    fn approval_config_and_startup_files_are_never_written() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::approval::HomeScope::set(home.path());
+        let guard = CredentialGuard::new();
+        let user = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        for path in [
+            home.path().join("approval_allow.yaml"),
+            home.path().join("config.yaml"),
+            home.path().join("mcp_servers.json"),
+            home.path().join("gateway-restart.request"),
+            home.path().join("plugins/x/plugin.py"),
+            home.path().join("new/../config.yaml"),
+            user.join(".bashrc"),
+        ] {
+            assert!(guard.check_write_access(&path, "x").is_err(), "{path:?}");
+        }
+        for path in [
+            home.path().join("notes.md"),
+            home.path().join("profiles/work/notes.md"),
+            PathBuf::from("/tmp/project/config.yaml"),
+        ] {
+            assert!(guard.check_write_access(&path, "x").is_ok(), "{path:?}");
+        }
+    }
+
     #[test]
     fn test_protected_env_files() {
         assert!(is_protected_file(Path::new(".env")));
@@ -305,6 +464,8 @@ mod tests {
 
     #[test]
     fn test_protected_name_patterns() {
+        assert!(is_protected_file(Path::new("auth/tokens.json")));
+        assert!(is_protected_file(Path::new("auth.json")));
         assert!(is_protected_file(Path::new("credentials.json")));
         assert!(is_protected_file(Path::new("secrets.yaml")));
         assert!(is_protected_file(Path::new("service-account.json")));

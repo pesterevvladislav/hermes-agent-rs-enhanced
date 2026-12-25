@@ -48,6 +48,8 @@ impl LlmProvider for AlwaysToolCallLlm {
                 completion_tokens: 5,
                 total_tokens: 15,
                 estimated_cost: None,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             }),
             model: "mock".to_string(),
             finish_reason: Some("tool_calls".to_string()),

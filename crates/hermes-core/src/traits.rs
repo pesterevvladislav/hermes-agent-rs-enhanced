@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::errors::{AgentError, GatewayError, ToolError};
+use crate::tool_cancel::CancellationToken;
 use crate::tool_schema::ToolSchema;
 use crate::types::{CommandOutput, LlmResponse, Message, Skill, SkillMeta, StreamChunk};
 
@@ -37,6 +39,13 @@ pub trait LlmProvider: Send + Sync {
         model: Option<&str>,
         extra_body: Option<&serde_json::Value>,
     ) -> BoxStream<'static, Result<StreamChunk, AgentError>>;
+
+    /// Context window the provider itself requests for `model`, for servers
+    /// that take the window per request (ollama). `None`: the caller uses its
+    /// model metadata table.
+    async fn context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -65,6 +74,60 @@ pub enum ParseMode {
     Html,
 }
 
+/// One button of a [`ChoiceQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceOption {
+    /// Text on the button.
+    pub label: String,
+    /// What [`ChoiceAnswer::Chosen`] carries when this button is pressed. Short: a
+    /// platform may cap the data of a button.
+    pub value: String,
+    /// Markdown text that replaces the question once this button was pressed.
+    pub done: String,
+}
+
+/// A question with buttons. All texts are Markdown source; the platform renders them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceQuestion {
+    /// The question as first shown.
+    pub text: String,
+    pub options: Vec<ChoiceOption>,
+    /// How long the card waits for a press.
+    pub timeout: Duration,
+    /// Replaces the question when `timeout` passed without a press.
+    pub timed_out: String,
+    /// Replaces the question when the caller cancelled it.
+    pub cancelled: String,
+    /// Set before the cancel when a typed reply answered the question: its text replaces
+    /// the question instead of `cancelled`.
+    pub closed_as: std::sync::Arc<std::sync::OnceLock<String>>,
+}
+
+/// How [`PlatformAdapter::ask_choice`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChoiceAnswer {
+    /// The `value` of the pressed button.
+    Chosen(String),
+    /// Nobody pressed a button within the time limit.
+    TimedOut,
+    /// The caller's cancel token fired first.
+    Cancelled,
+    /// The platform has no buttons, or the question could not be sent.
+    Unavailable,
+}
+
+/// What a message of a turn asks for beside its text. A platform without such a feature
+/// ignores the field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendOptions<'a> {
+    /// The id of the message that this one answers.
+    pub reply_to: Option<&'a str>,
+    /// Arrives without a sound.
+    pub muted: bool,
+    /// The turn still runs: a long rate limit is an error at once and not a wait.
+    pub live: bool,
+}
+
 /// Trait for platform communication adapters (Telegram, Discord, etc.).
 #[async_trait]
 pub trait PlatformAdapter: Send + Sync {
@@ -82,6 +145,74 @@ pub trait PlatformAdapter: Send + Sync {
         parse_mode: Option<ParseMode>,
     ) -> Result<(), GatewayError>;
 
+    /// Send a text message and return the id of the sent message, if the
+    /// platform can edit it later. Default: send and report no id.
+    async fn send_message_with_id(
+        &self,
+        chat_id: &str,
+        text: &str,
+        parse_mode: Option<ParseMode>,
+    ) -> Result<Option<String>, GatewayError> {
+        self.send_message(chat_id, text, parse_mode).await?;
+        Ok(None)
+    }
+
+    /// Send a message of a turn. A live one gives its id, as `send_message_with_id` does.
+    /// Default: the plain send without the options.
+    async fn send_with_options(
+        &self,
+        chat_id: &str,
+        text: &str,
+        options: SendOptions<'_>,
+    ) -> Result<Option<String>, GatewayError> {
+        if options.live {
+            return self.send_message_with_id(chat_id, text, None).await;
+        }
+        self.send_message(chat_id, text, None).await?;
+        Ok(None)
+    }
+
+    /// True when `send_message_with_id` gives an id and `edit_message` changes that
+    /// message. Known before the first send, so a turn can decide how to show itself.
+    fn can_edit_sent(&self) -> bool {
+        false
+    }
+
+    /// True when the platform renders the Markdown of the text it gets. A turn then
+    /// escapes the text that is no Markdown (tool rows, notes) and fences the reasoning.
+    fn renders_markdown(&self) -> bool {
+        false
+    }
+
+    /// Show "the bot is typing" in the chat. One request, no retries: it is repeated
+    /// while a turn runs, and a failure is the caller's debug line. Default: no-op.
+    async fn send_typing(&self, _chat_id: &str) -> Result<(), GatewayError> {
+        Ok(())
+    }
+
+    /// Ask the chat a question with buttons and own the whole life of the card: send it,
+    /// wait for a press, the time limit or `cancel`, then replace the card with the text of
+    /// that end (the buttons are gone). Default: [`ChoiceAnswer::Unavailable`].
+    async fn ask_choice(
+        &self,
+        _chat_id: &str,
+        _question: &ChoiceQuestion,
+        _cancel: &CancellationToken,
+    ) -> ChoiceAnswer {
+        ChoiceAnswer::Unavailable
+    }
+
+    /// Create a topic named `name` in the private chat of `chat_id` (a topic of that chat names
+    /// the chat too) and return the chat id of the new topic. `Ok(None)`, the default: the
+    /// platform has no topics.
+    async fn create_topic(
+        &self,
+        _chat_id: &str,
+        _name: &str,
+    ) -> Result<Option<String>, GatewayError> {
+        Ok(None)
+    }
+
     /// Edit an existing message.
     async fn edit_message(
         &self,
@@ -97,6 +228,21 @@ pub trait PlatformAdapter: Send + Sync {
         file_path: &str,
         caption: Option<&str>,
     ) -> Result<(), GatewayError>;
+
+    /// Send several files. The caption goes with the first one. A platform with albums
+    /// overrides this.
+    async fn send_files(
+        &self,
+        chat_id: &str,
+        file_paths: &[String],
+        caption: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        let mut caption = caption;
+        for path in file_paths {
+            self.send_file(chat_id, path, caption.take()).await?;
+        }
+        Ok(())
+    }
 
     /// Check whether the adapter is currently running.
     fn is_running(&self) -> bool;
@@ -114,6 +260,16 @@ pub trait PlatformAdapter: Send + Sync {
 // ---------------------------------------------------------------------------
 // TerminalBackend
 // ---------------------------------------------------------------------------
+
+/// A background command that a [`TerminalBackend`] started. Its owner can watch
+/// and stop it.
+pub struct BackgroundJob {
+    pub command: String,
+    pub workdir: Option<String>,
+    /// Receives stdout and stderr of the command.
+    pub log: std::path::PathBuf,
+    pub child: tokio::process::Child,
+}
 
 /// Trait for terminal / shell backend implementations.
 #[async_trait]
@@ -141,6 +297,18 @@ pub trait TerminalBackend: Send + Sync {
 
     /// Check whether a file exists at the given path.
     async fn file_exists(&self, path: &str) -> Result<bool, AgentError>;
+
+    /// Whether this backend can run a command so that the kernel refuses its
+    /// file writes (see `read_only`). Only a backend that starts the command
+    /// on this machine can; Docker, SSH and the like run it elsewhere.
+    fn can_restrict_writes(&self) -> bool {
+        false
+    }
+
+    /// Hand over the background commands started since the last call.
+    fn take_background_jobs(&self) -> Vec<BackgroundJob> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------

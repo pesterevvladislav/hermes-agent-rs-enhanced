@@ -65,6 +65,25 @@ pub struct RegistrationSummary {
     pub errors: Vec<(String, String)>,
 }
 
+/// `(parse_markdown, parse_html)` of a `telegram` block. The model writes Markdown, so it is
+/// rendered unless the operator asked for HTML (then Markdown is off) or switched it off.
+#[cfg(feature = "telegram")]
+fn telegram_text_switches(platform_cfg: &hermes_config::PlatformConfig) -> (bool, bool) {
+    let flag = |key: &str| platform_cfg.extra.get(key).and_then(|v| v.as_bool());
+    let parse_html = flag("parse_html").unwrap_or(false);
+    (flag("parse_markdown").unwrap_or(!parse_html), parse_html)
+}
+
+/// The `proxy` block of the config for the Bot API calls.
+#[cfg(feature = "telegram")]
+fn telegram_proxy(config: &GatewayConfig) -> crate::adapter::AdapterProxyConfig {
+    let proxy = config.proxy.as_ref();
+    crate::adapter::AdapterProxyConfig {
+        http_proxy: proxy.and_then(|proxy| proxy.http_proxy.clone()),
+        socks_proxy: proxy.and_then(|proxy| proxy.socks_proxy.clone()),
+    }
+}
+
 /// Register all platform adapters based on configuration.
 ///
 /// This function registers all enabled platform adapters from the configuration
@@ -159,27 +178,46 @@ pub async fn register_platforms(
                 } else if let Some(token) = hermes_config::platform_token_or_extra(platform_cfg) {
                     use crate::platforms::telegram::{TelegramAdapter, TelegramConfig};
 
+                    let (parse_markdown, parse_html) = telegram_text_switches(platform_cfg);
                     let telegram_config = TelegramConfig {
                         token,
                         webhook_url: None,
                         polling: true,
-                        proxy: Default::default(),
-                        parse_markdown: false,
-                        parse_html: false,
+                        proxy: telegram_proxy(config),
+                        parse_markdown,
+                        parse_html,
                         poll_timeout: 30,
                         bot_username: None,
                     };
-                    match TelegramAdapter::new(telegram_config) {
-                        Ok(adapter) => {
+                    // Buttons of a command approval: only listed users can press them.
+                    let lock = crate::platforms::telegram_lock::acquire(&telegram_config.token);
+                    let adapter = lock.and_then(|lock| {
+                        let adapter = TelegramAdapter::new(telegram_config)?
+                            .with_choice_users(
+                                platform_cfg
+                                    .allowed_users
+                                    .iter()
+                                    .chain(&platform_cfg.admin_users)
+                                    .cloned(),
+                            )
+                            .with_gateway(Arc::downgrade(gateway))
+                            .with_require_mention(platform_cfg.require_mention.unwrap_or(false));
+                        Ok((adapter, lock))
+                    });
+                    match adapter {
+                        Ok((adapter, lock)) => {
                             let adapter = Arc::new(adapter);
-                            gateway.register_adapter("telegram", adapter.clone()).await;
+                            let (tx, rx) = tokio::sync::mpsc::channel(256);
+                            sidecar_tasks.push(
+                                gateway
+                                    .register_adapter_with_inbound("telegram", adapter.clone(), rx)
+                                    .await,
+                            );
                             registered.push("telegram".to_string());
-
-                            // Start Telegram poll loop
                             sidecar_tasks.push(tokio::spawn(async move {
-                                // Simplified: actual implementation would run telegram poll loop
-                                // For now, just log that we would start it
-                                tracing::info!("Telegram poll loop would start here");
+                                // Held as long as this process polls the bot.
+                                let _lock = lock;
+                                adapter.run_polling(tx).await;
                             }));
                         }
                         Err(e) => errors.push(("telegram".to_string(), e.to_string())),
@@ -708,7 +746,10 @@ pub async fn register_platforms(
                             .unwrap_or_else(|| "/webhook".to_string()),
                         secret,
                     };
-                    let adapter = WebhookAdapter::new(wh_cfg);
+                    let mut adapter = WebhookAdapter::new(wh_cfg);
+                    if let Some(host) = hermes_config::extra_string(platform_cfg, "host") {
+                        adapter = adapter.with_host(host);
+                    }
                     gateway.register_adapter("webhook", Arc::new(adapter)).await;
                     registered.push("webhook".to_string());
                 }
@@ -723,11 +764,11 @@ pub async fn register_platforms(
 
                 let api_cfg = ApiServerConfig {
                     host: hermes_config::extra_string(platform_cfg, "host")
-                        .unwrap_or_else(|| "0.0.0.0".to_string()),
+                        .unwrap_or_else(|| ApiServerConfig::default().host),
                     port: extra_u16(platform_cfg, "port", 8090),
                     auth_token: hermes_config::extra_string(platform_cfg, "auth_token"),
                 };
-                let adapter = ApiServerAdapter::new(api_cfg);
+                let adapter = ApiServerAdapter::new(api_cfg).with_gateway(Arc::downgrade(gateway));
                 gateway
                     .register_adapter("api_server", Arc::new(adapter))
                     .await;
@@ -736,5 +777,49 @@ pub async fn register_platforms(
         }
 
         Ok(RegistrationSummary { registered, errors })
+    }
+}
+
+#[cfg(all(test, feature = "telegram"))]
+mod tests {
+    use super::{telegram_proxy, telegram_text_switches};
+    use hermes_config::{GatewayConfig, PlatformConfig};
+    use serde_json::json;
+
+    #[test]
+    fn the_proxy_of_the_config_reaches_the_telegram_adapter() {
+        let mut config = GatewayConfig::default();
+        assert!(telegram_proxy(&config).socks_proxy.is_none());
+
+        let block = json!({"proxy": {"http_proxy": "http://h:1", "socks_proxy": "socks5://s:2"}});
+        config.proxy = serde_json::from_value(block["proxy"].clone()).unwrap();
+        let proxy = telegram_proxy(&config);
+        assert_eq!(proxy.http_proxy.as_deref(), Some("http://h:1"));
+        assert_eq!(proxy.socks_proxy.as_deref(), Some("socks5://s:2"));
+    }
+
+    fn block(extra: &[(&str, bool)]) -> PlatformConfig {
+        let mut block = PlatformConfig::default();
+        for (key, value) in extra {
+            block.extra.insert((*key).into(), json!(value));
+        }
+        block
+    }
+
+    #[test]
+    fn markdown_is_on_unless_html_was_asked_for_or_markdown_switched_off() {
+        assert_eq!(telegram_text_switches(&block(&[])), (true, false));
+        assert_eq!(
+            telegram_text_switches(&block(&[("parse_html", true)])),
+            (false, true)
+        );
+        assert_eq!(
+            telegram_text_switches(&block(&[("parse_markdown", false)])),
+            (false, false)
+        );
+        assert_eq!(
+            telegram_text_switches(&block(&[("parse_markdown", true), ("parse_html", true)])),
+            (true, true)
+        );
     }
 }

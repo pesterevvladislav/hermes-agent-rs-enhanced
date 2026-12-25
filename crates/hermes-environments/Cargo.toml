@@ -26,6 +26,9 @@ reqwest = { workspace = true }
 chrono = { workspace = true }
 regex = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 hermes-config = { workspace = true, features = ["test-helpers"] }

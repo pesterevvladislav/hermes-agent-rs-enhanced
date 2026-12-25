@@ -116,13 +116,27 @@ impl SessionPersistence {
         )
         .map_err(|e| AgentError::Io(format!("Failed to create tables: {e}")))?;
 
-        if let Err(e) = conn.execute("ALTER TABLE sessions ADD COLUMN system_prompt TEXT", []) {
-            let msg = e.to_string();
-            if !msg.contains("duplicate column") {
-                return Err(AgentError::Io(format!(
-                    "Failed to migrate sessions.system_prompt: {e}"
-                )));
+        for (table, column) in [
+            ("sessions", "system_prompt"),
+            ("messages", "reasoning_content"),
+            ("messages", "reasoning_signature"),
+            ("messages", "finish_reason"),
+            ("messages", "sent_at"),
+        ] {
+            let add = format!("ALTER TABLE {table} ADD COLUMN {column} TEXT");
+            if let Err(e) = conn.execute(&add, []) {
+                if !e.to_string().contains("duplicate column") {
+                    return Err(AgentError::Io(format!(
+                        "Failed to migrate {table}.{column}: {e}"
+                    )));
+                }
             }
+        }
+
+        // WAL lets readers and one writer work at the same time. The mode stays in the file;
+        // the switch fails while another connection holds it, and the next call tries again.
+        if let Err(e) = conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(())) {
+            tracing::warn!("sessions.db keeps its rollback journal: {e}");
         }
 
         Ok(())
@@ -140,8 +154,13 @@ impl SessionPersistence {
     ) -> Result<(), AgentError> {
         self.ensure_db()?;
 
-        let conn = rusqlite::Connection::open(&self.db_path)
+        let mut conn = rusqlite::Connection::open(&self.db_path)
             .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
+        // One transaction: the old history stays until the new one is complete, and another
+        // process cannot write between the delete and the inserts.
+        let conn = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| AgentError::Io(format!("Failed to lock sessions db: {e}")))?;
 
         let now = Utc::now().to_rfc3339();
 
@@ -169,7 +188,8 @@ impl SessionPersistence {
         // Batch insert messages
         self.flush_messages_to_session_db(&conn, session_id, messages)?;
 
-        Ok(())
+        conn.commit()
+            .map_err(|e| AgentError::Io(format!("Failed to save session: {e}")))
     }
 
     /// Batch insert messages into the database for FTS5 indexing.
@@ -190,8 +210,10 @@ impl SessionPersistence {
 
         let mut stmt = conn
             .prepare(
-                "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, created_at,
+                                       reasoning_content, reasoning_signature, finish_reason,
+                                       sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )
             .map_err(|e| AgentError::Io(format!("Failed to prepare insert: {e}")))?;
 
@@ -215,6 +237,10 @@ impl SessionPersistence {
                 msg.tool_call_id.as_deref(),
                 tool_calls_json.as_deref(),
                 now,
+                msg.reasoning_content.as_deref(),
+                msg.reasoning_signature.as_deref(),
+                msg.finish_reason.as_deref(),
+                msg.sent_at.as_deref(),
             ])
             .map_err(|e| AgentError::Io(format!("Failed to insert message: {e}")))?;
         }
@@ -329,12 +355,15 @@ impl SessionPersistence {
 
     /// Load a previous session from SQLite.
     pub fn load_session(&self, session_id: &str) -> Result<Vec<Message>, AgentError> {
+        // Also adds the columns that an older database does not have yet.
+        self.ensure_db()?;
         let conn = rusqlite::Connection::open(&self.db_path)
             .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
 
         let mut stmt = conn
             .prepare(
-                "SELECT role, content, tool_call_id, tool_calls
+                "SELECT role, content, tool_call_id, tool_calls,
+                        reasoning_content, reasoning_signature, finish_reason, sent_at
                  FROM messages
                  WHERE session_id = ?1
                  ORDER BY id ASC",
@@ -364,8 +393,11 @@ impl SessionPersistence {
                     tool_calls,
                     tool_call_id,
                     name: None,
-                    reasoning_content: None,
+                    reasoning_content: row.get(4)?,
                     cache_control: None,
+                    reasoning_signature: row.get(5)?,
+                    finish_reason: row.get(6)?,
+                    sent_at: row.get(7)?,
                 })
             })
             .map_err(|e| AgentError::Io(format!("Failed to query messages: {e}")))?
@@ -461,6 +493,59 @@ mod tests {
 
         let loaded = sp.load_session("nonexistent").unwrap();
         assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sp = SessionPersistence::new(tmp.path());
+        let old = vec![Message::user("first"), Message::assistant("second")];
+        sp.persist_session("s", &old, None, None, None, None)
+            .unwrap();
+        rusqlite::Connection::open(tmp.path().join("sessions.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_boom BEFORE INSERT ON messages WHEN new.content = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+
+        let new = vec![Message::user("third"), Message::assistant("boom")];
+        assert!(sp
+            .persist_session("s", &new, None, None, None, None)
+            .is_err());
+
+        let loaded = sp.load_session("s").unwrap();
+        let text: Vec<_> = loaded.iter().filter_map(|m| m.content.as_deref()).collect();
+        assert_eq!(text, ["first", "second"]);
+    }
+
+    #[test]
+    fn the_session_database_uses_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sp = SessionPersistence::new(tmp.path());
+        sp.persist_session("s", &[Message::user("hi")], None, None, None, None)
+            .unwrap();
+        let mode: String = rusqlite::Connection::open(tmp.path().join("sessions.db"))
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn thoughts_signature_and_finish_reason_survive_a_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sp = SessionPersistence::new(tmp.path());
+        let mut answer = Message::assistant("done");
+        answer.reasoning_content = Some("let me see".into());
+        answer.reasoning_signature = Some("sig-1".into());
+        answer.finish_reason = Some("length".into());
+        answer.sent_at = Some("Wed 2026-12-23 04:00:00 +00:00".into());
+        sp.persist_session("s", std::slice::from_ref(&answer), None, None, None, None)
+            .unwrap();
+
+        assert_eq!(sp.load_session("s").unwrap(), vec![answer]);
     }
 
     #[test]

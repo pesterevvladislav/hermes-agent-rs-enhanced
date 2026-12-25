@@ -22,6 +22,7 @@ pub trait CronjobBackend: Send + Sync {
         schedule: &str,
         task: &str,
         toolset: Option<&str>,
+        deliver: Option<&str>,
     ) -> Result<String, ToolError>;
     /// List all cron jobs.
     async fn list(&self) -> Result<String, ToolError>;
@@ -84,7 +85,10 @@ impl ToolHandler for CronjobHandler {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| ToolError::InvalidParams("Missing 'task' parameter".into()))?;
                 let toolset = params.get("toolset").and_then(|v| v.as_str());
-                self.backend.create(name, schedule, task, toolset).await
+                let deliver = params.get("deliver").and_then(|v| v.as_str());
+                self.backend
+                    .create(name, schedule, task, toolset, deliver)
+                    .await
             }
             "list" => self.backend.list().await,
             "update" => {
@@ -160,7 +164,7 @@ impl ToolHandler for CronjobHandler {
             "schedule".into(),
             json!({
                 "type": "string",
-                "description": "Cron schedule expression (e.g. '0 9 * * *' for 9am daily)"
+                "description": "When to run: 'every 30m', 'every 2h', 'in 30m' (once), an ISO time '2026-02-03T14:00' (once) or a cron expression ('0 9 * * *' for 9am daily). Times are in the configured timezone"
             }),
         );
         props.insert(
@@ -175,6 +179,13 @@ impl ToolHandler for CronjobHandler {
             json!({
                 "type": "string",
                 "description": "Toolset to assign to the cron job's agent"
+            }),
+        );
+        props.insert(
+            "deliver".into(),
+            json!({
+                "type": "string",
+                "description": "Where the result goes (for create): 'origin' (this chat, the default), 'local', or '<platform>[:<chat id>]' such as 'telegram'"
             }),
         );
         props.insert(
@@ -206,6 +217,7 @@ mod tests {
             _schedule: &str,
             _task: &str,
             _toolset: Option<&str>,
+            _deliver: Option<&str>,
         ) -> Result<String, ToolError> {
             Ok(format!("Created cronjob: {}", name))
         }

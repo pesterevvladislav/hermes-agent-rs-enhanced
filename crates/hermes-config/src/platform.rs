@@ -25,7 +25,7 @@ pub enum UnauthorizedDmBehavior {
 // ---------------------------------------------------------------------------
 
 /// Configuration for a specific platform (e.g. discord, slack).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlatformConfig {
     /// Whether this platform adapter is enabled.
     #[serde(default)]
@@ -47,8 +47,8 @@ pub struct PlatformConfig {
     #[serde(default)]
     pub unauthorized_dm_behavior: UnauthorizedDmBehavior,
 
-    /// Whether each user gets their own group session context.
-    #[serde(default)]
+    /// Whether each user gets their own group session context (default: yes).
+    #[serde(default = "default_group_sessions_per_user")]
     pub group_sessions_per_user: bool,
 
     /// Home / landing channel for the bot.
@@ -67,6 +67,27 @@ pub struct PlatformConfig {
     /// adapter-specific names); they deserialize here so YAML stays compatible.
     #[serde(default, flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+fn default_group_sessions_per_user() -> bool {
+    true
+}
+
+impl Default for PlatformConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token: None,
+            webhook_url: None,
+            require_mention: None,
+            unauthorized_dm_behavior: UnauthorizedDmBehavior::default(),
+            group_sessions_per_user: default_group_sessions_per_user(),
+            home_channel: None,
+            allowed_users: Vec::new(),
+            admin_users: Vec::new(),
+            extra: HashMap::new(),
+        }
+    }
 }
 
 impl PlatformConfig {
@@ -185,6 +206,16 @@ mod tests {
         assert!(!pc.enabled);
         assert!(pc.token.is_none());
         assert_eq!(pc.unauthorized_dm_behavior, UnauthorizedDmBehavior::Ignore);
+    }
+
+    #[test]
+    fn each_member_of_a_group_has_an_own_session_unless_the_config_shares_it() {
+        assert!(PlatformConfig::default().group_sessions_per_user);
+        let block: PlatformConfig = serde_json::from_str("{}").unwrap();
+        assert!(block.group_sessions_per_user);
+        let block: PlatformConfig =
+            serde_json::from_str(r#"{"group_sessions_per_user":false}"#).unwrap();
+        assert!(!block.group_sessions_per_user);
     }
 
     #[test]

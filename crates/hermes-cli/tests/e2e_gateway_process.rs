@@ -106,4 +106,74 @@ mod unix {
             "gateway.pid should be removed after graceful shutdown"
         );
     }
+
+    fn read_pid(pid_path: &Path) -> Option<u32> {
+        fs::read_to_string(pid_path).ok()?.trim().parse().ok()
+    }
+
+    fn signal(signal: &str, pid: u32) -> bool {
+        SysCommand::new("kill")
+            .args([signal, &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill")
+            .success()
+    }
+
+    /// Ends the gateway of the test home, also when the test fails: nobody waits for it.
+    struct StopGateway<'a>(&'a Path);
+
+    impl Drop for StopGateway<'_> {
+        fn drop(&mut self) {
+            if let Some(pid) = read_pid(self.0) {
+                signal("-KILL", pid);
+            }
+        }
+    }
+
+    /// `gateway restart --detach`: an idle gateway leaves by itself, a new process takes its
+    /// place, and the pid file names the new one.
+    #[test]
+    fn e2e_gateway_restart_detach_replaces_the_running_gateway() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let pid_path = home.join("gateway.pid");
+        let mut old = SysCommand::new(cargo_bin("hermes"))
+            .env("HERMES_HOME", home)
+            .args(["gateway", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn hermes gateway start");
+        let _stop = StopGateway(&pid_path);
+        let old_pid = wait_gateway_ready(&pid_path, &mut old);
+
+        Command::cargo_bin("hermes")
+            .expect("hermes binary")
+            .env("HERMES_HOME", home)
+            .env_remove("HERMES_RS_SESSION_TOPIC")
+            .args(["gateway", "restart", "--detach"])
+            .assert()
+            .success();
+
+        let status = wait_child_exit(&mut old, Instant::now() + EXIT_TIMEOUT);
+        assert!(status.success(), "the old gateway ended with {status:?}");
+
+        // The deployer watches the new gateway for 15 s before it reports.
+        let log_path = home.join("logs/gateway-restart.log");
+        let deadline = Instant::now() + READY_TIMEOUT;
+        let log = loop {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("Gateway restarted") {
+                break log;
+            }
+            assert!(Instant::now() < deadline, "no result in the log: {log}");
+            thread::sleep(Duration::from_millis(100));
+        };
+        let new_pid = read_pid(&pid_path).expect("pid file of the new gateway");
+        assert_ne!(new_pid, old_pid);
+        assert!(signal("-0", new_pid), "the new gateway is gone: {log}");
+        assert!(home.join("backup/hermes-gateway-prev").exists());
+    }
 }

@@ -29,3 +29,22 @@ refs
 apps/mobile-app/.expo/
 apps/mobile-app/.metadata
 apps/web-app/.env.local
+
+# Local notes and agent files: never publish
+/docs/
+/CLAUDE.md
+CLAUDE.local.md
+AGENTS.override.md
+/.claude/
+/.commit-message
+/.socraticodeignore
+
+# Secrets and local data
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.sqlite
+*.sqlite3
+tokens.json

@@ -1477,7 +1477,12 @@ fn split_message(text: &str, max_len: usize) -> Vec<String> {
     let mut start = 0;
 
     while start < text.len() {
-        let end = (start + max_len).min(text.len());
+        // Never cut inside a multi-byte letter: the slice below would panic.
+        let mut end = text.floor_char_boundary((start + max_len).min(text.len()));
+        if end <= start {
+            // One letter is wider than the limit: send it whole so the loop advances.
+            end = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
 
         if end >= text.len() {
             chunks.push(text[start..].to_string());
@@ -1536,6 +1541,18 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), 2000);
         assert_eq!(chunks[1].len(), 1000);
+    }
+
+    #[test]
+    fn split_message_does_not_cut_inside_a_letter() {
+        let emoji = format!("{}🙂{}", "a".repeat(1999), "b".repeat(50));
+        let cyrillic = "ж".repeat(3000);
+        for text in [emoji, cyrillic] {
+            let chunks = split_message(&text, 1999);
+            assert_eq!(chunks.concat(), text);
+            assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 1999));
+        }
+        assert_eq!(split_message("🙂🙂", 3).concat(), "🙂🙂");
     }
 
     #[test]

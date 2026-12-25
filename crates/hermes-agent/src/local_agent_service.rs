@@ -9,10 +9,11 @@ use hermes_core::traits::{AgentOverrides, AgentReply, AgentService};
 use hermes_core::{AgentError, LlmProvider, Message, StreamChunk, StreamDelta};
 use hermes_tools::ToolRegistry;
 
-use crate::agent_builder::{bridge_tool_registry, build_agent_config, build_provider};
+use crate::agent_builder::{bridge_session_tools, build_agent_config, build_session_provider};
 use crate::agent_loop::{AgentCallbacks, AgentConfig, AgentLoop};
 use crate::plugins::PluginManager;
 use crate::session_persistence::SessionPersistence;
+use crate::sub_agent_orchestrator::SubAgentOrchestrator;
 
 /// Local in-process agent service.
 ///
@@ -93,11 +94,11 @@ impl LocalAgentService {
         }
     }
 
-    fn resolve_provider(&self, effective_model: &str) -> Arc<dyn LlmProvider> {
+    fn resolve_provider(&self, effective_model: &str, session_id: &str) -> Arc<dyn LlmProvider> {
         if let Some(factory) = &self.provider_factory {
             return factory(&self.config, effective_model);
         }
-        build_provider(&self.config, effective_model)
+        build_session_provider(&self.config, effective_model, session_id)
     }
 
     fn spawn_agent_loop(
@@ -106,11 +107,20 @@ impl LocalAgentService {
         agent_tool_registry: Arc<crate::agent_loop::ToolRegistry>,
         provider: Arc<dyn LlmProvider>,
     ) -> AgentLoop {
+        let hermes_home = agent_config
+            .hermes_home
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(hermes_config::hermes_home);
         let mut agent = AgentLoop::new(agent_config, agent_tool_registry, provider);
         if let Some(pm) = &self.plugin_manager {
             agent = agent.with_plugins(pm.clone());
         }
-        agent
+        // Without an orchestrator `delegate_task` starts no child. A call of the service
+        // ends with its reply, so nobody reads a background child later: the orchestrator
+        // has no reader and `background: true` waits for the children.
+        let orchestrator = SubAgentOrchestrator::from_parent(&agent, hermes_home);
+        agent.with_sub_agent_orchestrator(Arc::new(orchestrator))
     }
 }
 
@@ -150,13 +160,19 @@ impl AgentService for LocalAgentService {
         }
 
         // Build provider
-        let provider = self.resolve_provider(&effective_model);
+        let provider = self.resolve_provider(&effective_model, session_id);
 
         // Bridge tool registry
-        let agent_tool_registry = Arc::new(bridge_tool_registry(&self.tool_registry));
+        let agent_tool_registry = Arc::new(bridge_session_tools(
+            &self.tool_registry,
+            &self.config,
+            &effective_model,
+            session_id,
+        ));
 
         // Create and run agent
         let agent = self.spawn_agent_loop(agent_config, agent_tool_registry, provider);
+        agent.set_session(session_id);
         let result = agent.run(messages.clone(), None).await?;
 
         // Update messages with agent response
@@ -221,10 +237,15 @@ impl AgentService for LocalAgentService {
         }
 
         // Build provider
-        let provider = self.resolve_provider(&effective_model);
+        let provider = self.resolve_provider(&effective_model, session_id);
 
         // Bridge tool registry
-        let agent_tool_registry = Arc::new(bridge_tool_registry(&self.tool_registry));
+        let agent_tool_registry = Arc::new(bridge_session_tools(
+            &self.tool_registry,
+            &self.config,
+            &effective_model,
+            session_id,
+        ));
 
         // Convert Arc to Box for AgentLoop
         let stream_forwarder = on_chunk.clone();
@@ -236,13 +257,14 @@ impl AgentService for LocalAgentService {
         let tool_complete_forwarder = on_chunk.clone();
         let status_forwarder = on_chunk.clone();
         let callbacks = AgentCallbacks {
-            on_tool_start: Some(Box::new(move |tool_name, args| {
+            on_tool_start: Some(Box::new(move |call_id, tool_name, args| {
                 tool_start_forwarder(StreamChunk {
                     delta: Some(StreamDelta {
                         content: None,
                         tool_calls: None,
                         extra: Some(serde_json::json!({
                             "event": "tool_start",
+                            "call_id": call_id,
                             "tool": tool_name,
                             "arguments": args,
                         })),
@@ -251,7 +273,8 @@ impl AgentService for LocalAgentService {
                     usage: None,
                 });
             })),
-            on_tool_complete: Some(Box::new(move |tool_name, output| {
+            on_tool_complete: Some(Box::new(move |done| {
+                let output = done.output;
                 if !output.is_empty() {
                     const STDOUT_CHUNK_SIZE: usize = 2000;
                     let chars: Vec<char> = output.chars().collect();
@@ -264,7 +287,8 @@ impl AgentService for LocalAgentService {
                                 tool_calls: None,
                                 extra: Some(serde_json::json!({
                                     "event": "tool_stdout",
-                                    "tool": tool_name,
+                                    "call_id": done.call_id,
+                                    "tool": done.name,
                                     "content": part,
                                     "chunk_index": idx + 1,
                                     "chunk_total": total_chunks,
@@ -281,8 +305,11 @@ impl AgentService for LocalAgentService {
                         tool_calls: None,
                         extra: Some(serde_json::json!({
                             "event": "tool_complete",
-                            "tool": tool_name,
+                            "call_id": done.call_id,
+                            "tool": done.name,
                             "content": output,
+                            "is_error": done.is_error,
+                            "elapsed_ms": done.elapsed.as_millis() as u64,
                         })),
                     }),
                     finish_reason: None,
@@ -311,6 +338,7 @@ impl AgentService for LocalAgentService {
         let agent = self
             .spawn_agent_loop(agent_config, agent_tool_registry, provider)
             .with_callbacks(callbacks);
+        agent.set_session(session_id);
         let result = agent
             .run_stream(messages.clone(), None, Some(boxed_on_chunk))
             .await?;

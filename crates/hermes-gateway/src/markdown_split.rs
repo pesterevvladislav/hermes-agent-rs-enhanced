@@ -1,180 +1,171 @@
 //! Markdown-safe message splitting.
 //!
-//! Splits text at safe boundaries without breaking code blocks, links,
-//! or formatting marks. Closes unclosed formatting at split points and
-//! reopens them in the next chunk.
+//! `split_markdown` cuts the Markdown source of a message into parts that fit a platform limit
+//! counted in UTF-16 units, at a line break where possible, and keeps every code fence whole:
+//! a cut inside a fence closes it at the end of the part and opens it again in the next one.
+//! The module is pure (no I/O, no parser), so it is not gated by a platform feature.
 
-/// Split markdown text into chunks that fit within `max_len`, preserving
-/// formatting integrity.
-///
-/// Rules:
-/// - Never split inside a code block (``` ... ```)
-/// - Never split inside a link `[text](url)`
-/// - Close unclosed formatting marks (**, *, `, etc.) at split point
-///   and reopen in next chunk
-/// - Prefer splitting at paragraph boundaries (\n\n), then line boundaries (\n)
-#[allow(unused_assignments)]
-pub fn split_markdown(text: &str, max_len: usize) -> Vec<String> {
-    if text.len() <= max_len {
-        return vec![text.to_string()];
-    }
+use crate::stream::{truncate_utf16, utf16_len};
 
-    let mut chunks = Vec::new();
-    let mut remaining = text;
-
-    while !remaining.is_empty() {
-        if remaining.len() <= max_len {
-            chunks.push(remaining.to_string());
-            break;
-        }
-
-        let split_at = find_safe_split(remaining, max_len);
-        let (chunk, rest) = remaining.split_at(split_at);
-
-        // Check for unclosed formatting in this chunk
-        let (closed_chunk, reopen_prefix) = close_and_reopen_formatting(chunk);
-
-        chunks.push(closed_chunk);
-        remaining = rest.trim_start_matches('\n');
-
-        // Prepend reopened formatting to the next chunk
-        if !reopen_prefix.is_empty() && !remaining.is_empty() {
-            let mut next = reopen_prefix;
-            next.push_str(remaining);
-            // We need to own this string for the next iteration
-            // Use a small trick: push to chunks temporarily and fix up
-            remaining = ""; // will be replaced (consumed below)
-            chunks.push(next); // placeholder
-            let last = chunks.pop().unwrap();
-            // Re-process the remainder with the prefix
-            let sub_chunks = split_markdown(&last, max_len);
-            chunks.extend(sub_chunks);
-            break;
-        }
-    }
-
-    chunks
+/// A code fence that is open: its marker, length and info string (the language).
+#[derive(Clone)]
+struct Fence {
+    marker: char,
+    len: usize,
+    info: String,
 }
 
-/// Find a safe byte offset to split at, within `max_len` bytes.
-fn find_safe_split(text: &str, max_len: usize) -> usize {
-    let search_range = &text[..max_len.min(text.len())];
+impl Fence {
+    fn marker_text(&self) -> String {
+        self.marker.to_string().repeat(self.len)
+    }
 
-    // Check if we're inside a code block at the split point
-    let in_code_block = is_in_code_block(search_range);
+    /// The line that opens the fence again at the start of the next part.
+    fn reopen(&self) -> String {
+        format!("{}{}\n", self.marker_text(), self.info)
+    }
 
-    if in_code_block {
-        // Find the end of the code block
-        if let Some(end) = find_code_block_end(text, max_len) {
-            if end <= max_len + 100 {
-                // Allow slight overflow to close the code block
-                return end;
+    /// The line that ends a part cut inside the fence, on a line of its own.
+    fn close(&self, body: &str) -> String {
+        let lead = if body.ends_with('\n') { "" } else { "\n" };
+        format!("{lead}{}", self.marker_text())
+    }
+}
+
+enum Line {
+    Open,
+    Close,
+    Text,
+}
+
+/// Move `fence` over one line of the source, as CommonMark reads fences: up to three spaces of
+/// indent, at least three backquotes or tildes, a closing fence of the same kind and no info.
+fn scan_line(fence: &mut Option<Fence>, line: &str) -> Line {
+    let line = line.trim_end_matches(['\n', '\r']);
+    let body = line.trim_start_matches(' ');
+    let marker = match body.chars().next() {
+        Some(c @ ('`' | '~')) if line.len() - body.len() <= 3 => c,
+        _ => return Line::Text,
+    };
+    let len = body.chars().take_while(|&c| c == marker).count();
+    if len < 3 {
+        return Line::Text;
+    }
+    let tail = body[len..].trim();
+    let closes = fence
+        .as_ref()
+        .map(|open| marker == open.marker && len >= open.len && tail.is_empty());
+    match closes {
+        Some(true) => {
+            *fence = None;
+            Line::Close
+        }
+        Some(false) => Line::Text,
+        // A backquote fence has no backquote in its info: that is inline code.
+        None if marker == '`' && tail.contains('`') => Line::Text,
+        None => {
+            *fence = Some(Fence {
+                marker,
+                len,
+                info: tail.to_string(),
+            });
+            Line::Open
+        }
+    }
+}
+
+/// The fence that is open after `text`, when it starts with `fence` open.
+fn fence_after(fence: &Option<Fence>, text: &str) -> Option<Fence> {
+    let mut state = fence.clone();
+    for line in text.split_inclusive('\n') {
+        scan_line(&mut state, line);
+    }
+    state
+}
+
+/// Whether `text` holds a line that is neither blank nor a fence line: a part of only fence
+/// lines would show an empty code block.
+fn has_content(fence: &Option<Fence>, text: &str) -> bool {
+    let mut state = fence.clone();
+    text.split_inclusive('\n')
+        .any(|line| matches!(scan_line(&mut state, line), Line::Text) && !line.trim().is_empty())
+}
+
+/// End of the next part of `rest`: at most `budget` UTF-16 units, after a line break when the
+/// part keeps some content (the rule of `split_message`).
+fn choose_cut(rest: &str, fence: &Option<Fence>, budget: usize) -> usize {
+    let mut end = truncate_utf16(rest, budget).len();
+    if end == 0 {
+        // One letter is wider than the limit: take it whole so the loop advances.
+        end = rest.chars().next().map_or(1, char::len_utf8);
+    }
+    match rest[..end].rfind('\n') {
+        Some(pos) if has_content(fence, &rest[..=pos]) => pos + 1,
+        _ => end,
+    }
+}
+
+/// Split Markdown source into parts of at most `max_units` UTF-16 units, cut at a line break
+/// where possible. A cut inside a fenced code block closes the fence at the end of the part
+/// and opens it again, with the same language, at the start of the next one; the two added
+/// lines count in the limit. Without the added fence lines the parts joined give `markdown`
+/// back.
+pub fn split_markdown(markdown: &str, max_units: usize) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = markdown;
+    // The fence that is open at the start of `rest`.
+    let mut fence: Option<Fence> = None;
+    loop {
+        if rest.is_empty() && !parts.is_empty() {
+            return parts;
+        }
+        let head = fence.as_ref().map(Fence::reopen).unwrap_or_default();
+        let head_units = utf16_len(&head);
+        if head_units + utf16_len(rest) <= max_units {
+            parts.push(format!("{head}{rest}"));
+            return parts;
+        }
+        let mut reserve = 0;
+        let (mut cut, mut after, wrap) = loop {
+            if head_units + reserve >= max_units {
+                // No room for the fence lines: cut like plain text.
+                let cut = choose_cut(rest, &fence, max_units);
+                break (cut, fence_after(&fence, &rest[..cut]), false);
             }
-        }
-        // If code block is too long, split at max_len anyway
-    }
-
-    // Try paragraph boundary (\n\n)
-    if let Some(pos) = search_range.rfind("\n\n") {
-        if pos > 0 {
-            return pos + 1; // Include one newline
-        }
-    }
-
-    // Try line boundary (\n)
-    if let Some(pos) = search_range.rfind('\n') {
-        if pos > 0 {
-            return pos + 1;
-        }
-    }
-
-    // Try space boundary
-    if let Some(pos) = search_range.rfind(' ') {
-        if pos > 0 {
-            return pos + 1;
-        }
-    }
-
-    // Hard split at max_len
-    max_len.min(text.len())
-}
-
-/// Check if the text ends inside an unclosed code block.
-fn is_in_code_block(text: &str) -> bool {
-    let mut in_block = false;
-    let mut i = 0;
-    let bytes = text.as_bytes();
-
-    while i < bytes.len() {
-        if i + 2 < bytes.len() && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
-            in_block = !in_block;
-            i += 3;
-            // Skip to end of line for opening fence
-            if in_block {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+            let cut = choose_cut(rest, &fence, max_units - head_units - reserve);
+            let after = fence_after(&fence, &rest[..cut]);
+            let need = after
+                .as_ref()
+                .map_or(0, |open| utf16_len(&open.close(&rest[..cut])));
+            if need <= reserve {
+                break (cut, after, true);
+            }
+            reserve = need;
+        };
+        if let Some(open) = &after {
+            // Only the closing fence would be left for the next part: an empty code block.
+            let mut state = Some(open.clone());
+            let alone = rest[..cut].ends_with('\n')
+                && !rest[cut..].trim().contains('\n')
+                && matches!(scan_line(&mut state, rest[cut..].trim()), Line::Close);
+            let body = rest[..cut].trim_end_matches('\n');
+            if let Some(pos) = body.rfind('\n').filter(|_| alone) {
+                if has_content(&fence, &rest[..=pos]) {
+                    cut = pos + 1;
+                    after = fence_after(&fence, &rest[..cut]);
                 }
             }
-        } else {
-            i += 1;
         }
+        let body = &rest[..cut];
+        let (open_line, close_line) = match (wrap, &after) {
+            (true, Some(open)) => (head.as_str(), open.close(body)),
+            (true, None) => (head.as_str(), String::new()),
+            (false, _) => ("", String::new()),
+        };
+        parts.push(format!("{open_line}{body}{close_line}"));
+        rest = &rest[cut..];
+        fence = after;
     }
-
-    in_block
-}
-
-/// Find the end of a code block that spans past `start_pos`.
-fn find_code_block_end(text: &str, start_pos: usize) -> Option<usize> {
-    // Look for closing ``` after start_pos
-    let search = &text[start_pos..];
-    if let Some((i, _)) = search.match_indices("```").next() {
-        let end = start_pos + i + 3;
-        // Include the rest of the line
-        let after = &text[end..];
-        let line_end = after.find('\n').map(|p| end + p + 1).unwrap_or(text.len());
-        return Some(line_end);
-    }
-    None
-}
-
-/// Close unclosed formatting marks and return (closed_text, reopen_prefix).
-fn close_and_reopen_formatting(text: &str) -> (String, String) {
-    let mut open_marks: Vec<&str> = Vec::new();
-
-    // Track formatting marks: **, *, `, ~~
-    let marks = ["**", "~~", "*", "`"];
-
-    for mark in &marks {
-        let count = text.matches(mark).count();
-        // For ** we need to be careful not to double-count with *
-        if mark == &"*" {
-            // Count single * that aren't part of **
-            let double_count = text.matches("**").count() * 2;
-            let single_count = text.matches('*').count() - double_count;
-            if !single_count.is_multiple_of(2) {
-                open_marks.push(mark);
-            }
-        } else if count % 2 != 0 {
-            open_marks.push(mark);
-        }
-    }
-
-    if open_marks.is_empty() {
-        return (text.to_string(), String::new());
-    }
-
-    // Close marks at end of chunk
-    let mut closed = text.to_string();
-    let mut reopen = String::new();
-
-    for mark in open_marks.iter().rev() {
-        closed.push_str(mark);
-    }
-    for mark in &open_marks {
-        reopen.push_str(mark);
-    }
-
-    (closed, reopen)
 }
 
 // ---------------------------------------------------------------------------
@@ -344,11 +335,112 @@ mod tests {
         assert!(chunks[0].contains("paragraph one"));
     }
 
+    fn lines_of_code(count: usize) -> String {
+        (0..count).map(|i| format!("let v{i} = {i};\n")).collect()
+    }
+
+    /// The parts joined without the fence lines the splitter added: `head` opens every part
+    /// but the first, `close` ends every part but the last.
+    fn join_without_added(parts: &[String], head: &str, close: &str) -> String {
+        let last = parts.len() - 1;
+        let mut joined = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let mut text = part.as_str();
+            if i > 0 {
+                text = text.strip_prefix(head).expect("part reopens the fence");
+            }
+            if i < last {
+                text = text.strip_suffix(close).expect("part closes the fence");
+            }
+            joined.push_str(text);
+        }
+        joined
+    }
+
     #[test]
-    fn test_is_in_code_block() {
-        assert!(!is_in_code_block("normal text"));
-        assert!(is_in_code_block("```\ncode here"));
-        assert!(!is_in_code_block("```\ncode\n```"));
+    fn a_long_fence_splits_into_parts_that_are_fences() {
+        let source = format!("```\n{}\n```", "a".repeat(10_000));
+        let parts = split_markdown(&source, 4096);
+        assert_eq!(
+            parts.len(),
+            3,
+            "{:?}",
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>()
+        );
+        for part in &parts {
+            assert!(part.starts_with("```\n"), "{part:?}");
+            assert!(part.ends_with("```"), "{part:?}");
+            assert!(utf16_len(part) <= 4096);
+        }
+        assert_eq!(join_without_added(&parts, "```\n", "\n```"), source);
+    }
+
+    #[test]
+    fn a_cut_inside_a_fence_reopens_it_with_the_same_language() {
+        let source = format!("intro\n```rust\n{}```\nafter\n", lines_of_code(400));
+        let parts = split_markdown(&source, 1000);
+        assert!(parts.len() > 3);
+        for part in &parts {
+            assert!(utf16_len(part) <= 1000, "{}", utf16_len(part));
+        }
+        assert!(parts[0].starts_with("intro\n```rust\n"));
+        assert!(parts[1].starts_with("```rust\n"), "{:?}", parts[1]);
+        assert_eq!(join_without_added(&parts, "```rust\n", "```"), source);
+    }
+
+    #[test]
+    fn no_part_is_only_the_end_of_a_fence() {
+        let source = "```\naaaaa\nbbbbbb\n```\n";
+        assert_eq!(
+            split_markdown(source, 20),
+            vec!["```\naaaaa\n```", "```\nbbbbbb\n```\n"]
+        );
+    }
+
+    #[test]
+    fn plain_text_is_cut_at_a_line_break() {
+        assert_eq!(
+            split_markdown("aaaa\nbbbb\ncc", 6),
+            vec!["aaaa\n", "bbbb\n", "cc"]
+        );
+        assert_eq!(split_markdown("", 4096), vec![String::new()]);
+        assert_eq!(split_markdown("short", 4096), vec!["short"]);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_limit_is_cut_inside_the_line() {
+        let source = "x".repeat(10_000);
+        let parts = split_markdown(&source, 4096);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|part| utf16_len(part) <= 4096));
+        assert_eq!(parts.concat(), source);
+    }
+
+    #[test]
+    fn an_emoji_on_the_border_is_not_torn() {
+        let source = format!("{}🙂🙂", "a".repeat(4095));
+        let parts = split_markdown(&source, 4096);
+        assert_eq!(parts[0], "a".repeat(4095));
+        assert_eq!(parts[1], "🙂🙂");
+        assert_eq!(parts.concat(), source);
+    }
+
+    #[test]
+    fn a_tiny_limit_ends_and_loses_nothing() {
+        let source = "```\nabc\n```\nxyz 🙂";
+        for max in 1..=3 {
+            let parts = split_markdown(source, max);
+            assert_eq!(parts.concat(), source, "limit {max}");
+            assert!(parts.iter().all(|part| utf16_len(part) <= max.max(2)));
+        }
+    }
+
+    #[test]
+    fn a_multibyte_text_is_cut_on_a_letter_not_inside_it() {
+        let source = "я".repeat(3000);
+        let parts = split_markdown(&source, 1000);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts.concat(), source);
     }
 
     #[test]

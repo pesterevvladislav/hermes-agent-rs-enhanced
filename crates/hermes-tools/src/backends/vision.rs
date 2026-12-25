@@ -39,6 +39,8 @@ impl OpenAiVisionBackend {
             Ok(json!({"type": "image_url", "image_url": {"url": image_url}}))
         } else {
             // Local file - read and base64 encode
+            crate::credential_guard::CredentialGuard::new()
+                .check_read_access(std::path::Path::new(image_url))?;
             let data = tokio::fs::read(image_url).await.map_err(|e| {
                 ToolError::ExecutionFailed(format!("Failed to read image '{}': {}", image_url, e))
             })?;
@@ -108,5 +110,24 @@ impl VisionBackend for OpenAiVisionBackend {
             .unwrap_or("No analysis available");
 
         Ok(content.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_protected_file_is_not_uploaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".ssh")).unwrap();
+        let key = tmp.path().join(".ssh/id_rsa");
+        std::fs::write(&key, "key").unwrap();
+        let backend = OpenAiVisionBackend::new("k".into(), "http://127.0.0.1:9".into(), "m".into());
+
+        let error = backend.analyze(key.to_str().unwrap(), "what").await;
+
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("Access denied"), "{error}");
     }
 }

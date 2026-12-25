@@ -19,6 +19,9 @@ fn system(text: impl Into<String>) -> Message {
         name: None,
         reasoning_content: None,
         cache_control: None,
+        reasoning_signature: None,
+        sent_at: None,
+        finish_reason: None,
     }
 }
 
@@ -31,6 +34,9 @@ fn user(text: impl Into<String>) -> Message {
         name: None,
         reasoning_content: None,
         cache_control: None,
+        reasoning_signature: None,
+        sent_at: None,
+        finish_reason: None,
     }
 }
 

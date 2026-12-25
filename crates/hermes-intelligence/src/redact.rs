@@ -66,6 +66,12 @@ static BUILTIN_PATTERNS: LazyLock<Vec<RedactionPattern>> = LazyLock::new(|| {
             regex: Regex::new(r#"://[^:]+:([^@]+)@"#).unwrap(),
             replacement: "://[REDACTED_USER]:[REDACTED]@".into(),
         },
+        // Telegram bot tokens: `123456789:AA…`, with the `bot` prefix of the Bot API address.
+        RedactionPattern {
+            name: "telegram_bot_token".into(),
+            regex: Regex::new(r#"(?:bot)?\d{6,12}:[A-Za-z0-9_-]{30,}"#).unwrap(),
+            replacement: "[REDACTED_BOT_TOKEN]".into(),
+        },
         // Email addresses
         RedactionPattern {
             name: "email".into(),
@@ -182,6 +188,9 @@ impl Redactor {
             name: message.name.clone(),
             reasoning_content: message.reasoning_content.as_ref().map(|c| self.redact(c)),
             cache_control: message.cache_control.clone(),
+            reasoning_signature: message.reasoning_signature.clone(),
+            finish_reason: message.finish_reason.clone(),
+            sent_at: message.sent_at.clone(),
         }
     }
 
@@ -258,6 +267,30 @@ mod tests {
         let result = redactor.redact(text);
         assert!(result.contains("[REDACTED_PASSWORD]"));
         assert!(!result.contains("mysecretpassword123"));
+    }
+
+    #[test]
+    fn test_redact_telegram_bot_token() {
+        let redactor = Redactor::new();
+        // A made-up token of the Bot API shape: id, colon, 35 characters.
+        let token = "123456789:AAH-abcdefghijklmnopqrstuvwxyz012345";
+        let result = redactor.redact(&format!(
+            "curl https://api.telegram.org/bot{token}/getMe -d chat_id=5"
+        ));
+        assert_eq!(
+            result,
+            "curl https://api.telegram.org/[REDACTED_BOT_TOKEN]/getMe -d chat_id=5"
+        );
+        let result = redactor.redact(&format!("TELEGRAM_BOT_TOKEN={token}"));
+        assert_eq!(result, "TELEGRAM_BOT_TOKEN=[REDACTED_BOT_TOKEN]");
+        // Short ids and short secrets are no tokens.
+        assert_eq!(redactor.redact("host:8080"), "host:8080");
+        assert_eq!(redactor.redact("at 12:30"), "at 12:30");
+        assert_eq!(
+            redactor.redact("12345:AAAAAAAAAAAAAAAAAAAAAAAA"),
+            "12345:AAAAAAAAAAAAAAAAAAAAAAAA"
+        );
+        assert_eq!(redactor.redact("1234567:short"), "1234567:short");
     }
 
     #[test]

@@ -88,14 +88,18 @@ fn arb_session_config() -> impl Strategy<Value = SessionConfig> {
         arb_session_reset_policy(),
         proptest::option::of(1usize..1000),
         proptest::bool::ANY,
+        0u64..2_000_000,
     )
-        .prop_map(|(reset_policy, max_ctx, compression)| SessionConfig {
-            reset_policy,
-            max_context_messages: max_ctx,
-            compression_enabled: compression,
-            platform_overrides: HashMap::new(),
-            session_type_overrides: HashMap::new(),
-        })
+        .prop_map(
+            |(reset_policy, max_ctx, compression, compression_threshold_tokens)| SessionConfig {
+                reset_policy,
+                max_context_messages: max_ctx,
+                compression_enabled: compression,
+                compression_threshold_tokens,
+                platform_overrides: HashMap::new(),
+                session_type_overrides: HashMap::new(),
+            },
+        )
 }
 
 fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
@@ -110,7 +114,11 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
             |(model, personality, max_turns, session, streaming)| GatewayConfig {
                 model,
                 personality,
+                timezone: None,
                 max_turns,
+                reasoning_effort: None,
+                reasoning_overrides: HashMap::new(),
+                goals: Default::default(),
                 system_prompt: None,
                 tools: vec!["bash".into(), "read".into()],
                 budget: BudgetConfig::default(),
@@ -129,8 +137,16 @@ fn arb_gateway_config() -> impl Strategy<Value = GatewayConfig> {
                 skills: SkillsSettings::default(),
                 tools_config: ToolsSettings::default(),
                 mcp_servers: Vec::new(),
+                hooks: Default::default(),
+                model_context_length: None,
                 profile: ProfileConfig::default(),
+                display: Default::default(),
                 agent: AgentLoopBehaviorConfig::default(),
+                fallback_model: None,
+                compression: Default::default(),
+                memory: Default::default(),
+                delegation: Default::default(),
+                auxiliary: Default::default(),
                 home_dir: None,
             },
         )
@@ -198,4 +214,21 @@ proptest! {
         let back: GatewayConfig = serde_yaml::from_str(&yaml).unwrap();
         prop_assert_eq!(&config, &back);
     }
+}
+
+#[test]
+fn reasoning_overrides_survive_save_and_load() {
+    let dir = std::env::temp_dir().join(format!("hermes-effort-{}", std::process::id()));
+    let path = dir.join("config.yaml");
+    let mut cfg = GatewayConfig::default();
+    cfg.reasoning_overrides
+        .insert("anthropic:claude-opus-5-5".into(), "high".into());
+    hermes_config::save_config_yaml(&path, &cfg).unwrap();
+    let back = hermes_config::load_user_config_file(&path).unwrap();
+    assert_eq!(
+        back.effective_reasoning_effort("anthropic:claude-opus-5-5")
+            .as_deref(),
+        Some("high")
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

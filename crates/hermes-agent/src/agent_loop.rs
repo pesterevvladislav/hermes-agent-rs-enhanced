@@ -19,10 +19,12 @@ use serde_json::Value;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
+use hermes_core::checkpoints::Checkpoints;
 use hermes_core::{
     AgentError, AgentResult, BudgetConfig, LlmProvider, LlmResponse, Message, MessageRole,
     StreamChunk, ToolCall, ToolError, ToolResult, ToolSchema, UsageStats,
 };
+use hermes_intelligence::TOOL_CANCELLED_PREFIX;
 
 use crate::api_bridge::CodexProvider;
 use crate::budget;
@@ -76,6 +78,36 @@ impl std::fmt::Debug for ToolEntry {
     }
 }
 
+/// Replace a string that holds a JSON `array` or `object` by that value.
+fn unquote_json(value: &mut Value, kind: &str) -> bool {
+    let Some(parsed) = value
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+    else {
+        return false;
+    };
+    let fits = (kind == "array" && parsed.is_array()) || (kind == "object" && parsed.is_object());
+    if fits {
+        *value = parsed;
+    }
+    fits
+}
+
+/// What two spellings of one tool name share: lowercase, no `-`, `_` or space.
+fn tool_name_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Tool schemas in one fixed order (by name). The request prefix is cached by
+/// bytes, so a list that arrives in another order is a cache miss.
+fn sorted_by_name(mut tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools
+}
+
 /// A simple registry mapping tool names to their schemas and handlers.
 ///
 /// The full-featured implementation lives in `hermes-tools`; this minimal
@@ -83,6 +115,7 @@ impl std::fmt::Debug for ToolEntry {
 #[derive(Debug, Clone)]
 pub struct ToolRegistry {
     tools: HashMap<String, ToolEntry>,
+    pub(crate) console_policy: Option<Arc<crate::agent_builder::ConsolePolicy>>,
 }
 
 impl ToolRegistry {
@@ -90,6 +123,7 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
+            console_policy: None,
         }
     }
 
@@ -109,14 +143,29 @@ impl ToolRegistry {
         self.tools.get(name)
     }
 
-    /// Return all registered tool schemas.
+    /// Return all registered tool schemas, sorted by name: the tool list is the
+    /// first part of the cached prompt prefix, and `HashMap` order changes per process.
     pub fn schemas(&self) -> Vec<ToolSchema> {
-        self.tools.values().map(|e| e.schema.clone()).collect()
+        sorted_by_name(self.tools.values().map(|e| e.schema.clone()).collect())
     }
 
     /// Return all registered tool names.
     pub fn names(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()
+    }
+
+    /// The same registry with only the tools that `keep` names.
+    pub(crate) fn narrowed(&self, keep: &[String]) -> Self {
+        let mut narrowed = self.clone();
+        narrowed.tools.retain(|name, _| keep.contains(name));
+        narrowed
+    }
+
+    async fn check_policy(&self, tool: &str, args: &Value) -> Result<(), ToolError> {
+        if let Some(policy) = &self.console_policy {
+            policy.check(tool, args).await?;
+        }
+        Ok(())
     }
 }
 
@@ -186,6 +235,16 @@ pub struct RuntimeProviderConfig {
     /// OAuth2 client_id for refresh flows (provider config centre).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_id: Option<String>,
+    /// Context window sent with every request (ollama `options.num_ctx`). Used by
+    /// the ollama route only: another window reloads the model on a route switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<u32>,
+    /// Additional request headers. Used by the ollama route only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra_headers: HashMap<String, String>,
+    /// Settings applied to every request to this provider.
+    #[serde(default)]
+    pub settings: crate::provider::RequestSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +297,20 @@ the user expect or desire a different method or outcome? If a relevant skill \
 already exists, update it. Otherwise, create a new one if the approach is reusable.\n\n\
 Only act if there's something genuinely worth saving. \
 If nothing stands out, just say 'Nothing to save.' and stop.";
+
+/// Facts the model needs about the program it runs in. `{home}` is replaced with
+/// the real hermes-rs home and `{telegram_chat}` with the Telegram chat line when the
+/// system prompt is built. The `Subcommands:`
+/// line is checked against the clap `Cli` by a hermes-cli test.
+pub const HERMES_RS_SELF_GUIDANCE: &str = "# You are hermes-rs\n\
+You run as `hermes-rs`, the Rust port of Hermes Agent. This block is the truth about yourself: if the identity text above (SOUL.md) says anything different about your name, commands or files, follow this block.\n\
+Home: `{home}`. Files in it: `config.yaml` (settings), `auth/tokens.json` (OAuth tokens, never print them), `sessions.db` (session history), `logs/hermes.log` (log, read it when something fails), `skills/`, `memories/` (MEMORY.md and USER.md), `profiles/`.\n\
+The `hermes` command in PATH is another program: Python Hermes, with its own home `~/.hermes`. Do not use it to inspect or change yourself.\n\
+Subcommands: hermes, chat, serve, cloud, gateway, config, model, auth, tools, mcp, skills, plugins, sessions, memory, cron, acp, setup, doctor, status, logs, profile, backup, import, update, version, completion, uninstall, send\n\
+The commands `hermes-rs pm`, `hermes-rs desktop`, `hermes-rs dashboard` and `hermes-rs login` do not exist. Log in with `hermes-rs auth login <provider>`.\n\
+Send a Telegram message: `hermes-rs send --to telegram:<chat_id>[:<thread_id>] [-q] [text]` (text is read from stdin when omitted).\n\
+{telegram_chat}\n\
+For details load the `hermes-agent` skill with skill_view.";
 
 const TOOL_USE_ENFORCEMENT_GUIDANCE: &str = "# Tool-use enforcement\nYou MUST use your tools to take action. Do not describe what you would do without actually doing it. When you say you will perform an action, make the corresponding tool call in the same response. Every response should either (a) contain tool calls that make progress, or (b) deliver a final result.";
 
@@ -312,6 +385,21 @@ pub struct AgentConfig {
     /// HERMES_HOME path — used by memory plugins for config resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hermes_home: Option<String>,
+
+    /// Command hooks of the config and of the plugins.
+    #[serde(skip)]
+    pub hooks: crate::shell_hooks::ShellHooks,
+
+    /// Telegram chat of the user (`platforms.telegram.home_channel`): the system prompt
+    /// names it, so the model never has to guess an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_home_channel: Option<String>,
+
+    /// Telegram topic of the chat session (values: `hermes_core::session_topic`). The system
+    /// prompt names it, the tools and their commands send there. A sub-agent has the one of its
+    /// parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_topic: Option<String>,
 
     /// Skip memory integration even if a MemoryManager is provided.
     #[serde(default)]
@@ -429,6 +517,36 @@ pub struct AgentConfig {
     #[serde(default = "default_preflight_context_compress")]
     pub preflight_context_compress: bool,
 
+    /// Master switch for automatic and preflight context compression (the
+    /// manual `/compress` command still works when this is off).
+    #[serde(default = "default_compression_enabled")]
+    pub compression_enabled: bool,
+
+    /// Absolute cap on the compression trigger in tokens: compression fires at
+    /// the lower of half of the window and this count. `0` means no cap.
+    #[serde(default = "default_compression_threshold_tokens")]
+    pub compression_threshold_tokens: u64,
+
+    /// `compression.*` of config.yaml: the knobs of the compressor.
+    #[serde(default)]
+    pub compression: hermes_config::CompressionSettings,
+
+    /// `model.context_length` of config.yaml, for the configured model only.
+    #[serde(default)]
+    pub model_context_length: Option<u64>,
+
+    /// `auxiliary.compression` (`provider:model`): the model that writes summaries.
+    #[serde(default)]
+    pub compression_model: Option<String>,
+
+    /// `delegation` (`provider:model`): the model of sub-agents.
+    #[serde(default)]
+    pub delegation_model: Option<String>,
+
+    /// `delegation.*` of config.yaml: the limits of sub-agents.
+    #[serde(default)]
+    pub delegation: hermes_config::DelegationSettings,
+
     /// Optional replacement for the **persisted** last user message (API-facing user text may differ).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_user_message: Option<String>,
@@ -458,8 +576,9 @@ pub struct AgentConfig {
     pub stream_activity_stall_secs: u64,
 }
 
+/// No turn limit, as in the reference. A configured `max_turns` still applies.
 fn default_max_turns() -> u32 {
-    30
+    u32::MAX
 }
 
 fn default_model() -> String {
@@ -526,6 +645,14 @@ fn default_preflight_context_compress() -> bool {
     true
 }
 
+fn default_compression_enabled() -> bool {
+    true
+}
+
+fn default_compression_threshold_tokens() -> u64 {
+    100_000
+}
+
 fn default_invalid_tool_call_max_retries() -> u32 {
     3
 }
@@ -565,6 +692,8 @@ impl Default for AgentConfig {
             memory_flush_interval: default_memory_flush_interval(),
             session_id: None,
             hermes_home: None,
+            telegram_home_channel: None,
+            session_topic: None,
             skip_memory: false,
             smart_model_routing: SmartModelRoutingConfig::default(),
             provider: None,
@@ -592,7 +721,15 @@ impl Default for AgentConfig {
             empty_content_max_retries: default_empty_content_max_retries(),
             thinking_prefill_max_retries: default_thinking_prefill_max_retries(),
             preflight_context_compress: default_preflight_context_compress(),
+            compression_enabled: default_compression_enabled(),
+            compression_threshold_tokens: default_compression_threshold_tokens(),
+            compression: Default::default(),
+            model_context_length: None,
+            compression_model: None,
+            delegation_model: None,
+            delegation: Default::default(),
             persist_user_message: None,
+            hooks: Default::default(),
             invalid_tool_call_max_retries: default_invalid_tool_call_max_retries(),
             invalid_tool_json_max_retries: default_invalid_tool_json_max_retries(),
             truncated_tool_call_max_retries: default_truncated_tool_call_max_retries(),
@@ -633,15 +770,26 @@ pub struct EvolutionCounters {
 // AgentLoop
 // ---------------------------------------------------------------------------
 
+/// What `AgentCallbacks::on_tool_complete` gets about one finished call.
+pub struct ToolDone<'a> {
+    /// The id the model gave the call; the same id that `on_tool_start` got.
+    pub call_id: &'a str,
+    pub name: &'a str,
+    pub output: &'a str,
+    pub is_error: bool,
+    /// From the start of this call to its result.
+    pub elapsed: Duration,
+}
+
 /// Callbacks invoked during tool execution for progress reporting.
 #[derive(Default)]
 pub struct AgentCallbacks {
     /// Called when the LLM is "thinking" (reasoning tokens).
     pub on_thinking: Option<Box<dyn Fn(&str) + Send + Sync>>,
-    /// Called when a tool call begins.
-    pub on_tool_start: Option<Box<dyn Fn(&str, &Value) + Send + Sync>>,
+    /// Called when a tool call begins: call id, tool name, arguments.
+    pub on_tool_start: Option<Box<dyn Fn(&str, &str, &Value) + Send + Sync>>,
     /// Called when a tool call finishes.
-    pub on_tool_complete: Option<Box<dyn Fn(&str, &str) + Send + Sync>>,
+    pub on_tool_complete: Option<Box<dyn Fn(&ToolDone<'_>) + Send + Sync>>,
     /// Called for each stream delta.
     pub on_stream_delta: Option<Box<dyn Fn(&str) + Send + Sync>>,
     /// Called after each completed LLM step (full response assembled).
@@ -666,15 +814,41 @@ pub enum ErrorClass {
     Fatal,
 }
 
+/// What a compression pass of the loop did to the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompressStep {
+    Compacted,
+    NotCompacted,
+    /// The user interrupted during the pass; the flag is still set.
+    Interrupted,
+}
+
 fn classify_error(err: &str) -> ErrorClass {
     let lower = err.to_lowercase();
-    if lower.contains("rate limit") || lower.contains("429") || lower.contains("too many") {
-        ErrorClass::RateLimit
-    } else if lower.contains("context length")
+    // First: the token counts of these messages can hold "429" ("prompt is
+    // too long: 142900 tokens"), which would make them a rate limit.
+    if lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("context length")
         || lower.contains("maximum context")
-        || lower.contains("token limit")
         || lower.contains("context_length_exceeded")
     {
+        ErrorClass::ContextOverflow
+    } else if let Some(status) = http_status(&lower) {
+        // The status code decides, not the words of the body
+        match status {
+            429 => ErrorClass::RateLimit,
+            408 | 500..=599 => ErrorClass::Retryable,
+            401 | 403 => ErrorClass::Auth,
+            _ if lower.contains("rate limit") || lower.contains("too many") => {
+                ErrorClass::RateLimit
+            }
+            _ if lower.contains("token limit") => ErrorClass::ContextOverflow,
+            _ => ErrorClass::Fatal,
+        }
+    } else if lower.contains("rate limit") || lower.contains("429") || lower.contains("too many") {
+        ErrorClass::RateLimit
+    } else if lower.contains("token limit") {
         ErrorClass::ContextOverflow
     } else if lower.contains("401")
         || lower.contains("403")
@@ -693,6 +867,56 @@ fn classify_error(err: &str) -> ErrorClass {
     } else {
         ErrorClass::Fatal
     }
+}
+
+/// Status code that an error text names after "API error " or "HTTP ".
+fn http_status(lower: &str) -> Option<u16> {
+    ["api error ", "http "].iter().find_map(|marker| {
+        let rest = &lower[lower.find(marker)? + marker.len()..];
+        rest.get(..3)?.parse().ok()
+    })
+}
+
+/// Class of a failed request: by the type of the error, then by its text.
+fn classify_failure(error: &AgentError) -> ErrorClass {
+    match error {
+        AgentError::RateLimited { .. } => ErrorClass::RateLimit,
+        AgentError::AuthFailed(_) => ErrorClass::Auth,
+        AgentError::ContextTooLong => ErrorClass::ContextOverflow,
+        // A broken connection or a server that stopped answering
+        AgentError::Timeout(_) | AgentError::Io(_) => ErrorClass::Retryable,
+        _ => classify_error(&error.to_string()),
+    }
+}
+
+/// Longest wait that the server's Retry-After can ask for.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(600);
+
+/// Wait before the next try: the backoff, or the longer time that the server
+/// asked for.
+fn retry_delay(error: &AgentError, attempt: u32, base_ms: u64, max_ms: u64) -> Duration {
+    let backoff = jittered_backoff(attempt, base_ms, max_ms);
+    let asked = match error {
+        AgentError::RateLimited { retry_after_secs } => *retry_after_secs,
+        // `provider::status_error` puts the header at the end of the text
+        AgentError::LlmApi(text) => text
+            .rsplit_once("(retry-after: ")
+            .and_then(|(_, rest)| rest.strip_suffix("s)")?.parse().ok()),
+        _ => None,
+    };
+    asked.map_or(backoff, |secs| {
+        backoff.max(Duration::from_secs(secs).min(RETRY_AFTER_CAP))
+    })
+}
+
+/// Status line for an HTTP retry; the UI shows it, so it names the error.
+fn retry_notice(delay: Duration, attempt: u32, max_retries: u32, err: &str) -> String {
+    let err: String = err.chars().take(200).collect();
+    format!(
+        "LLM API retry in {}ms (attempt {}/{max_retries}): {err}",
+        delay.as_millis(),
+        attempt + 1
+    )
 }
 
 /// Compute jittered exponential backoff delay.
@@ -724,6 +948,235 @@ enum StreamCollectOutcome {
     Interrupted(LlmResponse),
 }
 
+/// Text the consumer already saw from failed attempts of one stream request.
+/// A retried attempt sends its text again from the start; [`Self::unseen`]
+/// lets through only what the consumer has not seen yet, so no text is shown
+/// twice. An attempt that says something else is shown whole after a break:
+/// the screen never holds a mix of two attempts, and `text` is always the text
+/// of one attempt.
+#[derive(Default)]
+struct ShownText {
+    /// What the consumer has seen, as the text of one attempt.
+    text: String,
+    /// Bytes of `text` the current attempt has repeated so far.
+    repeated: usize,
+    /// The current attempt went past the repeated text: all its text is new
+    /// from here.
+    diverged: bool,
+}
+
+/// What the consumer saw of an answer and of its reasoning; the two repeat on
+/// a retry independently.
+#[derive(Default)]
+struct ShownStream {
+    answer: ShownText,
+    reasoning: ShownText,
+}
+
+impl ShownStream {
+    fn next_attempt(&mut self) {
+        self.answer.next_attempt();
+        self.reasoning.next_attempt();
+    }
+}
+
+impl ShownText {
+    fn next_attempt(&mut self) {
+        self.repeated = 0;
+        self.diverged = false;
+    }
+
+    /// What the consumer gets for `delta` of the current attempt; it counts as
+    /// shown from now on.
+    /// - the attempt repeats the shown text: nothing;
+    /// - the attempt goes on past the shown text (or nothing was shown): the
+    ///   rest of `delta`, a suffix of it;
+    /// - the attempt leaves the shown text: "\n\n" and the whole text of this
+    ///   attempt (the part already repeated and the rest of `delta`), and from
+    ///   then on `text` holds only this attempt.
+    fn unseen<'a>(&mut self, delta: &'a str) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        if self.diverged {
+            self.text.push_str(delta);
+            return Cow::Borrowed(delta);
+        }
+        let same: usize = delta
+            .chars()
+            .zip(self.text[self.repeated..].chars())
+            .take_while(|(new, old)| new == old)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        self.repeated += same;
+        if same == delta.len() {
+            return Cow::Borrowed("");
+        }
+        self.diverged = true;
+        let fresh = &delta[same..];
+        if self.repeated == self.text.len() {
+            self.text.push_str(fresh);
+            return Cow::Borrowed(fresh);
+        }
+        self.text.truncate(self.repeated);
+        self.text.push_str(fresh);
+        Cow::Owned(format!("\n\n{}", self.text))
+    }
+}
+
+/// Sent after an answer that holds reasoning and nothing else (reference
+/// `_CODEX_INCOMPLETE_NUDGE`): the same request again gets the same thoughts.
+const THOUGHT_ONLY_NUDGE: &str = "[System: Your previous response contained only internal \
+    reasoning and never produced a visible answer or tool call. Do not keep thinking. Produce \
+    your final answer as plain text now (or make the tool call you were planning).]";
+
+/// Sent after an answer that the output limit cut (reference
+/// `_LENGTH_CONTINUATION_OUTPUT_LIMIT`).
+const CONTINUE_CUT_ANSWER: &str = "[System: Your previous response was truncated by the output \
+    length limit. Continue exactly where you left off. Do not restart or repeat prior text. \
+    Finish the answer directly.]";
+
+/// Whether the loop itself added this user message inside a turn.
+pub fn is_loop_nudge(text: &str) -> bool {
+    [
+        THOUGHT_ONLY_NUDGE,
+        CODEX_CONTINUE_USER_MESSAGE,
+        CONTINUE_CUT_ANSWER,
+    ]
+    .contains(&text)
+}
+
+const MAX_CUT_ANSWER_CONTINUATIONS: u32 = 4;
+
+/// Tools that only read: calls of these in one answer run side by side.
+const PARALLEL_SAFE_TOOLS: &[&str] = &[
+    "read_file",
+    "search_files",
+    "session_search",
+    "skill_view",
+    "skills_list",
+    "vision_analyze",
+    "web_extract",
+    "web_search",
+];
+
+/// Stamp the message of this turn with the time it was sent. A message keeps
+/// its first stamp, so the request start stays the same between turns.
+fn stamp_turn_message(messages: &mut [Message]) {
+    if let Some(m) = messages.iter_mut().rfind(|m| m.role == MessageRole::User) {
+        m.sent_at.get_or_insert_with(|| {
+            chrono::Local::now()
+                .format("%a %Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        });
+    }
+}
+
+/// Put into the text what the model reads only there: the send time of a user
+/// message, and the thoughts of an interrupted answer (unsigned, so no provider
+/// replays them as a thought).
+fn render_session_fields(message: &mut Message) {
+    if let Some(sent_at) = message.sent_at.take().filter(|s| !s.is_empty()) {
+        if let Some(content) = message.content.as_mut() {
+            *content = format!("[{sent_at}] {content}");
+        }
+    }
+    if message.finish_reason.as_deref() == Some("interrupted")
+        && message.reasoning_signature.is_none()
+    {
+        if let Some(thought) = message
+            .reasoning_content
+            .take()
+            .filter(|t| !t.trim().is_empty())
+        {
+            let text = message.content.take().unwrap_or_default();
+            message.content = Some(format!(
+                "[Reasoning before the interrupt]\n{}\n[End of reasoning]\n{text}",
+                thought.trim()
+            ));
+        }
+    }
+}
+
+/// Drop the nudges once the model has answered: they are not part of the chat.
+fn remove_thought_nudges(messages: &mut Vec<Message>) {
+    messages.retain(|m| {
+        m.role != MessageRole::User || m.content.as_deref() != Some(THOUGHT_ONLY_NUDGE)
+    });
+}
+
+/// Join the pieces of a continued answer into one message and drop the requests
+/// to continue.
+fn join_continued_answer(messages: &mut Vec<Message>) {
+    while matches!(messages.as_slice(), [.., part, ask, rest]
+        if part.role == MessageRole::Assistant
+            && rest.role == MessageRole::Assistant
+            && ask.content.as_deref() == Some(CONTINUE_CUT_ANSWER))
+    {
+        let Some(rest) = messages.pop() else { break };
+        messages.pop();
+        let Some(part) = messages.last_mut() else {
+            break;
+        };
+        let mut text = part.content.take().unwrap_or_default();
+        text.push_str(rest.content.as_deref().unwrap_or(""));
+        part.content = Some(text);
+        part.finish_reason = rest.finish_reason;
+    }
+}
+
+/// Tools a planning-mode turn must not run: they write files, send data out,
+/// change the home or schedule work, or hand work to a child agent (a child
+/// gets every tool of its parent). The terminal stays allowed, but a block with
+/// `read_only_commands` runs its commands under a kernel write ban (see
+/// `hermes_core::read_only`). The tool schemas of the request are not
+/// filtered: they are the first part of the cached prompt prefix and a changed
+/// list drops the cache.
+pub const PLANNING_BLOCKED_TOOLS: &[&str] = &[
+    "write_file",
+    "patch",
+    "skill_manage",
+    "delegate_task",
+    "send_message",
+    "cronjob",
+    "ha_call_service",
+    "memory",
+];
+
+/// Tools that a turn must refuse to run, and the mode that named them.
+#[derive(Debug, Clone)]
+pub struct ToolBlock {
+    /// Mode shown to the model, e.g. "plan".
+    pub mode: String,
+    pub tools: Vec<String>,
+    /// Commands that the tools of this turn start (terminal, execute_code,
+    /// process_registry) cannot write files: the kernel refuses it.
+    pub read_only_commands: bool,
+}
+
+impl ToolBlock {
+    /// The tool result text for a blocked call, `None` when `tool` may run.
+    pub fn refusal(&self, tool: &str) -> Option<String> {
+        self.tools
+            .iter()
+            .any(|blocked| blocked == tool)
+            .then(|| format!("{tool} is not available in {} mode", self.mode))
+    }
+}
+
+/// Keeps a [`ToolBlock`] on its [`AgentLoop`] until dropped. It owns a clone of
+/// the loop's slot, so the caller can hold it across `run_stream(..).await`.
+/// A second block replaces the first; dropping any guard clears the slot.
+#[must_use = "the block ends when the guard is dropped"]
+pub struct ToolBlockGuard {
+    slot: Arc<Mutex<Option<ToolBlock>>>,
+}
+
+impl Drop for ToolBlockGuard {
+    fn drop(&mut self) {
+        // A poisoned lock still holds the data: the block must end anyway.
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 /// The main agent loop.
 ///
 /// Owns the configuration, a tool registry, and an LLM provider.
@@ -753,6 +1206,73 @@ pub struct AgentLoop {
     sub_agent_orchestrator: Option<Arc<crate::sub_agent_orchestrator::SubAgentOrchestrator>>,
     /// Mid-run `/steer` buffer (Python `AIAgent._pending_steer`).
     pending_steer: Arc<Mutex<Option<String>>>,
+    /// Token-based context compressor, built on first use. It lives here and
+    /// not in `run()` because its summary state, cooldown and last prompt
+    /// size must survive between runs of the same session.
+    token_compressor: Arc<tokio::sync::Mutex<Option<crate::compression::ContextCompressor>>>,
+    /// Client for the summary call. `None` = a client over `llm_provider`.
+    auxiliary_client: Option<Arc<hermes_intelligence::auxiliary::AuxiliaryClient>>,
+    /// System prompt built on the first request of the session and reused after
+    /// that (Python `_cached_system_prompt`): Anthropic caches by byte prefix, so
+    /// the text must not move between turns.
+    session_system_prompt: Arc<Mutex<Option<CachedSystemPrompt>>>,
+    /// Usage of the requests of this loop: the last one (its prompt size is the
+    /// size of the context the status line shows) and the sum of all.
+    pub(crate) usage_ledger: Arc<Mutex<UsageLedger>>,
+    /// Tools refused for the turn that holds the [`ToolBlockGuard`] (planning mode).
+    pub(crate) tool_block: Arc<Mutex<Option<ToolBlock>>>,
+    /// The block slot of the parent loop: its write ban holds in this child too.
+    pub(crate) parent_tool_block: Arc<Mutex<Option<ToolBlock>>>,
+    /// Files of the current turn, kept for `/rollback`. Shared with the children.
+    pub(crate) checkpoints: Arc<Mutex<Option<Arc<Checkpoints>>>>,
+    /// The chat session; without it `config.session_id` (a sub-agent has one).
+    pub(crate) session: Mutex<Option<String>>,
+}
+
+/// What the loop knows about the tokens of its requests so far.
+#[derive(Debug, Default)]
+pub(crate) struct UsageLedger {
+    last: Option<UsageStats>,
+    pub(crate) session: Option<UsageStats>,
+    timing: Option<RequestTiming>,
+    /// Text of the last reply that had any: a run that ends in an error keeps no messages.
+    pub(crate) reply: Option<String>,
+}
+
+/// How long the model requests of a loop took, each from the send to the last
+/// chunk of the answer. Kept apart from `UsageStats` because that struct goes to
+/// files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTiming {
+    /// Requests that answered with usage numbers.
+    pub count: u32,
+    /// Sum of the time of those requests.
+    pub total: Duration,
+    /// Time of the last one.
+    pub last: Duration,
+    /// When the last one ended.
+    pub last_ended: Instant,
+}
+
+impl RequestTiming {
+    /// Mean time of a request.
+    pub fn mean(&self) -> Duration {
+        self.total / self.count.max(1)
+    }
+}
+
+/// What a cached system prompt was built for; a different key means a rebuild.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SystemPromptKey {
+    session_id: Option<String>,
+    model: String,
+    /// Sorted: the tool set, not the order it was handed over in.
+    tool_names: Vec<String>,
+}
+
+struct CachedSystemPrompt {
+    key: SystemPromptKey,
+    prompt: String,
 }
 
 #[derive(Debug, Clone)]
@@ -811,7 +1331,92 @@ impl AgentLoop {
                 }
             }
         }
+        // An interrupt can leave a nudge in the context.
+        remove_thought_nudges(&mut msgs);
         msgs
+    }
+
+    /// Why a final answer is not complete. `None` for a complete one.
+    fn unfinished_answer_reason(&self, answer: &Message, cut: bool) -> Option<String> {
+        if Self::assistant_visible_text_after_think_blocks(answer) {
+            cut.then(|| {
+                format!("Response remained truncated after {MAX_CUT_ANSWER_CONTINUATIONS} continuation attempts")
+            })
+        } else if Self::assistant_has_reasoning(answer) {
+            Some(format!(
+                "The model returned only reasoning and no answer after {} retries",
+                self.config.thinking_prefill_max_retries
+            ))
+        } else {
+            cut.then(|| "The output limit was reached before any answer text".to_string())
+        }
+    }
+
+    /// End a turn that has its final answer: pick the text to show, join a
+    /// continued answer and name the reason when the answer is not complete.
+    fn settle_final_answer(
+        &self,
+        ctx: &mut ContextManager,
+        answer: &Message,
+        cut: bool,
+        last_content_with_tools: &mut Option<String>,
+    ) -> Option<String> {
+        let mut earlier_text_used = false;
+        if !Self::assistant_visible_text_after_think_blocks(answer) {
+            if let Some(fallback) = last_content_with_tools.take() {
+                if let Some(last) = ctx.get_messages_mut().last_mut() {
+                    if last.role == MessageRole::Assistant {
+                        last.content = Some(fallback);
+                        earlier_text_used = true;
+                    }
+                }
+            }
+        }
+        let error = if earlier_text_used {
+            None
+        } else {
+            self.unfinished_answer_reason(answer, cut)
+        };
+        let messages = ctx.get_messages_mut();
+        join_continued_answer(messages);
+        // An assistant message with no text and no call is not a valid history entry.
+        if error.is_some()
+            && messages.last().is_some_and(|m| {
+                m.role == MessageRole::Assistant
+                    && m.tool_calls.is_none()
+                    && m.content.as_deref().is_none_or(|c| c.trim().is_empty())
+            })
+        {
+            messages.pop();
+        }
+        error
+    }
+
+    /// The error for an interrupt that stopped a request: takes the pending
+    /// interrupt, so no stale flag ends the next turn.
+    fn take_interrupt_error(&self) -> AgentError {
+        AgentError::Interrupted {
+            message: self.interrupt.take_interrupt_graceful().flatten(),
+        }
+    }
+
+    /// The outcome of a stream that an interrupt stopped. The tool calls are
+    /// dropped: the tools never run, so no result follows them, and a call cut
+    /// off in the middle has no valid arguments.
+    fn interrupted_stream_outcome(
+        content: &str,
+        reasoning_content: &str,
+        usage: Option<UsageStats>,
+        model: &str,
+    ) -> StreamCollectOutcome {
+        let mut message = Self::assemble_stream_assistant_message(content, reasoning_content, &[]);
+        message.finish_reason = Some("interrupted".to_string());
+        StreamCollectOutcome::Interrupted(LlmResponse {
+            message,
+            usage,
+            model: model.to_string(),
+            finish_reason: Some("interrupted".to_string()),
+        })
     }
 
     fn graceful_interrupt_result(
@@ -891,6 +1496,7 @@ impl AgentLoop {
         AgentResult {
             messages: self.messages_for_persisted_result(ctx, persist_user_idx),
             finished_naturally,
+            error: None,
             total_turns,
             tool_errors: tool_errors.to_vec(),
             usage: accumulated_usage,
@@ -920,6 +1526,14 @@ impl AgentLoop {
             oauth_refresh_backoff: Arc::new(Mutex::new(HashMap::new())),
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
+            token_compressor: Arc::new(tokio::sync::Mutex::new(None)),
+            auxiliary_client: None,
+            session_system_prompt: Arc::new(Mutex::new(None)),
+            usage_ledger: Arc::new(Mutex::new(UsageLedger::default())),
+            tool_block: Arc::new(Mutex::new(None)),
+            parent_tool_block: Arc::new(Mutex::new(None)),
+            checkpoints: Arc::default(),
+            session: Mutex::default(),
         }
     }
 
@@ -944,7 +1558,19 @@ impl AgentLoop {
             oauth_refresh_backoff: Arc::new(Mutex::new(HashMap::new())),
             sub_agent_orchestrator: None,
             pending_steer: Arc::new(Mutex::new(None)),
+            token_compressor: Arc::new(tokio::sync::Mutex::new(None)),
+            auxiliary_client: None,
+            session_system_prompt: Arc::new(Mutex::new(None)),
+            usage_ledger: Arc::new(Mutex::new(UsageLedger::default())),
+            tool_block: Arc::new(Mutex::new(None)),
+            parent_tool_block: Arc::new(Mutex::new(None)),
+            checkpoints: Arc::default(),
+            session: Mutex::default(),
         }
+    }
+
+    pub fn provider(&self) -> &dyn LlmProvider {
+        self.llm_provider.as_ref()
     }
 
     /// Attach an in-process sub-agent orchestrator. When set, `delegate_task`
@@ -957,6 +1583,51 @@ impl AgentLoop {
     ) -> Self {
         self.sub_agent_orchestrator = Some(orchestrator);
         self
+    }
+
+    /// The attached sub-agent orchestrator, if any (the TUI kill keys).
+    pub fn sub_agent_orchestrator(
+        &self,
+    ) -> Option<&Arc<crate::sub_agent_orchestrator::SubAgentOrchestrator>> {
+        self.sub_agent_orchestrator.as_ref()
+    }
+
+    /// Refuse the tools of `block` for every tool batch until the returned
+    /// guard is dropped. The guard owns its handle, so it can live across
+    /// `run_stream(..).await` and it ends the block on error and interrupt too.
+    pub fn block_tools(&self, block: ToolBlock) -> ToolBlockGuard {
+        *self.tool_block.lock().unwrap_or_else(|e| e.into_inner()) = Some(block);
+        ToolBlockGuard {
+            slot: self.tool_block.clone(),
+        }
+    }
+
+    /// The block that is active now, copied for one tool batch. The write ban
+    /// of the parent (`/plan` while this child runs) comes first.
+    fn active_tool_block(&self) -> Option<ToolBlock> {
+        let read = |slot: &Mutex<Option<ToolBlock>>| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        };
+        read(&self.parent_tool_block)
+            .filter(|block| block.read_only_commands)
+            .or_else(|| read(&self.tool_block))
+    }
+
+    /// The chat session of the turns from now on; tools keep their state per session.
+    pub fn set_session(&self, session: &str) {
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.to_string());
+    }
+
+    /// Keep the files that the turn starting now changes, so that `/rollback` can
+    /// put them back.
+    pub fn checkpoint_turn(&self, checkpoints: Checkpoints) {
+        *self.checkpoints.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(checkpoints));
+    }
+
+    /// Keep the block slot of `previous`, the loop that this one replaces: the
+    /// background children of `previous` still read it.
+    pub fn adopt_tool_block(&mut self, previous: &AgentLoop) {
+        self.tool_block = previous.tool_block.clone();
     }
 
     /// Attach the primary runtime credential pool (API key rotation).
@@ -989,6 +1660,16 @@ impl AgentLoop {
         self
     }
 
+    /// Use `client` for the context-compression summary call instead of a
+    /// client built over the primary provider.
+    pub fn with_auxiliary_client(
+        mut self,
+        client: Arc<hermes_intelligence::auxiliary::AuxiliaryClient>,
+    ) -> Self {
+        self.auxiliary_client = Some(client);
+        self
+    }
+
     /// Queue mid-run user guidance (Python `AIAgent.steer`).
     ///
     /// Returns `false` when the text is empty/whitespace-only.
@@ -1008,6 +1689,58 @@ impl AgentLoop {
         if let Ok(mut guard) = self.pending_steer.lock() {
             *guard = None;
         }
+    }
+
+    /// Share this loop's steer buffer with an outside controller, such as the
+    /// TUI steering a child agent.
+    pub fn steer_channel(&self) -> crate::steer::SteerChannel {
+        crate::steer::SteerChannel::from_arc(Arc::clone(&self.pending_steer))
+    }
+
+    /// Take the steer buffer from an outside controller before the run.
+    pub fn adopt_steer_channel(&mut self, channel: crate::steer::SteerChannel) {
+        self.pending_steer = channel.into_arc();
+    }
+
+    /// Forget the session system prompt so the next run builds it again. A new
+    /// `AgentLoop` (`/new`, model switch) starts empty; call this when the
+    /// conversation restarts on the same loop (`/reset`) or the prompt inputs changed.
+    pub fn reset_system_prompt_cache(&self) {
+        if let Ok(mut guard) = self.session_system_prompt.lock() {
+            *guard = None;
+        }
+        // A new conversation must not inherit the old summary, token count or cooldown.
+        if let Ok(mut guard) = self.token_compressor.try_lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.usage_ledger.lock() {
+            *guard = UsageLedger::default();
+        }
+    }
+
+    /// Usage of the last LLM request of this loop: its prompt size is the
+    /// size of the context now, unlike the sum of a turn in `AgentResult::usage`.
+    pub fn last_request_usage(&self) -> Option<UsageStats> {
+        self.usage_ledger
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.last.clone())
+    }
+
+    /// Sum of the usage of every request since the conversation began.
+    pub fn session_usage(&self) -> Option<UsageStats> {
+        self.usage_ledger
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.session.clone())
+    }
+
+    /// Time of the requests of this loop, from the same ledger as the usage.
+    pub fn request_timing(&self) -> Option<RequestTiming> {
+        self.usage_ledger
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.timing)
     }
 
     fn drain_pending_steer(&self) -> Option<String> {
@@ -1063,6 +1796,63 @@ impl AgentLoop {
             if let HookResult::InjectContext(text) = r {
                 ctx.add_message(Message::system(text));
             }
+        }
+    }
+
+    /// Start-of-run hooks: `on_session_start` for a new chat, `on_user_message`
+    /// for a new message of the user. Their context goes after that message.
+    async fn fire_start_hooks(&self, ctx: &mut ContextManager, restored_system: bool) {
+        // Children and background reviews have no user.
+        if self.config.quiet_mode {
+            return;
+        }
+        let (new_chat, message) = {
+            let messages = ctx.get_messages();
+            let new_chat =
+                !restored_system && !messages.iter().any(|m| m.role == MessageRole::Assistant);
+            let message = messages
+                .last()
+                .filter(|m| m.role == MessageRole::User)
+                .and_then(|m| m.content.clone());
+            (new_chat, message)
+        };
+        let session = hermes_core::session_scope::current_session()
+            .or_else(|| self.config.session_id.clone())
+            .unwrap_or_default();
+        let mut context = Vec::new();
+        if new_chat {
+            let answer = self
+                .config
+                .hooks
+                .fire(
+                    HookType::OnSessionStart,
+                    None,
+                    &Value::Null,
+                    &session,
+                    Value::Null,
+                )
+                .await;
+            context.extend(answer.context);
+        }
+        if let Some(message) = message {
+            let payload = serde_json::json!({ "message": message, "session_id": session });
+            let results = self.invoke_hook(HookType::OnUserMessage, &payload);
+            self.inject_hook_context(&results, ctx);
+            let answer = self
+                .config
+                .hooks
+                .fire(
+                    HookType::OnUserMessage,
+                    None,
+                    &Value::Null,
+                    &session,
+                    payload,
+                )
+                .await;
+            context.extend(answer.context);
+        }
+        for text in context {
+            ctx.add_message(Message::system(text));
         }
     }
 
@@ -1373,7 +2163,8 @@ impl AgentLoop {
     }
 
     fn extract_provider_and_model<'a>(&self, model: &'a str) -> (String, &'a str) {
-        if let Some((p, m)) = model.split_once(':') {
+        if model.contains(':') {
+            let (p, m) = crate::agent_builder::parse_model_string(model);
             let p = p.trim();
             let m = m.trim();
             if !p.is_empty() && !m.is_empty() {
@@ -1389,6 +2180,38 @@ impl AgentLoop {
             .unwrap_or("openai")
             .to_string();
         (fallback_provider, model)
+    }
+
+    /// The client and model id for `retry.fallback_model`. `None` when none is
+    /// set, it is the model that failed, or its provider cannot be built.
+    fn fallback_client(&self, failed_model: &str) -> Option<(Arc<dyn LlmProvider>, String)> {
+        let fallback = self.config.retry.fallback_model.as_deref()?;
+        if fallback == failed_model {
+            return None;
+        }
+        self.client_for(fallback, &self.config.model)
+    }
+
+    /// The client and model id for a `provider:model` of the config, next to the
+    /// client of `primary`. `None` when its provider cannot be built.
+    pub(crate) fn client_for(
+        &self,
+        spec: &str,
+        primary: &str,
+    ) -> Option<(Arc<dyn LlmProvider>, String)> {
+        let (provider, model) = self.extract_provider_and_model(spec);
+        let (primary, _) = self.extract_provider_and_model(primary);
+        // A bare model id and the primary provider reuse the primary client.
+        if !spec.contains(':') || provider == primary {
+            return Some((self.llm_provider.clone(), model.to_string()));
+        }
+        match self.build_runtime_provider(&provider, model, None, None, None, None, None) {
+            Ok(client) => Some((client, model.to_string())),
+            Err(e) => {
+                tracing::warn!(model = %spec, error = %e, "Configured model unavailable");
+                None
+            }
+        }
     }
 
     fn resolve_runtime_api_key(
@@ -1432,7 +2255,7 @@ impl AgentLoop {
             }
         }
         let env_var = match provider {
-            "openai" | "codex" | "openai-codex" => "OPENAI_API_KEY",
+            "openai" => "OPENAI_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
             "openrouter" => "OPENROUTER_API_KEY",
             "qwen" | "qwen-oauth" => "DASHSCOPE_API_KEY",
@@ -1471,7 +2294,7 @@ impl AgentLoop {
                         .filter(|s| !s.is_empty())
                         .or_else(|| Some("acp://copilot".to_string()))
                 } else if provider == "openai-codex" || provider == "codex" {
-                    Some("https://api.openai.com/v1".to_string())
+                    Some(crate::auth::CODEX_URL.to_string())
                 } else if provider == "qwen-oauth" {
                     Some("https://dashscope.aliyuncs.com/compatible-mode/v1".to_string())
                 } else {
@@ -1482,14 +2305,10 @@ impl AgentLoop {
 
     fn resolve_oauth_store_api_key(&self, provider: &str) -> Option<String> {
         let provider_key = match provider {
-            "openai-codex" | "codex" => "openai-codex",
             "qwen-oauth" => "qwen-oauth",
             _ => return None,
         };
-        let path = self.auth_tokens_path();
-        let raw = std::fs::read_to_string(path).ok()?;
-        let entries: HashMap<String, OAuthStoreCredential> = serde_json::from_str(&raw).ok()?;
-        let cred = entries.get(provider_key)?;
+        let (_, cred) = crate::auth::lookup(&self.auth_home(), provider_key).ok()??;
         if cred.access_token.trim().is_empty() {
             return None;
         }
@@ -1505,8 +2324,11 @@ impl AgentLoop {
 
     async fn refresh_oauth_store_tokens_if_needed(&self) {
         // Keep this list explicit so behavior is deterministic and parity-scoped.
-        self.refresh_single_oauth_store_token_if_needed("openai-codex")
-            .await;
+        // Native subscription logins refresh on demand under the same store lock.
+        if self.oauth_refresh_config("openai-codex").is_some() {
+            self.refresh_single_oauth_store_token_if_needed("openai-codex")
+                .await;
+        }
         self.refresh_single_oauth_store_token_if_needed("qwen-oauth")
             .await;
     }
@@ -1515,16 +2337,18 @@ impl AgentLoop {
         if !self.can_attempt_oauth_refresh(provider_key) {
             return;
         }
-        let path = self.auth_tokens_path();
-        let raw = match tokio::fs::read_to_string(&path).await {
-            Ok(v) => v,
-            Err(_) => return,
+        let Ok(Some((store, snapshot))) = crate::auth::lookup(&self.auth_home(), provider_key)
+        else {
+            return;
         };
-        let mut entries: HashMap<String, OAuthStoreCredential> = match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(_) => return,
+        if !snapshot.is_expired(0) || !snapshot.can_refresh() {
+            return;
+        }
+        let Ok(lock) = store.lock().await else {
+            tracing::warn!(provider_key, "Cannot lock credential store");
+            return;
         };
-        let Some(current) = entries.get(provider_key).cloned() else {
+        let Ok(Some(current)) = store.get(provider_key) else {
             return;
         };
         let Some(expires_at) = current.expires_at else {
@@ -1559,15 +2383,11 @@ impl AgentLoop {
                 return;
             }
         };
-        entries.insert(provider_key.to_string(), refreshed);
-        let Ok(content) = serde_json::to_string_pretty(&entries) else {
-            self.mark_oauth_refresh_success(provider_key);
+        if let Err(e) = store.save_locked(&lock, provider_key, Some(serde_json::json!(refreshed))) {
+            tracing::warn!(provider_key, "Cannot save rotated credential: {e}");
+            self.mark_oauth_refresh_failure(provider_key);
             return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
         }
-        let _ = tokio::fs::write(path, content).await;
         self.mark_oauth_refresh_success(provider_key);
     }
 
@@ -1643,10 +2463,10 @@ impl AgentLoop {
             .await
             .map_err(|e| AgentError::AuthFailed(e.to_string()))?;
         if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
             return Err(AgentError::AuthFailed(format!(
                 "token refresh failed for {}: {}",
-                provider_key, text
+                provider_key,
+                resp.status()
             )));
         }
         let body: OAuthRefreshResponse = resp
@@ -1690,16 +2510,12 @@ impl AgentLoop {
         }
     }
 
-    fn auth_tokens_path(&self) -> PathBuf {
-        let hermes_home = self
-            .config
+    fn auth_home(&self) -> PathBuf {
+        self.config
             .hermes_home
             .as_deref()
             .map(PathBuf::from)
-            .or_else(|| std::env::var("HERMES_HOME").ok().map(PathBuf::from))
-            .or_else(|| dirs::home_dir().map(|h| h.join(".hermes")))
-            .unwrap_or_else(|| PathBuf::from(".hermes"));
-        hermes_home.join("auth").join("tokens.json")
+            .unwrap_or_else(hermes_config::hermes_home)
     }
 
     fn resolve_runtime_command_args(
@@ -1776,20 +2592,96 @@ impl AgentLoop {
         api_mode: Option<&ApiMode>,
         credential_pool: Option<&Arc<CredentialPool>>,
     ) -> Result<Arc<dyn LlmProvider>, AgentError> {
-        let api_key = self
-            .resolve_runtime_api_key(provider, api_key_env_override, explicit_api_key)
-            .ok_or_else(|| {
-                AgentError::Config(format!(
-                    "No API key configured for runtime-routed provider '{}'",
-                    provider
-                ))
-            })?;
+        let built = self.build_bare_runtime_provider(
+            provider,
+            model_name,
+            route_base_url,
+            api_key_env_override,
+            explicit_api_key,
+            api_mode,
+            credential_pool,
+        )?;
+        // The settings of the `llm_providers` block, as on the main route.
+        Ok(match self.config.runtime_providers.get(provider) {
+            Some(cfg) => cfg.settings.clone().apply(provider, built),
+            None => built,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_bare_runtime_provider(
+        &self,
+        provider: &str,
+        model_name: &str,
+        route_base_url: Option<&str>,
+        api_key_env_override: Option<&str>,
+        explicit_api_key: Option<&str>,
+        api_mode: Option<&ApiMode>,
+        credential_pool: Option<&Arc<CredentialPool>>,
+    ) -> Result<Arc<dyn LlmProvider>, AgentError> {
         let base_url = self.resolve_runtime_base_url(provider, route_base_url);
+        // Native route like in `agent_builder`: a local server needs no key and
+        // no stored credential, and must not fall through to the OpenAI address.
+        if provider == "ollama" {
+            let mut ollama = crate::ollama::OllamaProvider::new(
+                crate::ollama::root_from_env(base_url.as_deref()),
+                model_name,
+            );
+            if let Some(key) =
+                self.resolve_runtime_api_key(provider, api_key_env_override, explicit_api_key)
+            {
+                ollama = ollama.with_api_key(key);
+            }
+            // Same window and headers as the main route of this block.
+            if let Some(cfg) = self.config.runtime_providers.get(provider) {
+                if let Some(num_ctx) = cfg.num_ctx {
+                    ollama = ollama.with_num_ctx(num_ctx);
+                }
+                ollama = ollama.with_extra_headers(
+                    cfg.extra_headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                );
+            }
+            return Ok(Arc::new(ollama));
+        }
+        let Some(api_key) =
+            self.resolve_runtime_api_key(provider, api_key_env_override, explicit_api_key)
+        else {
+            let provider = if provider == "codex" {
+                "openai-codex"
+            } else {
+                provider
+            };
+            let home = self.auth_home();
+            crate::agent_builder::check_endpoint(provider, base_url.as_deref())?;
+            if crate::auth::lookup(&home, provider)?.is_none() {
+                return Err(crate::auth::login_error(provider, "no stored credential"));
+            }
+            return Ok(Arc::new(crate::agent_builder::StoredProvider {
+                home,
+                provider: provider.into(),
+                model: model_name.into(),
+                base_url,
+                order: Vec::new(),
+            }));
+        };
         let mode = api_mode.unwrap_or(&self.config.api_mode);
 
         let provider_obj: Arc<dyn LlmProvider> = match provider {
             "openai" | "codex" | "openai-codex" => {
-                if matches!(mode, ApiMode::CodexResponses) {
+                if base_url
+                    .as_deref()
+                    .is_some_and(|url| url.trim_end_matches('/') == crate::auth::CODEX_URL)
+                {
+                    Arc::new(
+                        CodexProvider::new(&api_key)
+                            .with_model(model_name)
+                            .with_base_url(crate::auth::CODEX_URL)
+                            .with_subscription(),
+                    )
+                } else if matches!(mode, ApiMode::CodexResponses) {
                     let mut p = CodexProvider::new(&api_key).with_model(model_name);
                     if let Some(ref url) = base_url {
                         p = p.with_base_url(url.clone());
@@ -1866,7 +2758,7 @@ impl AgentLoop {
                 Arc::new(p)
             }
             _ => {
-                let url = base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+                let url = crate::agent_builder::compatible_endpoint(provider, base_url)?;
                 let mut g = GenericProvider::new(url, &api_key, model_name);
                 if let Some(pool) = credential_pool {
                     g = g.with_credential_pool(pool.clone());
@@ -1891,7 +2783,10 @@ impl AgentLoop {
     }
 
     fn messages_for_api_call(&self, ctx: &ContextManager) -> Vec<Message> {
-        let mut messages = ctx.get_messages().to_vec();
+        // Repair tool pairs on every request, not only after compression: a
+        // result without its call is an HTTP 400 on Anthropic.
+        let mut messages = crate::compression::sanitize_tool_pairs(ctx.get_messages().to_vec());
+        messages.iter_mut().for_each(render_session_fields);
         if let Some(ephemeral) = self
             .config
             .ephemeral_system_prompt
@@ -1916,31 +2811,69 @@ impl AgentLoop {
             .as_deref()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let is_anthropic = provider.contains("anthropic") || provider.contains("claude");
-        if !is_anthropic {
+        let (route_provider, route_model) = self.extract_provider_and_model(&self.config.model);
+        let wants_markers = provider.contains("anthropic")
+            || provider.contains("claude")
+            || (route_provider == "openrouter"
+                && crate::provider::takes_cache_markers(route_model));
+        if !wants_markers {
             return;
         }
+        // Python `apply_anthropic_cache_control` ("system_and_3"): the system
+        // prompt plus the last three non-system messages of any role, so a tool
+        // loop that ends on a tool result still has its tail cached. Four
+        // markers is the Anthropic limit per request.
         for msg in messages.iter_mut() {
-            if msg.role == MessageRole::System {
-                msg.cache_control = Some(CacheControl {
-                    cache_type: CacheType::Persistent,
-                });
-                break;
-            }
+            msg.cache_control = None;
         }
-        let ephemeral_budget = 4;
-        let mut marked = 0;
-        for msg in messages.iter_mut().rev() {
-            if marked >= ephemeral_budget {
-                break;
-            }
-            if msg.role == MessageRole::User || msg.role == MessageRole::Assistant {
-                msg.cache_control = Some(CacheControl {
-                    cache_type: CacheType::Ephemeral,
-                });
-                marked += 1;
-            }
+        if let Some(system) = messages
+            .iter_mut()
+            .find(|msg| msg.role == MessageRole::System)
+        {
+            system.cache_control = Some(CacheControl {
+                cache_type: CacheType::Persistent,
+            });
         }
+        for msg in messages
+            .iter_mut()
+            .rev()
+            .filter(|msg| msg.role != MessageRole::System)
+            .take(3)
+        {
+            msg.cache_control = Some(CacheControl {
+                cache_type: CacheType::Ephemeral,
+            });
+        }
+    }
+
+    /// `HERMES_RS_SELF_GUIDANCE` with the real home: `config.hermes_home`, else
+    /// the process-wide hermes home (`$HERMES_HOME`, then `~/.hermes`), and the
+    /// Telegram chat line. All of them come from the config, so the prompt start stays
+    /// the same between two requests of one chat (it is cached).
+    fn hermes_rs_self_guidance(&self) -> String {
+        let home = match self.config.hermes_home.as_deref() {
+            Some(home) => std::path::PathBuf::from(home),
+            None => hermes_config::hermes_home(),
+        };
+        // A Telegram session answers into the chat it was written from and sends only to its own
+        // topic. The root of a private chat is not named here, so that no report goes there.
+        let telegram_session = self.config.platform.as_deref() == Some("telegram");
+        let topic = self.config.session_topic.as_deref();
+        let topic = topic.filter(|topic| !topic.is_empty());
+        let home_channel = self.config.telegram_home_channel.as_deref();
+        let telegram_chat = match (telegram_session, topic, home_channel) {
+            (true, Some(topic), _) => format!(
+                "This is a Telegram chat: your answer already goes to the chat the user writes from, so no send is needed for it. The topic of this session is `{topic}`: send there only, with the send_message tool (channel) or with `hermes-rs send`."
+            ),
+            (true, None, _) => "This is a Telegram chat: your answer already goes to the chat the user writes from, so no send is needed for it. This session has no topic: never send to the root of a private chat. To send to another chat ask for the address, never invent one.".to_string(),
+            (false, _, Some(id)) => format!(
+                "The user's own Telegram chat is `telegram:{id}`: send there with the send_message tool (channel) or with `hermes-rs send`."
+            ),
+            (false, _, None) => "No Telegram chat of the user is configured (platforms.telegram.home_channel): ask for the address, never invent one.".to_string(),
+        };
+        HERMES_RS_SELF_GUIDANCE
+            .replace("{home}", &home.display().to_string())
+            .replace("{telegram_chat}", &telegram_chat)
     }
 
     /// Build the full system prompt including identity, memory, and plugin context.
@@ -1960,6 +2893,8 @@ impl AgentLoop {
         if let Some(base) = self.config.system_prompt.as_deref() {
             builder = builder.with_system_message(base);
         }
+        // After SOUL.md and the configured system message so these facts win over them.
+        builder = builder.with_block(&self.hermes_rs_self_guidance());
         let tool_names: HashSet<&str> = tool_schemas.iter().map(|t| t.name.as_str()).collect();
         let mut tool_guidance = Vec::new();
         if tool_names.contains("memory") {
@@ -2067,6 +3002,10 @@ impl AgentLoop {
     }
 
     /// Returns `(prompt, restored_from_storage)` — restored prompts skip fresh `build_system_prompt`.
+    ///
+    /// Without a stored prompt the first build is kept for the session and reused
+    /// while the model and the tool set stay the same, so the system text is
+    /// byte-identical on every turn (Anthropic caches by prefix).
     fn resolve_initial_system_prompt(
         &self,
         task_hint: &str,
@@ -2078,13 +3017,33 @@ impl AgentLoop {
                 return (s.clone(), true);
             }
         }
-        (
-            self.build_system_prompt(task_hint, tool_schemas, &self.config.model),
-            false,
-        )
+        let mut tool_names: Vec<String> = tool_schemas.iter().map(|t| t.name.clone()).collect();
+        tool_names.sort();
+        let key = SystemPromptKey {
+            session_id: self.config.session_id.clone(),
+            model: self.config.model.clone(),
+            tool_names,
+        };
+        let Ok(mut cached) = self.session_system_prompt.lock() else {
+            return (
+                self.build_system_prompt(task_hint, tool_schemas, &self.config.model),
+                false,
+            );
+        };
+        if let Some(hit) = cached.as_ref().filter(|hit| hit.key == key) {
+            return (hit.prompt.clone(), false);
+        }
+        let prompt = self.build_system_prompt(task_hint, tool_schemas, &self.config.model);
+        *cached = Some(CachedSystemPrompt {
+            key,
+            prompt: prompt.clone(),
+        });
+        (prompt, false)
     }
 
-    /// Compress when total chars exceed 80% of the context budget (Python auto-compaction).
+    /// Legacy char-based path. The loop compresses by request tokens through
+    /// `compress_context_if_needed`; this stays for its own tests only.
+    #[cfg(test)]
     fn auto_compress_if_over_threshold(&self, ctx: &mut ContextManager) {
         let total_chars = ctx.total_chars();
         let max_c = ctx.max_context_chars().max(1);
@@ -2104,12 +3063,320 @@ impl AgentLoop {
         ctx.compress();
     }
 
+    /// Window of the main model: what the provider says about the model it
+    /// serves (a local server knows the real `num_ctx`), then the table. The
+    /// status line asks this too, so both show the same window.
+    pub async fn main_context_window(&self) -> u64 {
+        if let Some(window) = self.config.model_context_length.filter(|w| *w > 0) {
+            return window;
+        }
+        let (_, bare_model) = self.extract_provider_and_model(self.config.model.as_str());
+        match self.llm_provider.context_window(bare_model).await {
+            Some(window) if window > 0 => window,
+            _ => hermes_intelligence::model_metadata::get_model_context_length(bare_model),
+        }
+    }
+
+    /// Build the token-based compressor. The summary call goes through the
+    /// auxiliary client when one is set, otherwise through the main provider
+    /// with the main model.
+    async fn build_token_compressor(&self) -> crate::compression::ContextCompressor {
+        use hermes_intelligence::auxiliary::{AuxiliaryClient, AuxiliarySource, ProviderCandidate};
+        let (_, bare_model) = self.extract_provider_and_model(self.config.model.as_str());
+        let window = self.main_context_window().await;
+        let other = self
+            .config
+            .compression_model
+            .as_deref()
+            .filter(|_| self.auxiliary_client.is_none())
+            .and_then(|spec| self.client_for(spec, &self.config.model));
+        let summary_window = match &other {
+            Some((client, model)) => match client.context_window(model).await {
+                Some(size) if size > 0 => size,
+                _ => hermes_intelligence::model_metadata::get_model_context_length(model),
+            },
+            None => window,
+        };
+        let auxiliary = self.auxiliary_client.clone().unwrap_or_else(|| {
+            let (client, model) =
+                other.unwrap_or_else(|| (self.llm_provider.clone(), bare_model.to_string()));
+            Arc::new(
+                AuxiliaryClient::builder()
+                    .add_candidate(ProviderCandidate::new(
+                        AuxiliarySource::Custom,
+                        &model,
+                        client,
+                    ))
+                    .build(),
+            )
+        });
+        let settings = &self.config.compression;
+        let mut config = crate::compression::CompressorConfig {
+            context_length: window,
+            summary_window,
+            threshold_tokens_cap: self.config.compression_threshold_tokens,
+            quiet_mode: self.config.quiet_mode,
+            ..Default::default()
+        };
+        if let Some(share) = settings.threshold {
+            config.threshold_percent = share;
+        }
+        if let Some(share) = settings.target_ratio {
+            config.summary_target_ratio = share;
+        }
+        if let Some(count) = settings.protect_first_n {
+            config.protect_first_n = count;
+        }
+        if let Some(count) = settings.protect_last_n {
+            config.protect_last_n = count;
+        }
+        crate::compression::ContextCompressor::new(config, auxiliary)
+    }
+
+    /// The compressor of this conversation, built on first use.
+    async fn token_compressor_in<'g>(
+        &self,
+        slot: &'g mut Option<crate::compression::ContextCompressor>,
+    ) -> &'g mut crate::compression::ContextCompressor {
+        if slot.is_none() {
+            *slot = Some(self.build_token_compressor().await);
+        }
+        slot.as_mut().expect("filled above")
+    }
+
+    /// Compress `messages` once by request tokens: the path of the loop and of
+    /// `/compress`. The caller shows the feed note. On `Err` nothing was
+    /// dropped; when nothing could be compacted the history comes back as it
+    /// was (old tool results are not pruned on their own).
+    pub async fn compress_history(
+        &self,
+        messages: Vec<Message>,
+    ) -> Result<crate::compression::CompressionOutcome, crate::compression::CompressionError> {
+        use crate::compression::{estimate_messages_tokens, CompressionOutcome};
+        let mut guard = self.token_compressor.lock().await;
+        let compressor = self.token_compressor_in(&mut guard).await;
+        let tokens_before = estimate_messages_tokens(&messages);
+        let count_before = compressor.compression_count();
+        let compressed = compressor
+            .compress_checked(messages.clone(), Some(tokens_before))
+            .await?;
+        let compacted = compressor.compression_count() > count_before;
+        if !compacted {
+            return Ok(CompressionOutcome {
+                messages,
+                tokens_before,
+                tokens_after: tokens_before,
+                compacted: false,
+            });
+        }
+        let tokens_after = estimate_messages_tokens(&compressed);
+        // The old request size no longer holds; without this the next check
+        // would trigger again at once. The constant part (system prompt, tool
+        // schemas) stays in it: only the estimated drop of the history goes.
+        compressor.note_compacted(tokens_before, tokens_after);
+        Ok(CompressionOutcome {
+            messages: compressed,
+            tokens_before,
+            tokens_after,
+            compacted: true,
+        })
+    }
+
+    /// Remember the prompt size of the last request (cache reads and writes
+    /// included, as the provider reports them) for the compression check, and
+    /// the whole usage of that request for the status line, with how long it
+    /// took (`elapsed`, from the send to the last chunk). `history_estimate`
+    /// is the estimate of the history that request carried: the next check
+    /// adds what the history gained since.
+    async fn note_prompt_usage(
+        &self,
+        usage: &UsageStats,
+        history_estimate: u64,
+        elapsed: Duration,
+    ) {
+        if let Ok(mut ledger) = self.usage_ledger.lock() {
+            ledger.last = Some(usage.clone());
+            let sum = merge_usage(ledger.session.take(), usage);
+            ledger.session = Some(sum);
+            let (count, total) = ledger
+                .timing
+                .map_or((0, Duration::ZERO), |timing| (timing.count, timing.total));
+            ledger.timing = Some(RequestTiming {
+                count: count.saturating_add(1),
+                total: total + elapsed,
+                last: elapsed,
+                last_ended: Instant::now(),
+            });
+        }
+        if !self.config.compression_enabled {
+            return;
+        }
+        let mut guard = self.token_compressor.lock().await;
+        let compressor = self.token_compressor_in(&mut guard).await;
+        // First response of the conversation: a server that was down while
+        // the compressor was built reported no window, and the table value
+        // would stay for the whole session. A provider keeps the window it
+        // read, so this second question costs no request.
+        if compressor.last_prompt_tokens() == 0 && compressor.compression_count() == 0 {
+            let fresh = self.build_token_compressor().await;
+            if fresh.threshold_tokens() != compressor.threshold_tokens() {
+                *compressor = fresh;
+            }
+        }
+        compressor.record_real_prompt(usage.prompt_tokens, history_estimate);
+    }
+
+    /// Compress the history when the next request would reach the token
+    /// threshold. `compression_enabled: false` turns this off (history
+    /// unchanged); `preflight` additionally needs `preflight_context_compress`.
+    /// A failed pass leaves `ctx` as it was and tells the user in the feed.
+    async fn compress_context_if_needed(
+        &self,
+        ctx: &mut ContextManager,
+        persist_user_idx: &mut Option<usize>,
+        preflight: bool,
+    ) {
+        self.compress_context(ctx, persist_user_idx, preflight, false)
+            .await;
+    }
+
+    /// The one pass after a context overflow of the provider: no threshold,
+    /// no preflight switch and no pause of the automatic pass, because the
+    /// request was refused as it stands. `compression_enabled: false` and
+    /// the cooldown after a failed summary still hold.
+    async fn compress_context_forced(
+        &self,
+        ctx: &mut ContextManager,
+        persist_user_idx: &mut Option<usize>,
+    ) -> CompressStep {
+        self.compress_context(ctx, persist_user_idx, false, true)
+            .await
+    }
+
+    async fn compress_context(
+        &self,
+        ctx: &mut ContextManager,
+        persist_user_idx: &mut Option<usize>,
+        preflight: bool,
+        forced: bool,
+    ) -> CompressStep {
+        use crate::compression::{
+            compression_failure_note, compression_paused_note, estimate_messages_tokens,
+            AutomaticGate, CompressionError,
+        };
+        if !self.config.compression_enabled {
+            return CompressStep::NotCompacted;
+        }
+        if preflight && !self.config.preflight_context_compress {
+            return CompressStep::NotCompacted;
+        }
+        let messages = ctx.get_messages().to_vec();
+        {
+            let mut guard = self.token_compressor.lock().await;
+            let compressor = self.token_compressor_in(&mut guard).await;
+            if !forced {
+                // The last real prompt plus what the history gained since
+                // (tool results); with no response yet, the history estimate.
+                let tokens =
+                    compressor.estimated_prompt_tokens(estimate_messages_tokens(&messages));
+                if !compressor.should_compress(Some(tokens)) {
+                    return CompressStep::NotCompacted;
+                }
+                if let AutomaticGate::Blocked { announce } =
+                    compressor.automatic_gate(Instant::now())
+                {
+                    drop(guard);
+                    if announce {
+                        self.emit_status("lifecycle", &compression_paused_note());
+                    }
+                    return CompressStep::NotCompacted;
+                }
+            }
+            compressor.set_pre_compress_note(self.memory_pre_compress_note(&messages));
+        }
+        let kept_user = persist_user_idx.and_then(|i| messages.get(i).cloned());
+        let compressed = tokio::select! {
+            biased;
+            // The flag stays set: the loop takes it at its next check and ends
+            // the turn as interrupted, with the history not compressed.
+            _ = self.interrupt.cancelled() => return CompressStep::Interrupted,
+            compressed = self.compress_history(messages) => compressed,
+        };
+        match compressed {
+            Ok(outcome) if outcome.compacted => {
+                let note = outcome.note();
+                tracing::info!("{note}");
+                *ctx.get_messages_mut() = outcome.messages;
+                *persist_user_idx =
+                    kept_user.and_then(|m| ctx.get_messages().iter().rposition(|c| *c == m));
+                self.emit_status("lifecycle", &note);
+                CompressStep::Compacted
+            }
+            Ok(_) => CompressStep::NotCompacted,
+            Err(CompressionError::CooldownActive(wait)) => {
+                tracing::debug!("compression skipped, cooldown {wait:?}");
+                CompressStep::NotCompacted
+            }
+            Err(err) => {
+                tracing::warn!("compression failed: {err}");
+                self.emit_status("lifecycle", &compression_failure_note(&err));
+                CompressStep::NotCompacted
+            }
+        }
+    }
+
     fn emit_status(&self, event_type: &str, message: &str) {
         if self.config.quiet_mode {
             return;
         }
         if let Some(cb) = self.callbacks.status_callback.as_ref() {
             cb(event_type, message);
+        }
+    }
+
+    /// Warn when the next request comes close to the size that starts a
+    /// compaction. Both numbers are tokens of the whole request, the same ones
+    /// that `compress_context` compares.
+    async fn warn_on_context_pressure(
+        &self,
+        ctx: &ContextManager,
+        warned_tier: &mut f64,
+        last_warn_at: &mut Option<Instant>,
+        last_warn_percent: &mut f64,
+    ) {
+        if !self.config.compression_enabled {
+            return;
+        }
+        let (tokens, threshold) = {
+            let mut guard = self.token_compressor.lock().await;
+            let compressor = self.token_compressor_in(&mut guard).await;
+            let history = crate::compression::estimate_messages_tokens(ctx.get_messages());
+            (
+                compressor.estimated_prompt_tokens(history),
+                compressor.threshold_tokens(),
+            )
+        };
+        let progress = tokens as f64 / threshold.max(1) as f64;
+        let tier = if progress >= 0.95 {
+            0.95
+        } else if progress >= 0.85 {
+            0.85
+        } else {
+            0.0
+        };
+        if Self::should_emit_context_pressure_warning(
+            progress,
+            tier,
+            warned_tier,
+            last_warn_at,
+            last_warn_percent,
+        ) {
+            let message = format!(
+                "Context pressure {:.0}% of compaction threshold ({tokens} / {threshold} tokens)",
+                progress * 100.0
+            );
+            tracing::warn!("{message}");
+            self.emit_status("lifecycle", &message);
         }
     }
 
@@ -2212,7 +3479,16 @@ impl AgentLoop {
                 + 'a,
         >,
     > {
-        Box::pin(self.call_llm_with_retry_inner(ctx, tool_schemas, route))
+        // An interrupt ends the request, a retry backoff and a fallback request
+        // alike: dropping the inner future drops the provider future, which
+        // ends a request that never answers.
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = self.interrupt.cancelled() => Err(self.take_interrupt_error()),
+                result = self.call_llm_with_retry_inner(ctx, tool_schemas, route) => result,
+            }
+        })
     }
 
     async fn call_llm_with_retry_inner(
@@ -2334,13 +3610,18 @@ impl AgentLoop {
                 Ok(response) => return Ok(response),
                 Err(e) => {
                     let err_str = e.to_string();
-                    let class = classify_error(&err_str);
+                    let class = classify_failure(&e);
+                    // The whole text: the request id stands at its end.
                     tracing::warn!(
+                        model = %model,
                         attempt,
                         error_class = ?class,
-                        "LLM API error: {}",
-                        &err_str[..err_str.len().min(200)]
+                        error = %err_str,
+                        "LLM request failed"
                     );
+                    if matches!(e, AgentError::AuthFailed(_)) {
+                        return Err(e);
+                    }
 
                     match class {
                         ErrorClass::Auth | ErrorClass::Fatal => {
@@ -2351,33 +3632,31 @@ impl AgentLoop {
                         }
                         ErrorClass::RateLimit | ErrorClass::Retryable => {
                             if attempt >= effective_max_retries {
-                                if let Some(ref fallback) = retry.fallback_model {
-                                    if request_model != fallback.as_str() {
-                                        let (_, fallback_request_model) =
-                                            self.extract_provider_and_model(fallback);
-                                        tracing::info!(
-                                            "All retries exhausted on {}. Trying fallback: {}",
-                                            model,
-                                            fallback
-                                        );
-                                        let fallback_result = self
-                                            .llm_provider
-                                            .chat_completion(
-                                                &api_messages,
-                                                tool_schemas,
-                                                self.config.max_tokens,
-                                                self.config.temperature,
-                                                Some(fallback_request_model),
-                                                default_extra_body.as_ref(),
-                                            )
-                                            .await;
-                                        return fallback_result
-                                            .map_err(|e| AgentError::LlmApi(e.to_string()));
-                                    }
-                                }
-                                return Err(AgentError::LlmApi(err_str));
+                                let Some((client, fallback)) = self.fallback_client(model) else {
+                                    return Err(AgentError::LlmApi(err_str));
+                                };
+                                tracing::info!(
+                                    "All retries exhausted on {}. Trying fallback: {}",
+                                    model,
+                                    fallback
+                                );
+                                let fallback_result = client
+                                    .chat_completion(
+                                        &api_messages,
+                                        tool_schemas,
+                                        self.config.max_tokens,
+                                        self.config.temperature,
+                                        Some(&fallback),
+                                        default_extra_body.as_ref(),
+                                    )
+                                    .await;
+                                return fallback_result.map_err(|e| {
+                                    tracing::warn!(model = %fallback, error = %e, "LLM fallback request failed");
+                                    AgentError::LlmApi(e.to_string())
+                                });
                             }
-                            let delay = jittered_backoff(
+                            let delay = retry_delay(
+                                &e,
                                 attempt,
                                 effective_base_delay_ms,
                                 retry.max_delay_ms,
@@ -2390,12 +3669,7 @@ impl AgentLoop {
                             );
                             self.emit_status(
                                 "lifecycle",
-                                &format!(
-                                    "LLM API retry in {}ms (attempt {}/{})",
-                                    delay.as_millis(),
-                                    attempt + 1,
-                                    effective_max_retries
-                                ),
+                                &retry_notice(delay, attempt, effective_max_retries, &err_str),
                             );
                             sleep(delay).await;
                         }
@@ -2432,28 +3706,49 @@ impl AgentLoop {
     }
 
     /// Apply one streaming [`StreamChunk`] during [`Self::collect_stream_llm_response`].
+    /// `shown` keeps text and reasoning the consumer already saw (from a failed
+    /// attempt) away from the callbacks; `content` and `reasoning_content` still
+    /// get all of it. `on_chunk` and the callbacks get the same text.
+    #[allow(clippy::too_many_arguments)]
     fn apply_stream_collect_chunk(
         &self,
-        chunk: StreamChunk,
+        mut chunk: StreamChunk,
         content: &mut String,
         reasoning_content: &mut String,
         tool_calls: &mut Vec<ToolCall>,
         last_usage: &mut Option<UsageStats>,
         finish_reason: &mut Option<String>,
+        shown: &mut ShownStream,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) {
+        // What the consumer gets instead of the text / reasoning of this chunk,
+        // when that is not the chunk's own text.
+        let mut text_for_consumer: Option<String> = None;
+        let mut thinking_for_consumer: Option<String> = None;
         if let Some(ref delta) = chunk.delta {
             if let Some(ref text) = delta.content {
                 content.push_str(text);
-                if let Some(ref cb) = self.callbacks.on_stream_delta {
-                    cb(text);
+                let unseen = shown.answer.unseen(text);
+                if !unseen.is_empty() {
+                    if let Some(ref cb) = self.callbacks.on_stream_delta {
+                        cb(&unseen);
+                    }
+                }
+                if unseen != text.as_str() {
+                    text_for_consumer = Some(unseen.into_owned());
                 }
             }
             if let Some(ref extra) = delta.extra {
                 if let Some(thinking) = extra.get("thinking").and_then(|v| v.as_str()) {
                     reasoning_content.push_str(thinking);
-                    if let Some(ref cb) = self.callbacks.on_thinking {
-                        cb(thinking);
+                    let unseen = shown.reasoning.unseen(thinking);
+                    if !unseen.is_empty() {
+                        if let Some(ref cb) = self.callbacks.on_thinking {
+                            cb(&unseen);
+                        }
+                    }
+                    if unseen != thinking {
+                        thinking_for_consumer = Some(unseen.into_owned());
                     }
                 }
             }
@@ -2491,11 +3786,32 @@ impl AgentLoop {
             *finish_reason = Some(fr.clone());
         }
 
+        if let Some(delta) = chunk.delta.as_mut() {
+            if let Some(text) = text_for_consumer {
+                delta.content = Some(text).filter(|text| !text.is_empty());
+            }
+            // Only the `thinking` key changes; the other keys of `extra` stay.
+            if let Some(thinking) = thinking_for_consumer {
+                if let Some(extra) = delta.extra.as_mut().and_then(|v| v.as_object_mut()) {
+                    if thinking.is_empty() {
+                        extra.remove("thinking");
+                    } else {
+                        extra.insert("thinking".to_string(), Value::String(thinking));
+                    }
+                }
+            }
+        }
+
         on_chunk(chunk);
     }
 
-    /// Collect one streaming completion into [`LlmResponse`] (first attempt in `run_stream` D-step).
-    async fn collect_stream_llm_response(
+    /// [`Self::collect_stream_llm_response`] with the HTTP retry policy of
+    /// [`Self::call_llm_with_retry`]: a rate limit or a server error is retried
+    /// with backoff and a notice, as a stream again. Text the failed attempt
+    /// already showed is not shown a second time, and an attempt that says
+    /// something else is shown whole after a break (see [`ShownText`]). An
+    /// interrupt ends the backoff and comes back as the interrupted outcome.
+    async fn collect_stream_with_retry(
         &self,
         ctx: &ContextManager,
         tool_schemas: &[ToolSchema],
@@ -2503,12 +3819,106 @@ impl AgentLoop {
         active_model: &str,
         on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<StreamCollectOutcome, AgentError> {
+        let retry = &self.config.retry;
+        let mut attempt = 0;
+        let mut shown = ShownStream::default();
+        let mut fallback = None;
+        loop {
+            shown.next_attempt();
+            let result = self
+                .collect_stream_llm_response(
+                    ctx,
+                    tool_schemas,
+                    route,
+                    active_model,
+                    fallback.as_ref(),
+                    &mut shown,
+                    on_chunk,
+                )
+                .await;
+            let Err(err) = &result else { return result };
+            let err_str = err.to_string();
+            let retryable = matches!(
+                classify_failure(err),
+                ErrorClass::RateLimit | ErrorClass::Retryable
+            );
+            if retryable && attempt >= retry.max_retries && fallback.is_none() {
+                if let Some(next) = self.fallback_client(active_model) {
+                    let note = format!(
+                        "All retries exhausted on {active_model}. Trying fallback: {}",
+                        next.1
+                    );
+                    tracing::warn!(error = %err_str, "{note}");
+                    self.emit_status("lifecycle", &note);
+                    fallback = Some(next);
+                    continue;
+                }
+            }
+            if attempt >= retry.max_retries || !retryable {
+                tracing::warn!(model = %active_model, attempt, error = %err_str, "LLM stream failed");
+                return result;
+            }
+            let delay = retry_delay(err, attempt, retry.base_delay_ms, retry.max_delay_ms);
+            tracing::warn!(
+                model = %active_model,
+                attempt,
+                error = %err_str,
+                "LLM stream error, retrying in {}ms",
+                delay.as_millis()
+            );
+            self.emit_status(
+                "lifecycle",
+                &retry_notice(delay, attempt, retry.max_retries, &err_str),
+            );
+            // The wait ends at an interrupt; what the failed attempt showed stays
+            // as the partial answer: the text of one attempt, never a mix.
+            tokio::select! {
+                biased;
+                _ = self.interrupt.cancelled() => {}
+                _ = sleep(delay) => {}
+            }
+            if self.interrupt.take_interrupt_graceful().is_some() {
+                return Ok(Self::interrupted_stream_outcome(
+                    &shown.answer.text,
+                    "",
+                    None,
+                    active_model,
+                ));
+            }
+            attempt += 1;
+        }
+    }
+
+    /// Collect one streaming completion into [`LlmResponse`] (one attempt of
+    /// [`Self::collect_stream_with_retry`]). An interrupt ends the wait for the
+    /// next chunk, even when the stream stays silent; dropping the stream ends
+    /// the request.
+    async fn collect_stream_llm_response(
+        &self,
+        ctx: &ContextManager,
+        tool_schemas: &[ToolSchema],
+        route: Option<&TurnRuntimeRoute>,
+        active_model: &str,
+        fallback: Option<&(Arc<dyn LlmProvider>, String)>,
+        shown: &mut ShownStream,
+        on_chunk: &(dyn Fn(StreamChunk) + Send + Sync),
+    ) -> Result<StreamCollectOutcome, AgentError> {
         let api_messages = self.messages_for_api_call(ctx);
         let default_extra_body = self.extra_body_for_api_mode(&self.config.api_mode);
+        let active_model = fallback.map_or(active_model, |(_, model)| model.as_str());
         let (_, active_request_model) = self.extract_provider_and_model(active_model);
         let (_, primary_request_model) =
             self.extract_provider_and_model(self.config.model.as_str());
-        let mut stream = if let Some(rt) = route {
+        let mut stream = if let Some((client, model)) = fallback {
+            client.chat_completion_stream(
+                &api_messages,
+                tool_schemas,
+                self.config.max_tokens,
+                self.config.temperature,
+                Some(model),
+                default_extra_body.as_ref(),
+            )
+        } else if let Some(rt) = route {
             let (provider_name, model_name) = self.extract_provider_and_model(active_model);
             let mode = rt.api_mode.as_ref().unwrap_or(&self.config.api_mode);
             let extra_body_for_call = self.extra_body_for_api_mode(mode);
@@ -2566,19 +3976,28 @@ impl AgentLoop {
         let activity_secs = self.config.stream_activity_interval_secs;
 
         if activity_secs == 0 {
-            while let Some(chunk_result) = stream.next().await {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = self.interrupt.cancelled() => {
+                        let _ = self.interrupt.take_interrupt_graceful();
+                        return Ok(Self::interrupted_stream_outcome(
+                            &content,
+                            &reasoning_content,
+                            last_usage.clone(),
+                            active_model,
+                        ));
+                    }
+                    next = stream.next() => next,
+                };
+                let Some(chunk_result) = next else { break };
                 if self.interrupt.take_interrupt_graceful().is_some() {
-                    let message = Self::assemble_stream_assistant_message(
+                    return Ok(Self::interrupted_stream_outcome(
                         &content,
                         &reasoning_content,
-                        &tool_calls,
-                    );
-                    return Ok(StreamCollectOutcome::Interrupted(LlmResponse {
-                        message,
-                        usage: last_usage.clone(),
-                        model: active_model.to_string(),
-                        finish_reason: Some("interrupted".to_string()),
-                    }));
+                        last_usage.clone(),
+                        active_model,
+                    ));
                 }
                 let chunk = chunk_result?;
                 self.apply_stream_collect_chunk(
@@ -2588,6 +4007,7 @@ impl AgentLoop {
                     &mut tool_calls,
                     &mut last_usage,
                     &mut finish_reason,
+                    shown,
                     on_chunk,
                 );
             }
@@ -2604,22 +4024,26 @@ impl AgentLoop {
                 loop {
                     tokio::select! {
                         biased;
+                        _ = self.interrupt.cancelled() => {
+                            let _ = self.interrupt.take_interrupt_graceful();
+                            return Ok(Self::interrupted_stream_outcome(
+                                &content,
+                                &reasoning_content,
+                                last_usage.clone(),
+                                active_model,
+                            ));
+                        }
                         chunk_opt = stream.next() => {
                             match chunk_opt {
                                 None => break 'silence_watch,
                                 Some(chunk_result) => {
                                     if self.interrupt.take_interrupt_graceful().is_some() {
-                                        let message = Self::assemble_stream_assistant_message(
+                                        return Ok(Self::interrupted_stream_outcome(
                                             &content,
                                             &reasoning_content,
-                                            &tool_calls,
-                                        );
-                                        return Ok(StreamCollectOutcome::Interrupted(LlmResponse {
-                                            message,
-                                            usage: last_usage.clone(),
-                                            model: active_model.to_string(),
-                                            finish_reason: Some("interrupted".to_string()),
-                                        }));
+                                            last_usage.clone(),
+                                            active_model,
+                                        ));
                                     }
                                     let chunk = chunk_result?;
                                     self.apply_stream_collect_chunk(
@@ -2629,6 +4053,7 @@ impl AgentLoop {
                                         &mut tool_calls,
                                         &mut last_usage,
                                         &mut finish_reason,
+                                        shown,
                                         on_chunk,
                                     );
                                     continue 'silence_watch;
@@ -2675,8 +4100,18 @@ impl AgentLoop {
             finish_reason = Some("length".to_string());
         }
 
-        let message =
+        let mut message =
             Self::assemble_stream_assistant_message(&content, &reasoning_content, &tool_calls);
+        // The signature goes into the message: a saved session must send the thought back.
+        if let Some((thinking, signature)) = message
+            .tool_calls
+            .as_ref()
+            .and_then(|calls| calls.first())
+            .and_then(|call| crate::provider::signed_thinking(&call.id))
+        {
+            message.reasoning_content = Some(thinking).filter(|t| !t.is_empty());
+            message.reasoning_signature = Some(signature);
+        }
 
         Ok(StreamCollectOutcome::Complete(LlmResponse {
             message,
@@ -2716,7 +4151,8 @@ impl AgentLoop {
             .unwrap_or_default();
 
         // Determine which tools to expose
-        let tool_schemas: Vec<ToolSchema> = tools.unwrap_or_else(|| self.tool_registry.schemas());
+        let tool_schemas: Vec<ToolSchema> =
+            sorted_by_name(tools.unwrap_or_else(|| self.tool_registry.schemas()));
 
         // Build and inject system prompt (or reuse SQLite-cached prompt for session continuity)
         let (system_content, restored_system) =
@@ -2738,9 +4174,11 @@ impl AgentLoop {
         for msg in messages {
             ctx.add_message(msg);
         }
+        stamp_turn_message(ctx.get_messages_mut());
         self.hydrate_todo_store(&ctx);
+        self.fire_start_hooks(&mut ctx, restored_system).await;
 
-        let persist_user_idx = if self.config.persist_user_message.is_some() {
+        let mut persist_user_idx = if self.config.persist_user_message.is_some() {
             ctx.get_messages()
                 .iter()
                 .enumerate()
@@ -2750,9 +4188,13 @@ impl AgentLoop {
             None
         };
         let mut codex_ack_continuations: u32 = 0;
+        let mut cut_continuations: u32 = 0;
 
         let mut review_memory_at_end = false;
+        // A planning turn is not counted: its review cannot start (see
+        // `spawn_background_review`), and the interval would be lost.
         if self.config.memory_nudge_interval > 0
+            && self.active_tool_block().is_none()
             && self.tool_registry.names().iter().any(|n| n == "memory")
         {
             if let Ok(mut c) = self.evolution_counters.lock() {
@@ -2776,9 +4218,8 @@ impl AgentLoop {
             ctx.add_message(Message::system(&mem_ctx_raw));
         }
 
-        if self.config.preflight_context_compress {
-            self.auto_compress_if_over_threshold(&mut ctx);
-        }
+        self.compress_context_if_needed(&mut ctx, &mut persist_user_idx, true)
+            .await;
 
         let mut total_turns: u32 = 0;
         let mut _total_api_time_ms: u64 = 0;
@@ -2790,6 +4231,10 @@ impl AgentLoop {
         let mut last_checkpoint_messages: Option<Vec<Message>> = None;
         let mut invalid_tool_retries: u32 = 0;
         let mut invalid_json_retries: u32 = 0;
+        // Context overflow: one forced compaction and one repeat per user turn.
+        // `overflow_first` holds the error of the request being repeated.
+        let mut overflow_recovered = false;
+        let mut overflow_first: Option<AgentError> = None;
         let mut last_content_with_tools: Option<String> = None;
         let mut context_pressure_warned_at: f64 = 0.0;
         let mut context_pressure_last_warn_at: Option<Instant> = None;
@@ -2816,11 +4261,23 @@ impl AgentLoop {
                     "Max turns ({}) exceeded, requesting final summary",
                     self.config.max_turns
                 );
-                let summary_msg = self.handle_max_iterations(&mut ctx).await?;
-                if let Some(msg) = summary_msg {
-                    ctx.add_message(msg);
-                }
-                return Ok(self.finalize_agent_result(
+                // A failed summary must not lose the work of the turn.
+                let error = match self.handle_max_iterations(&mut ctx).await {
+                    Ok(summary) => {
+                        if let Some(msg) = summary {
+                            ctx.add_message(msg);
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        let error =
+                            format!("Turn limit reached and the summary request failed: {e}");
+                        // Callers show the last answer, so the failure is one.
+                        ctx.add_message(Message::assistant(error.clone()));
+                        Some(error)
+                    }
+                };
+                let mut result = self.finalize_agent_result(
                     &ctx,
                     total_turns,
                     &tool_errors,
@@ -2830,7 +4287,9 @@ impl AgentLoop {
                     persist_user_idx,
                     false,
                     false,
-                ));
+                );
+                result.error = error;
+                return Ok(result);
             }
 
             total_turns += 1;
@@ -2897,11 +4356,15 @@ impl AgentLoop {
                         persist_user_idx,
                     ));
                 }
+                let request_start = Instant::now();
                 let r = match self
                     .call_llm_with_retry(&ctx, &tool_schemas, turn_runtime_route.as_ref())
                     .await
                 {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        overflow_first = None;
+                        r
+                    }
                     Err(AgentError::Interrupted { .. }) => {
                         return Ok(self.graceful_interrupt_result(
                             &ctx,
@@ -2913,10 +4376,43 @@ impl AgentLoop {
                             persist_user_idx,
                         ));
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if !(self.config.compression_enabled
+                            && classify_error(&e.to_string()) == ErrorClass::ContextOverflow)
+                        {
+                            return Err(e);
+                        }
+                        if overflow_recovered {
+                            // The repeat was refused too: the first error names the cause.
+                            return Err(overflow_first.take().unwrap_or(e));
+                        }
+                        overflow_recovered = true;
+                        match self
+                            .compress_context_forced(&mut ctx, &mut persist_user_idx)
+                            .await
+                        {
+                            CompressStep::NotCompacted => return Err(e),
+                            // An interrupt is taken by the check at the top.
+                            CompressStep::Compacted | CompressStep::Interrupted => {
+                                overflow_first = Some(e);
+                                continue;
+                            }
+                        }
+                    }
                 };
+                tracing::info!(
+                    model = %r.model,
+                    finish_reason = r.finish_reason.as_deref().unwrap_or("none"),
+                    "LLM response"
+                );
                 if let Some(ref u) = r.usage {
                     turn_usage_acc = Some(merge_usage(turn_usage_acc, u));
+                    self.note_prompt_usage(
+                        u,
+                        crate::compression::estimate_messages_tokens(ctx.get_messages()),
+                        request_start.elapsed(),
+                    )
+                    .await;
                 }
 
                 let has_tools = r
@@ -2941,7 +4437,9 @@ impl AgentLoop {
                             inner_thinking, self.config.thinking_prefill_max_retries
                         ),
                     );
-                    ctx.add_message(r.message.clone());
+                    if inner_thinking == 1 {
+                        ctx.add_message(Message::user(THOUGHT_ONLY_NUDGE));
+                    }
                     continue;
                 }
                 if !Self::assistant_has_reasoning(&r.message)
@@ -2964,6 +4462,7 @@ impl AgentLoop {
                 }
                 break r;
             };
+            remove_thought_nudges(ctx.get_messages_mut());
             let api_elapsed = api_start.elapsed().as_millis() as u64;
             _total_api_time_ms += api_elapsed;
 
@@ -3029,9 +4528,15 @@ impl AgentLoop {
                 .get_messages()
                 .iter()
                 .any(|m| m.role == MessageRole::Tool);
-            let assistant_msg = response.message.clone();
+            let mut assistant_msg = response.message.clone();
+            assistant_msg.finish_reason = response.finish_reason.clone();
             let tool_calls = assistant_msg.tool_calls.clone();
             ctx.add_message(assistant_msg.clone());
+            if let Some(text) = assistant_msg.content.as_deref().filter(|t| !t.is_empty()) {
+                if let Ok(mut ledger) = self.usage_ledger.lock() {
+                    ledger.reply = Some(text.to_owned());
+                }
+            }
             if assistant_msg
                 .tool_calls
                 .as_ref()
@@ -3068,21 +4573,31 @@ impl AgentLoop {
                         ctx.add_message(Message::user(CODEX_CONTINUE_USER_MESSAGE));
                         continue;
                     }
-                    if !Self::assistant_visible_text_after_think_blocks(&assistant_msg) {
-                        if let Some(fallback) = last_content_with_tools.take() {
-                            if let Some(last) = ctx.get_messages_mut().last_mut() {
-                                if last.role == MessageRole::Assistant {
-                                    last.content = Some(fallback);
-                                }
-                            }
-                        }
+                    let cut = response.finish_reason.as_deref() == Some("length");
+                    if cut
+                        && Self::assistant_visible_text_after_think_blocks(&assistant_msg)
+                        && cut_continuations < MAX_CUT_ANSWER_CONTINUATIONS
+                    {
+                        cut_continuations += 1;
+                        self.emit_status(
+                            "lifecycle",
+                            &format!("Answer cut by the output limit — continuing ({cut_continuations}/{MAX_CUT_ANSWER_CONTINUATIONS})"),
+                        );
+                        ctx.add_message(Message::user(CONTINUE_CUT_ANSWER));
+                        continue;
                     }
-                    tracing::debug!("No tool calls in response, finishing naturally");
+                    let error = self.settle_final_answer(
+                        &mut ctx,
+                        &assistant_msg,
+                        cut,
+                        &mut last_content_with_tools,
+                    );
+                    tracing::debug!("No tool calls in response, turn ends");
                     // Final memory sync
                     let (u, a) = extract_last_user_assistant(ctx.get_messages());
                     self.memory_sync(&u, &a, session_id);
                     self.spawn_background_review(total_turns, &ctx, review_memory_at_end);
-                    return Ok(self.finalize_agent_result(
+                    let mut result = self.finalize_agent_result(
                         &ctx,
                         total_turns,
                         &tool_errors,
@@ -3090,9 +4605,11 @@ impl AgentLoop {
                         session_cost_usd,
                         session_started_hooks_fired,
                         persist_user_idx,
-                        true,
+                        error.is_none(),
                         false,
-                    ));
+                    );
+                    result.error = error;
+                    return Ok(result);
                 }
             };
 
@@ -3118,7 +4635,6 @@ impl AgentLoop {
                         invalid_tool_retries, self.config.invalid_tool_call_max_retries
                     ),
                 );
-                let available = self.tool_registry.names().join(", ");
                 if invalid_tool_retries >= self.config.invalid_tool_call_max_retries {
                     self.emit_status(
                         "lifecycle",
@@ -3145,10 +4661,7 @@ impl AgentLoop {
                 }
                 for tc in &tool_calls {
                     let content = if self.tool_registry.get(&tc.function.name).is_none() {
-                        format!(
-                            "Tool '{}' does not exist. Available tools: {}",
-                            tc.function.name, available
-                        )
+                        self.unknown_tool_message(&tc.function.name)
                     } else {
                         "Skipped: another tool call in this turn used an invalid name. Please retry this tool call.".to_string()
                     };
@@ -3227,22 +4740,13 @@ impl AgentLoop {
                 if let Some(ref cb) = self.callbacks.on_tool_start {
                     let args: Value =
                         serde_json::from_str(&tc.function.arguments).unwrap_or(Value::Null);
-                    cb(&tc.function.name, &args);
+                    cb(&tc.id, &tc.function.name, &args);
                 }
             }
 
             // --- Execute tool calls in parallel ---
-            if self.interrupt.take_interrupt_graceful().is_some() {
-                return Ok(self.graceful_interrupt_result(
-                    &ctx,
-                    total_turns,
-                    &tool_errors,
-                    accumulated_usage.clone(),
-                    session_cost_usd,
-                    session_started_hooks_fired,
-                    persist_user_idx,
-                ));
-            }
+            // An interrupt that is already pending is handled by `execute_tool_calls`:
+            // every call gets a cancelled result, so the history stays valid.
             let tool_start = Instant::now();
             let results = self
                 .execute_tool_calls(
@@ -3257,8 +4761,12 @@ impl AgentLoop {
             let tool_elapsed = tool_start.elapsed().as_millis() as u64;
             _total_tool_time_ms += tool_elapsed;
 
-            let turn_tool_error_count = results.iter().filter(|r| r.is_error).count() as u32;
-            if self.config.rollback_on_tool_error_threshold > 0
+            // Cancelled results are not tool failures: no rollback because of them.
+            let batch_cancelled = results.iter().any(is_cancelled_tool_result);
+            let turn_tool_error_count =
+                counted_tool_failures(&results, &tool_calls, self.active_tool_block().as_ref());
+            if !batch_cancelled
+                && self.config.rollback_on_tool_error_threshold > 0
                 && turn_tool_error_count >= self.config.rollback_on_tool_error_threshold
             {
                 if let Some(snapshot) = last_checkpoint_messages.clone() {
@@ -3271,7 +4779,7 @@ impl AgentLoop {
                 }
             }
 
-            // --- Post-tool hook ---
+            // --- Post-tool hook (`on_tool_complete` already fired in `execute_tool_calls`) ---
             for res in &results {
                 let Some(tc) = tool_calls.iter().find(|tc| tc.id == res.tool_call_id) else {
                     continue;
@@ -3282,10 +4790,6 @@ impl AgentLoop {
                     "turn": total_turns,
                 });
                 self.invoke_hook(HookType::PostToolCall, &tc_ctx);
-
-                if let Some(ref cb) = self.callbacks.on_tool_complete {
-                    cb(&tc.function.name, &res.content);
-                }
             }
 
             self.notify_memory_writes(&tool_calls, &results);
@@ -3312,6 +4816,19 @@ impl AgentLoop {
             for result in results {
                 ctx.add_message(Message::tool_result(&result.tool_call_id, &result.content));
             }
+            if batch_cancelled {
+                // The interrupt ended the batch: every call has its result, no new request.
+                let _ = self.interrupt.take_interrupt_graceful();
+                return Ok(self.graceful_interrupt_result(
+                    &ctx,
+                    total_turns,
+                    &tool_errors,
+                    accumulated_usage.clone(),
+                    session_cost_usd,
+                    session_started_hooks_fired,
+                    persist_user_idx,
+                ));
+            }
             self.post_tool_apply_pending_steer(&mut ctx);
             if !tool_calls.is_empty()
                 && tool_calls
@@ -3322,36 +4839,16 @@ impl AgentLoop {
             }
             self.emit_background_review_metrics(total_turns, &ctx);
 
-            let total_chars = ctx.total_chars();
-            let threshold = ((ctx.max_context_chars().max(1) as f64) * 0.8) as usize;
-            if threshold > 0 {
-                let progress = total_chars as f64 / threshold as f64;
-                let tier = if progress >= 0.95 {
-                    0.95
-                } else if progress >= 0.85 {
-                    0.85
-                } else {
-                    0.0
-                };
-                if Self::should_emit_context_pressure_warning(
-                    progress,
-                    tier,
-                    &mut context_pressure_warned_at,
-                    &mut context_pressure_last_warn_at,
-                    &mut context_pressure_last_warn_percent,
-                ) {
-                    let message = format!(
-                        "Context pressure {:.0}% of compaction threshold ({} / {})",
-                        progress * 100.0,
-                        total_chars,
-                        threshold
-                    );
-                    tracing::warn!("{}", message);
-                    self.emit_status("lifecycle", &message);
-                }
-            }
+            self.warn_on_context_pressure(
+                &ctx,
+                &mut context_pressure_warned_at,
+                &mut context_pressure_last_warn_at,
+                &mut context_pressure_last_warn_percent,
+            )
+            .await;
 
-            self.auto_compress_if_over_threshold(&mut ctx);
+            self.compress_context_if_needed(&mut ctx, &mut persist_user_idx, false)
+                .await;
         }
     }
 
@@ -3436,7 +4933,8 @@ impl AgentLoop {
             .and_then(|m| m.content.clone())
             .unwrap_or_default();
 
-        let tool_schemas: Vec<ToolSchema> = tools.unwrap_or_else(|| self.tool_registry.schemas());
+        let tool_schemas: Vec<ToolSchema> =
+            sorted_by_name(tools.unwrap_or_else(|| self.tool_registry.schemas()));
         let (system_content, restored_system) =
             self.resolve_initial_system_prompt(&task_hint, &tool_schemas);
         ctx.add_message(Message::system(&system_content));
@@ -3455,9 +4953,11 @@ impl AgentLoop {
         for msg in messages {
             ctx.add_message(msg);
         }
+        stamp_turn_message(ctx.get_messages_mut());
         self.hydrate_todo_store(&ctx);
+        self.fire_start_hooks(&mut ctx, restored_system).await;
 
-        let persist_user_idx = if self.config.persist_user_message.is_some() {
+        let mut persist_user_idx = if self.config.persist_user_message.is_some() {
             ctx.get_messages()
                 .iter()
                 .enumerate()
@@ -3467,9 +4967,13 @@ impl AgentLoop {
             None
         };
         let mut codex_ack_continuations: u32 = 0;
+        let mut cut_continuations: u32 = 0;
 
         let mut review_memory_at_end = false;
+        // A planning turn is not counted: its review cannot start (see
+        // `spawn_background_review`), and the interval would be lost.
         if self.config.memory_nudge_interval > 0
+            && self.active_tool_block().is_none()
             && self.tool_registry.names().iter().any(|n| n == "memory")
         {
             if let Ok(mut c) = self.evolution_counters.lock() {
@@ -3493,9 +4997,8 @@ impl AgentLoop {
             ctx.add_message(Message::system(&mem_ctx_raw));
         }
 
-        if self.config.preflight_context_compress {
-            self.auto_compress_if_over_threshold(&mut ctx);
-        }
+        self.compress_context_if_needed(&mut ctx, &mut persist_user_idx, true)
+            .await;
 
         let mut total_turns: u32 = 0;
         let mut accumulated_usage: Option<UsageStats> = None;
@@ -3506,6 +5009,10 @@ impl AgentLoop {
         let mut invalid_tool_retries: u32 = 0;
         let mut invalid_json_retries: u32 = 0;
         let mut truncated_tool_call_retries: u32 = 0;
+        // Context overflow: one forced compaction and one repeat per user turn.
+        // `overflow_first` holds the error of the request being repeated.
+        let mut overflow_recovered = false;
+        let mut overflow_first: Option<AgentError> = None;
         let mut last_content_with_tools: Option<String> = None;
         let mut context_pressure_warned_at: f64 = 0.0;
         let mut context_pressure_last_warn_at: Option<Instant> = None;
@@ -3532,11 +5039,23 @@ impl AgentLoop {
                     "Max turns ({}) exceeded, requesting final summary",
                     self.config.max_turns
                 );
-                let summary_msg = self.handle_max_iterations(&mut ctx).await?;
-                if let Some(msg) = summary_msg {
-                    ctx.add_message(msg);
-                }
-                return Ok(self.finalize_agent_result(
+                // A failed summary must not lose the work of the turn.
+                let error = match self.handle_max_iterations(&mut ctx).await {
+                    Ok(summary) => {
+                        if let Some(msg) = summary {
+                            ctx.add_message(msg);
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        let error =
+                            format!("Turn limit reached and the summary request failed: {e}");
+                        // Callers show the last answer, so the failure is one.
+                        ctx.add_message(Message::assistant(error.clone()));
+                        Some(error)
+                    }
+                };
+                let mut result = self.finalize_agent_result(
                     &ctx,
                     total_turns,
                     &tool_errors,
@@ -3546,7 +5065,9 @@ impl AgentLoop {
                     persist_user_idx,
                     false,
                     false,
-                ));
+                );
+                result.error = error;
+                return Ok(result);
             }
 
             total_turns += 1;
@@ -3591,7 +5112,7 @@ impl AgentLoop {
             let pre_results = self.invoke_hook(HookType::PreLlmCall, &hook_ctx);
             self.inject_hook_context(&pre_results, &mut ctx);
 
-            // --- Streaming first attempt + same D-step semantic recovery as `run()` (retries use non-stream) ---
+            // --- Streaming attempts + same D-step semantic recovery as `run()`; a retry streams too ---
             let api_start = Instant::now();
             let mut inner_empty = 0u32;
             let mut inner_thinking = 0u32;
@@ -3609,7 +5130,8 @@ impl AgentLoop {
                         persist_user_idx,
                     ));
                 }
-                let r = if inner_attempt == 0 {
+                let request_start = Instant::now();
+                let r = {
                     let pre_api_ctx = serde_json::json!({
                         "attempt": inner_attempt,
                         "model": active_model,
@@ -3620,7 +5142,7 @@ impl AgentLoop {
                     });
                     let _ = self.invoke_hook(HookType::PreApiRequest, &pre_api_ctx);
                     let stream_collect = self
-                        .collect_stream_llm_response(
+                        .collect_stream_with_retry(
                             &ctx,
                             &tool_schemas,
                             turn_runtime_route.as_ref(),
@@ -3652,9 +5174,12 @@ impl AgentLoop {
                         }),
                     };
                     let _ = self.invoke_hook(HookType::PostApiRequest, &post_api_ctx);
-                    match stream_collect? {
-                        StreamCollectOutcome::Complete(resp) => resp,
-                        StreamCollectOutcome::Interrupted(partial) => {
+                    match stream_collect {
+                        Ok(StreamCollectOutcome::Complete(resp)) => {
+                            overflow_first = None;
+                            resp
+                        }
+                        Ok(StreamCollectOutcome::Interrupted(partial)) => {
                             if let Some(ref u) = partial.usage {
                                 accumulated_usage = Some(merge_usage(accumulated_usage.clone(), u));
                                 if let Some(cost) =
@@ -3663,7 +5188,13 @@ impl AgentLoop {
                                     session_cost_usd += cost;
                                 }
                             }
-                            ctx.add_message(partial.message);
+                            // An empty partial would be an invalid empty assistant message.
+                            // Thoughts alone are kept: they go to the model as text.
+                            if Self::assistant_visible_text(&partial.message)
+                                || Self::assistant_has_reasoning(&partial.message)
+                            {
+                                ctx.add_message(partial.message);
+                            }
                             return Ok(self.graceful_interrupt_result(
                                 &ctx,
                                 total_turns,
@@ -3674,13 +5205,7 @@ impl AgentLoop {
                                 persist_user_idx,
                             ));
                         }
-                    }
-                } else {
-                    match self
-                        .call_llm_with_retry(&ctx, &tool_schemas, turn_runtime_route.as_ref())
-                        .await
-                    {
-                        Ok(r) => r,
+                        // The turn keeps its work: an interrupt is a result, not an error.
                         Err(AgentError::Interrupted { .. }) => {
                             return Ok(self.graceful_interrupt_result(
                                 &ctx,
@@ -3692,13 +5217,46 @@ impl AgentLoop {
                                 persist_user_idx,
                             ));
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            if !(self.config.compression_enabled
+                                && classify_error(&e.to_string()) == ErrorClass::ContextOverflow)
+                            {
+                                return Err(e);
+                            }
+                            if overflow_recovered {
+                                // The repeat was refused too: the first error names the cause.
+                                return Err(overflow_first.take().unwrap_or(e));
+                            }
+                            overflow_recovered = true;
+                            match self
+                                .compress_context_forced(&mut ctx, &mut persist_user_idx)
+                                .await
+                            {
+                                CompressStep::NotCompacted => return Err(e),
+                                // An interrupt is taken by the check at the top.
+                                CompressStep::Compacted | CompressStep::Interrupted => {
+                                    overflow_first = Some(e);
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 };
                 inner_attempt = inner_attempt.saturating_add(1);
 
+                tracing::info!(
+                    model = %r.model,
+                    finish_reason = r.finish_reason.as_deref().unwrap_or("none"),
+                    "LLM response"
+                );
                 if let Some(ref u) = r.usage {
                     turn_usage_acc = Some(merge_usage(turn_usage_acc, u));
+                    self.note_prompt_usage(
+                        u,
+                        crate::compression::estimate_messages_tokens(ctx.get_messages()),
+                        request_start.elapsed(),
+                    )
+                    .await;
                 }
 
                 let has_tools = r
@@ -3723,7 +5281,9 @@ impl AgentLoop {
                             inner_thinking, self.config.thinking_prefill_max_retries
                         ),
                     );
-                    ctx.add_message(r.message.clone());
+                    if inner_thinking == 1 {
+                        ctx.add_message(Message::user(THOUGHT_ONLY_NUDGE));
+                    }
                     continue;
                 }
                 if !Self::assistant_has_reasoning(&r.message)
@@ -3746,6 +5306,7 @@ impl AgentLoop {
                 }
                 break r;
             };
+            remove_thought_nudges(ctx.get_messages_mut());
             let _api_elapsed_ms = api_start.elapsed().as_millis() as u64;
 
             // --- Post-LLM hook ---
@@ -3809,9 +5370,15 @@ impl AgentLoop {
                 .get_messages()
                 .iter()
                 .any(|m| m.role == MessageRole::Tool);
-            let assistant_msg = response.message.clone();
+            let mut assistant_msg = response.message.clone();
+            assistant_msg.finish_reason = response.finish_reason.clone();
             let tool_calls = assistant_msg.tool_calls.clone();
             ctx.add_message(assistant_msg.clone());
+            if let Some(text) = assistant_msg.content.as_deref().filter(|t| !t.is_empty()) {
+                if let Ok(mut ledger) = self.usage_ledger.lock() {
+                    ledger.reply = Some(text.to_owned());
+                }
+            }
             if assistant_msg
                 .tool_calls
                 .as_ref()
@@ -3869,15 +5436,25 @@ impl AgentLoop {
                     ctx.add_message(Message::user(CODEX_CONTINUE_USER_MESSAGE));
                     continue;
                 }
-                if !Self::assistant_visible_text_after_think_blocks(&assistant_msg) {
-                    if let Some(fallback) = last_content_with_tools.take() {
-                        if let Some(last) = ctx.get_messages_mut().last_mut() {
-                            if last.role == MessageRole::Assistant {
-                                last.content = Some(fallback);
-                            }
-                        }
-                    }
+                let cut = response.finish_reason.as_deref() == Some("length");
+                if cut
+                    && Self::assistant_visible_text_after_think_blocks(&assistant_msg)
+                    && cut_continuations < MAX_CUT_ANSWER_CONTINUATIONS
+                {
+                    cut_continuations += 1;
+                    self.emit_status(
+                        "lifecycle",
+                        &format!("Answer cut by the output limit — continuing ({cut_continuations}/{MAX_CUT_ANSWER_CONTINUATIONS})"),
+                    );
+                    ctx.add_message(Message::user(CONTINUE_CUT_ANSWER));
+                    continue;
                 }
+                let error = self.settle_final_answer(
+                    &mut ctx,
+                    &assistant_msg,
+                    cut,
+                    &mut last_content_with_tools,
+                );
                 let (u, a) = extract_last_user_assistant(ctx.get_messages());
                 self.memory_sync(&u, &a, session_id);
                 self.spawn_background_review(total_turns, &ctx, review_memory_at_end);
@@ -3895,7 +5472,7 @@ impl AgentLoop {
                         usage: None,
                     });
                 }
-                return Ok(self.finalize_agent_result(
+                let mut result = self.finalize_agent_result(
                     &ctx,
                     total_turns,
                     &tool_errors,
@@ -3903,9 +5480,11 @@ impl AgentLoop {
                     session_cost_usd,
                     session_started_hooks_fired,
                     persist_user_idx,
-                    true,
+                    error.is_none(),
                     false,
-                ));
+                );
+                result.error = error;
+                return Ok(result);
             }
 
             codex_ack_continuations = 0;
@@ -3953,7 +5532,6 @@ impl AgentLoop {
                         invalid_tool_retries, self.config.invalid_tool_call_max_retries
                     ),
                 );
-                let available = self.tool_registry.names().join(", ");
                 if invalid_tool_retries >= self.config.invalid_tool_call_max_retries {
                     self.emit_status(
                         "lifecycle",
@@ -3980,10 +5558,7 @@ impl AgentLoop {
                 }
                 for tc in &tool_calls {
                     let content = if self.tool_registry.get(&tc.function.name).is_none() {
-                        format!(
-                            "Tool '{}' does not exist. Available tools: {}",
-                            tc.function.name, available
-                        )
+                        self.unknown_tool_message(&tc.function.name)
                     } else {
                         "Skipped: another tool call in this turn used an invalid name. Please retry this tool call.".to_string()
                     };
@@ -4055,22 +5630,12 @@ impl AgentLoop {
                 if let Some(ref cb) = self.callbacks.on_tool_start {
                     let args: Value =
                         serde_json::from_str(&tc.function.arguments).unwrap_or(Value::Null);
-                    cb(&tc.function.name, &args);
+                    cb(&tc.id, &tc.function.name, &args);
                 }
             }
 
-            if self.interrupt.take_interrupt_graceful().is_some() {
-                return Ok(self.graceful_interrupt_result(
-                    &ctx,
-                    total_turns,
-                    &tool_errors,
-                    accumulated_usage.clone(),
-                    session_cost_usd,
-                    session_started_hooks_fired,
-                    persist_user_idx,
-                ));
-            }
-
+            // An interrupt that is already pending is handled by `execute_tool_calls`:
+            // every call gets a cancelled result, so the history stays valid.
             let mut results = self
                 .execute_tool_calls(
                     &tool_calls,
@@ -4082,8 +5647,12 @@ impl AgentLoop {
                 )
                 .await;
 
-            let turn_tool_error_count = results.iter().filter(|r| r.is_error).count() as u32;
-            if self.config.rollback_on_tool_error_threshold > 0
+            // Cancelled results are not tool failures: no rollback because of them.
+            let batch_cancelled = results.iter().any(is_cancelled_tool_result);
+            let turn_tool_error_count =
+                counted_tool_failures(&results, &tool_calls, self.active_tool_block().as_ref());
+            if !batch_cancelled
+                && self.config.rollback_on_tool_error_threshold > 0
                 && turn_tool_error_count >= self.config.rollback_on_tool_error_threshold
             {
                 if let Some(snapshot) = last_checkpoint_messages.clone() {
@@ -4096,16 +5665,13 @@ impl AgentLoop {
                 }
             }
 
-            // Post-tool hooks + callbacks
+            // Post-tool hooks (`on_tool_complete` already fired in `execute_tool_calls`)
             for res in &results {
                 let Some(tc) = tool_calls.iter().find(|tc| tc.id == res.tool_call_id) else {
                     continue;
                 };
                 let tc_ctx = serde_json::json!({"tool": &tc.function.name, "is_error": res.is_error, "turn": total_turns});
                 self.invoke_hook(HookType::PostToolCall, &tc_ctx);
-                if let Some(ref cb) = self.callbacks.on_tool_complete {
-                    cb(&tc.function.name, &res.content);
-                }
             }
 
             self.notify_memory_writes(&tool_calls, &results);
@@ -4130,6 +5696,19 @@ impl AgentLoop {
             for result in results {
                 ctx.add_message(Message::tool_result(&result.tool_call_id, &result.content));
             }
+            if batch_cancelled {
+                // The interrupt ended the batch: every call has its result, no new request.
+                let _ = self.interrupt.take_interrupt_graceful();
+                return Ok(self.graceful_interrupt_result(
+                    &ctx,
+                    total_turns,
+                    &tool_errors,
+                    accumulated_usage.clone(),
+                    session_cost_usd,
+                    session_started_hooks_fired,
+                    persist_user_idx,
+                ));
+            }
             self.post_tool_apply_pending_steer(&mut ctx);
             if !tool_calls.is_empty()
                 && tool_calls
@@ -4150,36 +5729,16 @@ impl AgentLoop {
             });
             self.emit_background_review_metrics(total_turns, &ctx);
 
-            let total_chars = ctx.total_chars();
-            let threshold = ((ctx.max_context_chars().max(1) as f64) * 0.8) as usize;
-            if threshold > 0 {
-                let progress = total_chars as f64 / threshold as f64;
-                let tier = if progress >= 0.95 {
-                    0.95
-                } else if progress >= 0.85 {
-                    0.85
-                } else {
-                    0.0
-                };
-                if Self::should_emit_context_pressure_warning(
-                    progress,
-                    tier,
-                    &mut context_pressure_warned_at,
-                    &mut context_pressure_last_warn_at,
-                    &mut context_pressure_last_warn_percent,
-                ) {
-                    let message = format!(
-                        "Context pressure {:.0}% of compaction threshold ({} / {})",
-                        progress * 100.0,
-                        total_chars,
-                        threshold
-                    );
-                    tracing::warn!("{}", message);
-                    self.emit_status("lifecycle", &message);
-                }
-            }
+            self.warn_on_context_pressure(
+                &ctx,
+                &mut context_pressure_warned_at,
+                &mut context_pressure_last_warn_at,
+                &mut context_pressure_last_warn_percent,
+            )
+            .await;
 
-            self.auto_compress_if_over_threshold(&mut ctx);
+            self.compress_context_if_needed(&mut ctx, &mut persist_user_idx, false)
+                .await;
         }
     }
 
@@ -4202,34 +5761,79 @@ impl AgentLoop {
         deduped
     }
 
-    /// Try to repair an unknown tool name via case-insensitive or substring matching.
-    /// Returns `true` if the tool call was repaired.
+    /// Repair a tool call of the model before it runs and before it enters the
+    /// history. Returns `true` if the tool call was repaired.
     fn repair_tool_call(&self, tc: &mut ToolCall) -> bool {
+        let renamed = self.repair_tool_name(tc);
+        self.repair_tool_args(tc) || renamed
+    }
+
+    /// Models sometimes send the arguments, or a list or an object in them, as a
+    /// JSON string. Give the tool the type that its schema names.
+    fn repair_tool_args(&self, tc: &mut ToolCall) -> bool {
+        let Some(entry) = self.tool_registry.get(&tc.function.name) else {
+            return false;
+        };
+        let Ok(mut args) = serde_json::from_str::<Value>(&tc.function.arguments) else {
+            return false;
+        };
+        let mut repaired = unquote_json(&mut args, "object");
+        for (name, property) in entry.schema.parameters.properties.iter().flatten() {
+            if let (Some(value), Some(kind)) = (args.get_mut(name), property["type"].as_str()) {
+                repaired |= unquote_json(value, kind);
+            }
+        }
+        if repaired {
+            tc.function.arguments = args.to_string();
+        }
+        repaired
+    }
+
+    /// Repair another spelling of a registered tool name: case, `-`/`_`/space,
+    /// CamelCase, a `tool` suffix (Python `repair_tool_call`). A name that is
+    /// only similar is not run, it can be a different operation.
+    fn repair_tool_name(&self, tc: &mut ToolCall) -> bool {
         if self.tool_registry.get(&tc.function.name).is_some() {
             return false;
         }
+        // Some providers leak markup into the name: `terminal" parameter="..`.
+        let raw = tc.function.name.split(['"', '\'', '<', '>']).next();
+        let mut key = tool_name_key(raw.unwrap_or_default());
         let names = self.tool_registry.names();
-        let target = tc.function.name.to_lowercase();
-
-        if let Some(name) = names.iter().find(|n| n.to_lowercase() == target) {
-            tracing::info!("Repaired tool call: '{}' → '{}'", tc.function.name, name);
-            tc.function.name = name.clone();
-            return true;
+        loop {
+            if let Some(name) = names.iter().find(|n| tool_name_key(n) == key) {
+                tracing::info!("Repaired tool call: '{}' → '{}'", tc.function.name, name);
+                tc.function.name = name.clone();
+                return true;
+            }
+            match key.strip_suffix("tool") {
+                Some(stripped) => key = stripped.to_string(),
+                None => return false,
+            }
         }
+    }
 
-        if let Some(name) = names
+    /// Tool result for a call to a tool that is not registered.
+    fn unknown_tool_message(&self, name: &str) -> String {
+        let names = self.tool_registry.names();
+        let wanted = tool_name_key(name);
+        let similar: Vec<&str> = names
             .iter()
-            .find(|n| n.to_lowercase().contains(&target) || target.contains(&n.to_lowercase()))
-        {
-            tracing::info!(
-                "Repaired tool call (fuzzy): '{}' → '{}'",
-                tc.function.name,
-                name
-            );
-            tc.function.name = name.clone();
-            return true;
-        }
-        false
+            .filter(|n| {
+                let key = tool_name_key(n);
+                !wanted.is_empty() && (key.contains(&wanted) || wanted.contains(&key))
+            })
+            .map(String::as_str)
+            .collect();
+        let hint = if similar.is_empty() {
+            String::new()
+        } else {
+            format!(" Similar names: {}.", similar.join(", "))
+        };
+        format!(
+            "Tool '{name}' does not exist.{hint} Available tools: {}",
+            names.join(", ")
+        )
     }
 
     /// Inject current session id into `session_search` calls when absent.
@@ -4343,10 +5947,14 @@ impl AgentLoop {
         }
         let (_, model_name) = self.extract_provider_and_model(model_full);
         let base_url = self.resolve_runtime_base_url(&provider_lc, cheap.base_url.as_deref());
-        let api_mode = base_url
-            .as_deref()
-            .and_then(detect_api_mode_for_url)
-            .unwrap_or(ApiMode::ChatCompletions);
+        let api_mode = if matches!(provider_lc.as_str(), "openai-codex" | "codex") {
+            ApiMode::CodexResponses
+        } else {
+            base_url
+                .as_deref()
+                .and_then(detect_api_mode_for_url)
+                .unwrap_or(ApiMode::ChatCompletions)
+        };
 
         let has_runtime_override = explicit_api_key
             .as_ref()
@@ -4485,10 +6093,11 @@ impl AgentLoop {
             "[SYSTEM] Maximum conversation turns reached. Please provide a brief summary of \
              what was accomplished and any remaining tasks.",
         ));
+        let api_messages = self.messages_for_api_call(ctx);
         let response = self
             .llm_provider
             .chat_completion(
-                ctx.get_messages(),
+                &api_messages,
                 &[],
                 self.config.max_tokens,
                 self.config.temperature,
@@ -4496,11 +6105,22 @@ impl AgentLoop {
                 self.extra_body_for_api_mode(&self.config.api_mode).as_ref(),
             )
             .await
-            .map_err(|e| AgentError::LlmApi(e.to_string()))?;
-        Ok(Some(response.message))
+            .map_err(|e| {
+                tracing::warn!(model = %self.config.model, error = %e, "LLM request at the turn limit failed");
+                // The request for a summary is of no use without its answer.
+                ctx.get_messages_mut().pop();
+                AgentError::LlmApi(e.to_string())
+            })?;
+        let mut summary = response.message;
+        summary.finish_reason = response.finish_reason;
+        Ok(Some(summary))
     }
 
     /// Execute a batch of tool calls in parallel using a JoinSet.
+    ///
+    /// An interrupt cuts the wait short: the batch token stops running commands,
+    /// finished results are kept and every other call gets a cancelled result.
+    /// The interrupt flag is left set; the caller consumes it.
     async fn execute_tool_calls(
         &self,
         tool_calls: &[ToolCall],
@@ -4508,94 +6128,100 @@ impl AgentLoop {
         parent_budget_remaining_usd: Option<f64>,
         tool_errors: &mut Vec<hermes_core::ToolErrorRecord>,
     ) -> Vec<ToolResult> {
+        use hermes_core::read_only::READ_ONLY_COMMANDS;
+        use hermes_core::tool_cancel::{current_tool_cancel, CancellationToken, TOOL_CANCEL};
+
         let mut join_set = JoinSet::new();
+        // One sticky token per batch: tool handlers run inside `block_in_place`,
+        // so only this token (not `abort`) can stop a running command.
+        let batch_cancel = CancellationToken::new();
         let max_delegate_depth = self.resolve_max_delegate_depth();
         let current_delegate_depth = self.delegate_depth;
         let orchestrator = self.sub_agent_orchestrator.clone();
+        // One snapshot per batch: the guard of the caller ends the block between batches.
+        let tool_block = self.active_tool_block();
+        // A spawned task inherits no task-locals: the chat of this turn is read here and
+        // scoped again inside each tool task. A sub-agent runs in a task of its own
+        // without a chat, so it has none to pass on.
+        let approval_chat = hermes_core::approval_chat::current_approval_chat();
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.config.session_id.clone())
+            .unwrap_or_default();
 
-        // Run orchestrated `delegate_task` calls sequentially in the caller's
-        // task — this keeps the inner AgentLoop future out of the Send-bound
-        // JoinSet and preserves the requested concurrency cap which is already
-        // applied upstream via `cap_delegates`.
-        let mut orchestrated: Vec<ToolResult> = Vec::new();
-        if let Some(orch) = orchestrator.as_ref() {
-            for tc in tool_calls {
-                if tc.function.name != "delegate_task" {
-                    continue;
-                }
-                if current_delegate_depth >= max_delegate_depth {
-                    orchestrated.push(ToolResult::err(
-                        &tc.id,
-                        format!(
-                            "Delegation depth limit reached ({}/{}).",
-                            current_delegate_depth, max_delegate_depth
-                        ),
-                    ));
-                    continue;
-                }
-                let parsed: Value = match serde_json::from_str(&tc.function.arguments) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        orchestrated.push(ToolResult::err(
-                            &tc.id,
-                            format!(
-                                "Invalid JSON params for tool 'delegate_task': {}. \
-                                 Please retry with valid JSON.",
-                                e
-                            ),
-                        ));
-                        continue;
-                    }
-                };
-                let task = parsed
-                    .get("task")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if task.trim().is_empty() {
-                    orchestrated.push(ToolResult::err(
-                        &tc.id,
-                        "delegate_task requires non-empty 'task' string.",
-                    ));
-                    continue;
-                }
-                let req = crate::sub_agent_orchestrator::SubAgentRequest {
-                    task,
-                    context: parsed
-                        .get("context")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    toolset: parsed
-                        .get("toolset")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    model: parsed
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    child_depth: current_delegate_depth + 1,
-                    max_depth: max_delegate_depth,
-                    parent_budget_remaining_usd,
-                };
-                // Orchestrator internally runs the child on its own
-                // `tokio::spawn` task, which erases the child future and breaks
-                // async recursion between parent / child `execute_tool_calls`.
-                let output = orch.execute(req).await;
-                orchestrated.push(ToolResult::ok(&tc.id, output));
-            }
-        }
+        // Collects every result of the batch; each one is reported as it comes in.
+        let mut results = BatchResults {
+            agent: self,
+            tool_calls,
+            turn,
+            tool_errors,
+            results: Vec::with_capacity(tool_calls.len()),
+            call_started: Instant::now(),
+        };
 
+        // The clock of a call that an interrupt cancels runs from here.
+        let spawned_at = Instant::now();
+        let mut interrupted = false;
+        // Calls are handled in the order of the answer. Reads run side by side;
+        // any other call waits for the calls before it and runs alone.
         for tc in tool_calls {
-            // Skip `delegate_task` when an orchestrator already handled it.
-            if orchestrator.is_some() && tc.function.name == "delegate_task" {
-                continue;
+            let alone = !PARALLEL_SAFE_TOOLS.contains(&tc.function.name.as_str());
+            if alone && !interrupted {
+                interrupted = !self.collect_tool_calls(&mut join_set, &mut results).await;
+            }
+            results.call_started = Instant::now();
+            if let Some(orch) = orchestrator.as_ref() {
+                if matches!(tc.function.name.as_str(), "subagents" | "delegate_task") {
+                    let result = self
+                        .run_delegation_call(
+                            orch,
+                            tc,
+                            tool_block.as_ref(),
+                            parent_budget_remaining_usd,
+                        )
+                        .await;
+                    results.push(result);
+                    continue;
+                }
             }
             let tool_call_id = tc.id.clone();
             let tool_name = tc.function.name.clone();
             let raw_args = tc.function.arguments.clone();
             let registry = self.tool_registry.clone();
 
-            join_set.spawn(async move {
+            // An interrupt that is already pending: do not start this call.
+            if self.interrupt.is_interrupted() {
+                results.push(cancelled_tool_result(tc));
+                continue;
+            }
+
+            // Planning mode: a blocked call never reaches its handler, and the
+            // model reads the mode in the result. Before the spawn so that bad
+            // arguments or an unknown-tool text cannot hide the refusal.
+            if let Some(refusal) = tool_block
+                .as_ref()
+                .and_then(|block| block.refusal(&tool_name))
+            {
+                results.push(ToolResult::err(&tool_call_id, refusal));
+                continue;
+            }
+
+            // A read-only turn (`/plan`): the commands of this call get the kernel write ban.
+            // A sub-agent that inherits the block gets the flag with it.
+            let read_only_commands = tool_block
+                .as_ref()
+                .is_some_and(|block| block.read_only_commands);
+            let checkpoints = self
+                .checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let hooks = self.config.hooks.clone();
+            let hook_session = session.clone();
+            let call = async move {
                 match registry.get(&tool_name) {
                     Some(entry) => {
                         // Parse arguments
@@ -4639,11 +6265,70 @@ impl AgentLoop {
                             }
                         }
 
-                        // Execute the handler
-                        match (entry.handler)(params) {
-                            Ok(output) => ToolResult::ok(&tool_call_id, output),
-                            Err(e) => ToolResult::err(&tool_call_id, e.to_string()),
+                        let answer = hooks
+                            .fire(
+                                HookType::PreToolCall,
+                                Some(&tool_name),
+                                &params,
+                                &hook_session,
+                                Value::Null,
+                            )
+                            .await;
+                        if let Some(why) = answer.block {
+                            return ToolResult::err(&tool_call_id, why);
                         }
+                        // A slow hook may outlive an interrupt of the turn.
+                        if current_tool_cancel().is_cancelled() {
+                            return ToolResult::err(
+                                &tool_call_id,
+                                format!(
+                                    "{TOOL_CANCELLED_PREFIX} — {tool_name} was abandoned: interrupt requested]"
+                                ),
+                            );
+                        }
+
+                        if let Err(error) = registry.check_policy(&tool_name, &params).await {
+                            return ToolResult::err(&tool_call_id, error.to_string());
+                        }
+
+                        // Before the change, or there is nothing to go back to.
+                        let checkpoints = checkpoints
+                            .filter(|_| matches!(tool_name.as_str(), "write_file" | "patch"));
+                        let saved = checkpoints.as_ref().and_then(|checkpoints| {
+                            let path = params.get("path").and_then(Value::as_str)?;
+                            checkpoints.save(path.as_ref()).unwrap_or_else(|e| {
+                                tracing::warn!("no copy of {path} for /rollback: {e}");
+                                None
+                            })
+                        });
+
+                        // Execute the handler
+                        let tool_input = params.clone();
+                        let mut result = match (entry.handler)(params) {
+                            Ok(output) => ToolResult::ok(&tool_call_id, output),
+                            Err(e) => {
+                                if let (Some(checkpoints), Some(record)) = (&checkpoints, &saved) {
+                                    checkpoints.discard(record);
+                                }
+                                ToolResult::err(&tool_call_id, e.to_string())
+                            }
+                        };
+                        result.content =
+                            crate::tool_redact::redact_tool_result(&tool_name, &result.content);
+                        let extra = serde_json::json!({
+                            "result": result.content,
+                            "is_error": result.is_error,
+                        });
+                        hooks
+                            .fire(
+                                HookType::PostToolCall,
+                                Some(&tool_name),
+                                &tool_input,
+                                &hook_session,
+                                extra,
+                            )
+                            .await;
+                        result
                     }
                     None => {
                         let available = registry.names().join(", ");
@@ -4654,50 +6339,181 @@ impl AgentLoop {
                         ToolResult::err(&tool_call_id, error_msg)
                     }
                 }
-            });
-        }
-
-        let mut results = Vec::with_capacity(tool_calls.len());
-        for tool_result in orchestrated {
-            if tool_result.is_error {
-                let tc = tool_calls
-                    .iter()
-                    .find(|tc| tc.id == tool_result.tool_call_id);
-                if let Some(tc) = tc {
-                    tool_errors.push(hermes_core::ToolErrorRecord {
-                        tool_name: tc.function.name.clone(),
-                        error: tool_result.content.clone(),
-                        turn,
-                    });
-                }
-            }
-            results.push(tool_result);
-        }
-        while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(tool_result) => {
-                    if tool_result.is_error {
-                        // Record the error but we still add the result to context
-                        let tc = tool_calls
-                            .iter()
-                            .find(|tc| tc.id == tool_result.tool_call_id);
-                        if let Some(tc) = tc {
-                            tool_errors.push(hermes_core::ToolErrorRecord {
-                                tool_name: tc.function.name.clone(),
-                                error: tool_result.content.clone(),
-                                turn,
-                            });
-                        }
-                    }
-                    results.push(tool_result);
-                }
-                Err(e) => {
-                    tracing::error!("Task join error: {}", e);
-                }
+            };
+            // Timed inside the task: the clock starts when the call starts.
+            let timed = async move {
+                let started = Instant::now();
+                let result = call.await;
+                (result, started.elapsed())
+            };
+            join_set.spawn(TOOL_CANCEL.scope(
+                batch_cancel.clone(),
+                READ_ONLY_COMMANDS.scope(
+                    read_only_commands,
+                    hermes_core::session_scope::SESSION.scope(
+                        session.clone(),
+                        hermes_core::approval_chat::scope_approval_chat(
+                            approval_chat.clone(),
+                            hermes_core::session_topic::scope_session_topic(
+                                self.config.session_topic.clone(),
+                                timed,
+                            ),
+                        ),
+                    ),
+                ),
+            ));
+            if alone && !interrupted {
+                interrupted = !self.collect_tool_calls(&mut join_set, &mut results).await;
             }
         }
 
+        if !interrupted {
+            interrupted = !self.collect_tool_calls(&mut join_set, &mut results).await;
+        }
+        if interrupted {
+            // Stop running commands, keep what is already done, answer the rest.
+            batch_cancel.cancel();
+            while let Some(joined) = join_set.try_join_next() {
+                match joined {
+                    Ok((tool_result, elapsed)) => results.push_timed(tool_result, elapsed),
+                    Err(e) => tracing::error!("Task join error: {}", e),
+                }
+            }
+            // Dropping the set would abort the tasks in the middle of the kill
+            // grace period; detached tasks finish it on their own.
+            join_set.detach_all();
+            for tc in tool_calls {
+                if !results.has_result(&tc.id) {
+                    results.push_timed(cancelled_tool_result(tc), spawned_at.elapsed());
+                }
+            }
+        }
+
+        // The results follow the calls, whatever ended first.
+        let mut results = results.results;
+        results.sort_by_key(|r| tool_calls.iter().position(|tc| tc.id == r.tool_call_id));
         results
+    }
+
+    /// Wait for the running calls of a batch. `false`: an interrupt ended the wait.
+    async fn collect_tool_calls(
+        &self,
+        join_set: &mut JoinSet<(ToolResult, Duration)>,
+        results: &mut BatchResults<'_>,
+    ) -> bool {
+        loop {
+            tokio::select! {
+                biased;
+                joined = join_set.join_next() => match joined {
+                    Some(Ok((tool_result, elapsed))) => results.push_timed(tool_result, elapsed),
+                    Some(Err(e)) => tracing::error!("Task join error: {}", e),
+                    None => return true,
+                },
+                _ = self.interrupt.cancelled() => return false,
+            }
+        }
+    }
+
+    /// A `delegate_task` or `subagents` call with an orchestrator. It runs in the
+    /// caller's task: this keeps the inner `AgentLoop` future out of the Send-bound
+    /// `JoinSet`. The concurrency cap is applied upstream by `cap_delegates`.
+    async fn run_delegation_call(
+        &self,
+        orch: &Arc<crate::sub_agent_orchestrator::SubAgentOrchestrator>,
+        tc: &ToolCall,
+        tool_block: Option<&ToolBlock>,
+        parent_budget_remaining_usd: Option<f64>,
+    ) -> ToolResult {
+        // The block comes first: a refused `delegate_task` must not be parsed,
+        // counted against the depth limit or started.
+        if let Some(refusal) = tool_block.and_then(|block| block.refusal(&tc.function.name)) {
+            return ToolResult::err(&tc.id, refusal);
+        }
+        if tc.function.name == "subagents" {
+            let params: Value = serde_json::from_str(&tc.function.arguments).unwrap_or_default();
+            return match orch.manage(&params) {
+                Ok(out) => ToolResult::ok(&tc.id, out),
+                Err(message) => ToolResult::err(&tc.id, message),
+            };
+        }
+        let max_delegate_depth = self.resolve_max_delegate_depth();
+        if self.delegate_depth >= max_delegate_depth {
+            return ToolResult::err(
+                &tc.id,
+                format!(
+                    "Delegation depth limit reached ({}/{}).",
+                    self.delegate_depth, max_delegate_depth
+                ),
+            );
+        }
+        let parsed: Value = match serde_json::from_str(&tc.function.arguments) {
+            Ok(v) => v,
+            Err(e) => {
+                return ToolResult::err(
+                    &tc.id,
+                    format!(
+                        "Invalid JSON params for tool 'delegate_task': {e}. \
+                         Please retry with valid JSON."
+                    ),
+                );
+            }
+        };
+        if let Err(error) = self
+            .tool_registry
+            .check_policy("delegate_task", &parsed)
+            .await
+        {
+            return ToolResult::err(&tc.id, error.to_string());
+        }
+        let mut requests = match delegation_requests(
+            &parsed,
+            self.delegate_depth + 1,
+            max_delegate_depth,
+            parent_budget_remaining_usd,
+        ) {
+            Ok(requests) => requests,
+            Err(message) => return ToolResult::err(&tc.id, message),
+        };
+        // A child has every tool of its parent: it keeps the block.
+        for request in &mut requests {
+            request.tool_block = tool_block.cloned();
+        }
+        // The orchestrator runs each child on its own `tokio::spawn` task, which
+        // erases the child future and breaks async recursion between parent and
+        // child `execute_tool_calls`. A batch runs its children concurrently;
+        // results keep order.
+        // A background call returns at once only when somebody reads the result later; else
+        // the result would be lost with the process or the turn, so the call waits (below).
+        if parsed.get("background").and_then(Value::as_bool) == Some(true)
+            && orch.results_read_later()
+        {
+            let ids: Vec<String> = requests.into_iter().map(|req| orch.spawn(req)).collect();
+            let mut started = serde_json::json!({"started": ids,
+                "next": "use the subagents tool: list, result, steer or stop"});
+            if orch.delivers_results() {
+                started["delivery"] = serde_json::json!(
+                    "the result of each child arrives as a new message when it ends; do not poll for it"
+                );
+            }
+            return ToolResult::ok(&tc.id, started.to_string());
+        }
+        // An interrupt that is already pending: do not start the children.
+        if self.interrupt.is_interrupted() {
+            return cancelled_tool_result(tc);
+        }
+        let outputs =
+            futures::future::join_all(requests.into_iter().map(|req| orch.execute(req))).await;
+        let output = if outputs.len() == 1 {
+            outputs.into_iter().next().unwrap_or_default()
+        } else {
+            outputs
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("## Task {}\n{o}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        ToolResult::ok(&tc.id, output)
     }
 
     fn resolve_max_delegate_depth(&self) -> u32 {
@@ -4758,6 +6574,13 @@ impl AgentLoop {
     /// Metrics (always) + optional Python-style memory/skill review LLM pass on session end.
     fn spawn_background_review(&self, turn: u32, ctx: &ContextManager, review_memory_at_end: bool) {
         self.emit_background_review_metrics(turn, ctx);
+        // The review agent is a fresh `AgentLoop` without the tool block, so it
+        // could call `skill_manage` or `memory` on the history of a planning
+        // turn. Return before any counter is reset: the review comes after the
+        // next normal turn.
+        if self.active_tool_block().is_some() {
+            return;
+        }
         if !self.config.background_review_enabled {
             return;
         }
@@ -4787,7 +6610,11 @@ impl AgentLoop {
             _ => return,
         };
         let mut hist = ctx.get_messages().to_vec();
-        hist.push(Message::user(prompt));
+        let mut review = Message::user(prompt);
+        // An internal request, not a sent message: an empty stamp keeps the
+        // time out of it.
+        review.sent_at = Some(String::new());
+        hist.push(review);
         let mut cfg = self.config.clone();
         cfg.background_review_enabled = false;
         cfg.background_review_metrics_enabled = false;
@@ -4949,40 +6776,252 @@ fn estimate_usage_cost_usd(usage: &UsageStats, model: &str, config: &AgentConfig
         config.completion_cost_per_million_usd,
     ) {
         (Some(i), Some(o)) => (i, o),
-        _ => default_model_cost_per_million(model)?,
+        _ => {
+            if let Some(cost) = cache_aware_cost_usd(usage, model, config) {
+                return Some(cost);
+            }
+            default_model_cost_per_million(model)?
+        }
     };
     let prompt_cost = (usage.prompt_tokens as f64 / 1_000_000.0) * in_pm;
     let completion_cost = (usage.completion_tokens as f64 / 1_000_000.0) * out_pm;
     Some(prompt_cost + completion_cost)
 }
 
+/// Cost of a request that read or wrote the prompt cache, when the price table
+/// of `usage_pricing` has a cache price for the model: cached tokens at the
+/// cache price, the rest of the prompt at the input price. A cached token
+/// without a cache price stays plain input. `None` (no cache data, no table
+/// entry, no cache price) leaves the pricing to the caller, as before.
+fn cache_aware_cost_usd(usage: &UsageStats, model: &str, config: &AgentConfig) -> Option<f64> {
+    use hermes_intelligence::usage_pricing::{
+        calculate_cost, get_pricing_entry, CanonicalUsage, CostSource,
+    };
+    if usage.cache_read_tokens == 0 && usage.cache_write_tokens == 0 {
+        return None;
+    }
+    let provider = config
+        .provider
+        .as_deref()
+        .or_else(|| model.split_once(':').map(|(provider, _)| provider));
+    let entry = get_pricing_entry(model, provider, None)?;
+    // A subscription route has no per-token price at all.
+    if entry.source == CostSource::None {
+        return None;
+    }
+    let read = entry
+        .cache_read_cost_per_million
+        .map_or(0, |_| usage.cache_read_tokens);
+    let write = entry
+        .cache_write_cost_per_million
+        .map_or(0, |_| usage.cache_write_tokens);
+    if read == 0 && write == 0 {
+        return None;
+    }
+    let canonical = CanonicalUsage {
+        input_tokens: usage.prompt_tokens.saturating_sub(read + write),
+        output_tokens: usage.completion_tokens,
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        ..Default::default()
+    };
+    calculate_cost(model, &canonical, provider, None).amount_usd
+}
+
 /// Merge two UsageStats, summing token counts and keeping the latest cost estimate.
 fn merge_usage(existing: Option<UsageStats>, new: &UsageStats) -> UsageStats {
     match existing {
-        Some(prev) => UsageStats {
-            prompt_tokens: prev.prompt_tokens + new.prompt_tokens,
-            completion_tokens: prev.completion_tokens + new.completion_tokens,
-            total_tokens: prev.total_tokens + new.total_tokens,
-            estimated_cost: match (prev.estimated_cost, new.estimated_cost) {
-                (Some(a), Some(b)) => Some(a + b),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            },
-        },
+        Some(mut prev) => {
+            prev.accumulate(new);
+            prev
+        }
         None => new.clone(),
     }
 }
 
+/// Requests of one `delegate_task` call: `tasks[]` (batch, each with its own
+/// context, toolset, model and role) or the single `task`.
+fn delegation_requests(
+    params: &Value,
+    child_depth: u32,
+    max_depth: u32,
+    parent_budget_remaining_usd: Option<f64>,
+) -> Result<Vec<crate::sub_agent_orchestrator::SubAgentRequest>, String> {
+    let text = |v: &Value, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let items: Vec<&Value> = match params.get("tasks").and_then(|v| v.as_array()) {
+        Some(list) if !list.is_empty() => list.iter().collect(),
+        _ => vec![params],
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let task = text(item, "task")
+                .or_else(|| text(item, "goal"))
+                .unwrap_or_default();
+            if task.trim().is_empty() {
+                return Err("delegate_task requires a non-empty 'task' string.".to_string());
+            }
+            let context = match (text(item, "role"), text(item, "context")) {
+                (Some(role), Some(context)) => Some(format!("Role: {role}\n{context}")),
+                (Some(role), None) => Some(format!("Role: {role}")),
+                (None, context) => context,
+            };
+            Ok(crate::sub_agent_orchestrator::SubAgentRequest {
+                task,
+                context,
+                toolset: text(item, "toolset").or_else(|| text(params, "toolset")),
+                model: text(item, "model").or_else(|| text(params, "model")),
+                profile: text(item, "profile").or_else(|| text(params, "profile")),
+                child_depth,
+                max_depth,
+                parent_budget_remaining_usd,
+                sub_agent_id: None,
+                reasoning_effort: text(item, "reasoning_effort")
+                    .or_else(|| text(params, "reasoning_effort")),
+                tool_block: None,
+            })
+        })
+        .collect()
+}
+
+/// Result for a call that was not finished when the interrupt came.
+fn cancelled_tool_result(tc: &ToolCall) -> ToolResult {
+    ToolResult::err(
+        &tc.id,
+        format!(
+            "{TOOL_CANCELLED_PREFIX} — {} was abandoned: interrupt requested]",
+            tc.function.name
+        ),
+    )
+}
+
+/// True for the result made by [`cancelled_tool_result`]. Such results are not
+/// tool failures: they do not count as errors and never trigger a rollback.
+fn is_cancelled_tool_result(result: &ToolResult) -> bool {
+    result.is_error && result.content.starts_with(TOOL_CANCELLED_PREFIX)
+}
+
+/// Failures of one tool batch that count for the auto-rollback: error results
+/// that are neither cancelled nor refused. A call that `block` refuses is a
+/// rule of the mode, not a tool failure; it is told apart by the tool name of
+/// its call and the exact refusal text, so a real error of another tool never
+/// matches. The result stays an error for the model.
+fn counted_tool_failures(
+    results: &[ToolResult],
+    tool_calls: &[ToolCall],
+    block: Option<&ToolBlock>,
+) -> u32 {
+    let is_refused = |result: &ToolResult| {
+        let tool = tool_calls
+            .iter()
+            .find(|tc| tc.id == result.tool_call_id)
+            .map(|tc| tc.function.name.as_str());
+        block
+            .zip(tool)
+            .and_then(|(block, tool)| block.refusal(tool))
+            .is_some_and(|text| text == result.content)
+    };
+    results
+        .iter()
+        .filter(|r| r.is_error && !is_cancelled_tool_result(r) && !is_refused(r))
+        .count() as u32
+}
+
+/// Results of one tool batch. Each pushed result is reported at once:
+/// an error record (not for cancelled results) and the `on_tool_complete`
+/// callback, exactly once per call.
+struct BatchResults<'a> {
+    agent: &'a AgentLoop,
+    tool_calls: &'a [ToolCall],
+    turn: u32,
+    tool_errors: &'a mut Vec<hermes_core::ToolErrorRecord>,
+    results: Vec<ToolResult>,
+    /// Start of the call the batch loop is handling now. A result that comes at
+    /// once (refused, cancelled, delegated) is timed from it.
+    call_started: Instant,
+}
+
+impl BatchResults<'_> {
+    fn push(&mut self, result: ToolResult) {
+        let elapsed = self.call_started.elapsed();
+        self.push_timed(result, elapsed);
+    }
+
+    fn push_timed(&mut self, result: ToolResult, elapsed: Duration) {
+        if let Some(tc) = self
+            .tool_calls
+            .iter()
+            .find(|tc| tc.id == result.tool_call_id)
+        {
+            if result.is_error && !is_cancelled_tool_result(&result) {
+                // Record the error but we still add the result to context
+                self.tool_errors.push(hermes_core::ToolErrorRecord {
+                    tool_name: tc.function.name.clone(),
+                    error: result.content.clone(),
+                    turn: self.turn,
+                });
+            }
+            if let Some(ref cb) = self.agent.callbacks.on_tool_complete {
+                cb(&ToolDone {
+                    call_id: &tc.id,
+                    name: &tc.function.name,
+                    output: &result.content,
+                    is_error: result.is_error,
+                    elapsed,
+                });
+            }
+        }
+        self.results.push(result);
+    }
+
+    fn has_result(&self, call_id: &str) -> bool {
+        self.results.iter().any(|r| r.tool_call_id == call_id)
+    }
+}
+
+#[cfg(test)]
+mod tool_interrupt_tests;
+
+#[cfg(test)]
+pub(crate) mod stream_interrupt_tests;
+
+#[cfg(test)]
+mod tool_block_tests;
+
+#[cfg(test)]
+mod overflow_tests;
+
+#[cfg(test)]
+mod turn_tests;
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delegation_requests_expand_batch_with_roles() {
+        let params = serde_json::json!({"model":"m","tasks":[{"task":"a","role":"reviewer","context":"c"},{"goal":"b","toolset":"web"}]});
+        let requests = super::delegation_requests(&params, 1, 3, None).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].context.as_deref(), Some("Role: reviewer\nc"));
+        assert_eq!(requests[1].task, "b");
+        assert_eq!(requests[1].toolset.as_deref(), Some("web"));
+        assert_eq!(requests[1].model.as_deref(), Some("m"));
+        let params = serde_json::json!({"reasoning_effort":"low","tasks":[{"task":"a"},{"task":"b","reasoning_effort":"high"}]});
+        let efforts = super::delegation_requests(&params, 1, 3, None).unwrap();
+        assert_eq!(efforts[0].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(efforts[1].reasoning_effort.as_deref(), Some("high"));
+        let single =
+            super::delegation_requests(&serde_json::json!({"task":"x"}), 1, 3, None).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(super::delegation_requests(&serde_json::json!({}), 1, 3, None).is_err());
+    }
+
     use super::*;
     use hermes_core::JsonSchema;
 
     #[test]
     fn test_agent_config_default() {
         let config = AgentConfig::default();
-        assert_eq!(config.max_turns, 30);
+        assert_eq!(config.max_turns, u32::MAX);
         assert_eq!(config.model, "gpt-4o");
         assert!(!config.stream);
         assert_eq!(config.max_concurrent_delegates, 1);
@@ -5296,6 +7335,106 @@ mod tests {
         assert_eq!(seen.as_deref(), Some("deepseek/deepseek-v3.2"));
     }
 
+    /// A provider for tests that never ask the model.
+    struct SilentProvider;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for SilentProvider {
+        async fn chat_completion(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> Result<hermes_core::LlmResponse, AgentError> {
+            Err(AgentError::LlmApi("not asked".into()))
+        }
+
+        fn chat_completion_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> futures::stream::BoxStream<'static, Result<StreamChunk, AgentError>> {
+            use futures::StreamExt;
+            futures::stream::empty().boxed()
+        }
+    }
+
+    #[test]
+    fn a_list_sent_as_a_json_string_reaches_the_tool_as_a_list() {
+        let mut registry = ToolRegistry::new();
+        let properties = serde_json::from_value(serde_json::json!({
+            "tasks": {"type": "array"},
+            "context": {"type": "string"},
+        }))
+        .expect("properties");
+        let schema = ToolSchema::new(
+            "delegate_task",
+            "",
+            JsonSchema {
+                schema_type: Some("object".into()),
+                properties: Some(properties),
+                required: None,
+                additional_properties: None,
+            },
+        );
+        registry.register("delegate_task", schema, Arc::new(|_| Ok(String::new())));
+        let agent = AgentLoop::new(
+            AgentConfig::default(),
+            Arc::new(registry),
+            Arc::new(SilentProvider),
+        );
+        let repaired = |arguments: &str| {
+            let mut call = ToolCall {
+                id: "call-1".into(),
+                function: hermes_core::FunctionCall {
+                    name: "delegate_task".into(),
+                    arguments: arguments.into(),
+                },
+            };
+            agent.repair_tool_call(&mut call);
+            serde_json::from_str::<Value>(&call.function.arguments).expect("arguments")
+        };
+
+        let args = repaired(r#"{"tasks":"[{\"task\":\"a\"}]","context":"[1]"}"#);
+        assert_eq!(args["tasks"], serde_json::json!([{"task": "a"}]));
+        assert_eq!(args["context"], "[1]", "a text stays a text");
+
+        // The whole arguments quoted once more.
+        let args = repaired(r#""{\"context\":\"x\"}""#);
+        assert_eq!(args, serde_json::json!({"context": "x"}));
+    }
+
+    /// Guard: the reference clamps the window of a cloud model to `num_ctx`, the
+    /// setting of ollama. Here `num_ctx` reaches only the ollama request.
+    #[tokio::test]
+    async fn num_ctx_of_a_cloud_provider_does_not_shrink_its_window() {
+        let mut config = AgentConfig {
+            model: "openai:gpt-4o".to_string(),
+            ..AgentConfig::default()
+        };
+        config.runtime_providers.insert(
+            "openai".into(),
+            RuntimeProviderConfig {
+                num_ctx: Some(4096),
+                ..Default::default()
+            },
+        );
+        let agent = AgentLoop::new(
+            config,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(SilentProvider),
+        );
+
+        assert_eq!(agent.main_context_window().await, 128_000);
+    }
+
     #[test]
     fn summarize_background_review_nothing_to_save() {
         let msgs = vec![Message::assistant("Nothing to save.")];
@@ -5468,6 +7607,209 @@ mod tests {
         }));
     }
 
+    /// The TUI shows retries through the status callback, so the notice must
+    /// carry the reason: a developer tells a 429 from a 5xx without the log.
+    #[tokio::test]
+    async fn status_callback_retry_notice_names_the_api_error() {
+        use futures::stream::BoxStream;
+
+        #[derive(Default)]
+        struct RateLimitedOnceProvider {
+            calls: std::sync::Mutex<u32>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for RateLimitedOnceProvider {
+            async fn chat_completion(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> Result<hermes_core::LlmResponse, AgentError> {
+                let mut n = self.calls.lock().expect("calls lock");
+                *n += 1;
+                if *n == 1 {
+                    return Err(AgentError::LlmApi(
+                        "HTTP 429 Too Many Requests: rate_limit_error".into(),
+                    ));
+                }
+                Ok(hermes_core::LlmResponse {
+                    message: Message::assistant("ok"),
+                    usage: None,
+                    model: "dummy".into(),
+                    finish_reason: Some("stop".into()),
+                })
+            }
+
+            fn chat_completion_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+                futures::stream::empty().boxed()
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let cap_ref = captured.clone();
+        let callbacks = AgentCallbacks {
+            status_callback: Some(Arc::new(move |kind, msg| {
+                cap_ref
+                    .lock()
+                    .expect("status callback lock")
+                    .push((kind.to_string(), msg.to_string()));
+            })),
+            ..Default::default()
+        };
+        let cfg = AgentConfig {
+            max_turns: 1,
+            retry: RetryConfig {
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+                ..RetryConfig::default()
+            },
+            ..AgentConfig::default()
+        };
+        let agent = AgentLoop::new(
+            cfg,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(RateLimitedOnceProvider::default()),
+        )
+        .with_callbacks(callbacks);
+
+        let result = agent.run(vec![Message::user("hello")], None).await;
+        assert!(result.is_ok(), "{result:?}");
+        let rows = captured.lock().expect("captured lock");
+        assert!(
+            rows.iter().any(|(kind, msg)| kind == "lifecycle"
+                && msg.contains("retry")
+                && msg.contains("HTTP 429 Too Many Requests")),
+            "retry notice lacks the API error: {:?}",
+            *rows
+        );
+    }
+
+    /// A 429 at the start of a streamed answer is retried like the
+    /// non-stream path, and the TUI gets the same retry notice.
+    #[tokio::test]
+    async fn stream_turn_retries_rate_limit_and_reports_it() {
+        use futures::stream::BoxStream;
+
+        #[derive(Default)]
+        struct RateLimitedStreamProvider {
+            calls: std::sync::Mutex<u32>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for RateLimitedStreamProvider {
+            async fn chat_completion(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> Result<hermes_core::LlmResponse, AgentError> {
+                Err(AgentError::LlmApi("non-stream path must not run".into()))
+            }
+
+            fn chat_completion_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+                let mut n = self.calls.lock().expect("calls lock");
+                *n += 1;
+                if *n == 1 {
+                    return futures::stream::iter(vec![Err(AgentError::LlmApi(
+                        "HTTP 429 Too Many Requests: rate_limit_error".into(),
+                    ))])
+                    .boxed();
+                }
+                futures::stream::iter(vec![
+                    Ok(StreamChunk {
+                        delta: Some(hermes_core::StreamDelta {
+                            content: Some("ok".to_string()),
+                            tool_calls: None,
+                            extra: None,
+                        }),
+                        finish_reason: None,
+                        usage: None,
+                    }),
+                    Ok(StreamChunk {
+                        delta: None,
+                        finish_reason: Some("stop".to_string()),
+                        usage: None,
+                    }),
+                ])
+                .boxed()
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let cap_ref = captured.clone();
+        let callbacks = AgentCallbacks {
+            status_callback: Some(Arc::new(move |kind, msg| {
+                cap_ref
+                    .lock()
+                    .expect("status callback lock")
+                    .push((kind.to_string(), msg.to_string()));
+            })),
+            ..Default::default()
+        };
+        let cfg = AgentConfig {
+            max_turns: 1,
+            retry: RetryConfig {
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+                ..RetryConfig::default()
+            },
+            ..AgentConfig::default()
+        };
+        let agent = AgentLoop::new(
+            cfg,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(RateLimitedStreamProvider::default()),
+        )
+        .with_callbacks(callbacks);
+
+        let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+        let streamed_ref = streamed.clone();
+        let result = agent
+            .run_stream(
+                vec![Message::user("hello")],
+                None,
+                Some(Box::new(move |chunk: StreamChunk| {
+                    if let Some(text) = chunk.delta.and_then(|delta| delta.content) {
+                        streamed_ref.lock().expect("streamed lock").push_str(&text);
+                    }
+                })),
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(*streamed.lock().expect("streamed lock"), "ok");
+        let rows = captured.lock().expect("captured lock");
+        assert!(
+            rows.iter().any(|(kind, msg)| kind == "lifecycle"
+                && msg.contains("retry")
+                && msg.contains("HTTP 429 Too Many Requests")),
+            "stream retry notice missing: {:?}",
+            *rows
+        );
+    }
+
     #[tokio::test]
     async fn stream_collect_emits_activity_while_waiting_for_chunks() {
         use async_stream::stream;
@@ -5552,7 +7894,15 @@ mod tests {
 
         let noop: &(dyn Fn(StreamChunk) + Send + Sync) = &|_chunk| {};
         let outcome = agent
-            .collect_stream_llm_response(&ctx, &[], None, "openai:gpt-4o", noop)
+            .collect_stream_llm_response(
+                &ctx,
+                &[],
+                None,
+                "openai:gpt-4o",
+                None,
+                &mut ShownStream::default(),
+                noop,
+            )
             .await
             .expect("stream collect");
 
@@ -5734,6 +8084,205 @@ mod tests {
         assert!(!prompt.contains("## Active Personality (unknown_persona)"));
     }
 
+    /// Agent with a provider that is never called: only the system prompt is built.
+    fn self_guidance_agent(config: AgentConfig) -> AgentLoop {
+        use futures::stream::BoxStream;
+
+        struct DummyProvider;
+        #[async_trait::async_trait]
+        impl LlmProvider for DummyProvider {
+            async fn chat_completion(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> Result<hermes_core::LlmResponse, AgentError> {
+                Ok(hermes_core::LlmResponse {
+                    message: Message::assistant("dummy"),
+                    usage: None,
+                    model: "dummy".into(),
+                    finish_reason: Some("stop".into()),
+                })
+            }
+
+            fn chat_completion_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+                futures::stream::empty().boxed()
+            }
+        }
+
+        AgentLoop::new(
+            config,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(DummyProvider),
+        )
+    }
+
+    #[test]
+    fn test_system_prompt_names_hermes_rs_and_its_home() {
+        let config = AgentConfig {
+            hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
+            ..AgentConfig::default()
+        };
+        let prompt = self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o");
+
+        assert!(prompt.contains("# You are hermes-rs"));
+        assert!(prompt.contains("Home: `/srv/hermes-rs-test-home`"));
+        for path in [
+            "config.yaml",
+            "auth/tokens.json",
+            "sessions.db",
+            "logs/hermes.log",
+            "skills/",
+            "memories/",
+            "profiles/",
+        ] {
+            assert!(prompt.contains(path), "missing path {path}");
+        }
+        assert!(prompt.contains("Python Hermes, with its own home `~/.hermes`"));
+        assert!(prompt.contains("`hermes-rs pm`"));
+        assert!(!prompt.contains("{home}"), "placeholder must be replaced");
+    }
+
+    #[test]
+    fn test_system_prompt_names_the_telegram_chat_of_the_user() {
+        let config = AgentConfig {
+            hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
+            telegram_home_channel: Some("123456789".to_string()),
+            ..AgentConfig::default()
+        };
+        // SOUL.md comes from the process-wide home: hold it fixed between the two builds.
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(home.path());
+        let agent = self_guidance_agent(config);
+        let prompt = agent.build_system_prompt("", &[], "gpt-4o");
+
+        assert!(prompt.contains(
+            "The user's own Telegram chat is `telegram:123456789`: send there with the send_message tool (channel) or with `hermes-rs send`."
+        ));
+        assert!(
+            !prompt.contains("{telegram_chat}"),
+            "placeholder must be replaced"
+        );
+        assert!(!prompt.contains("No Telegram chat of the user is configured"));
+        // The cached prompt start must not change between two requests of one chat.
+        assert_eq!(prompt, agent.build_system_prompt("", &[], "gpt-4o"));
+    }
+
+    #[test]
+    fn test_system_prompt_for_a_telegram_session_names_only_its_topic() {
+        let config = AgentConfig {
+            hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
+            telegram_home_channel: Some("123456789".to_string()),
+            session_topic: Some("telegram:123456789:77".to_string()),
+            platform: Some("telegram".to_string()),
+            ..AgentConfig::default()
+        };
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(home.path());
+        let agent = self_guidance_agent(config);
+        let prompt = agent.build_system_prompt("", &[], "gpt-4o");
+
+        assert!(prompt.contains(
+            "your answer already goes to the chat the user writes from, so no send is needed for it."
+        ));
+        assert!(prompt
+            .contains("The topic of this session is `telegram:123456789:77`: send there only"));
+        assert!(!prompt.contains("telegram:123456789`"), "the chat root");
+        assert!(!prompt.contains("The user's own Telegram chat"));
+        assert!(!prompt.contains("{telegram_chat}"));
+        // The text depends on the config only: the cached prompt start stays the same.
+        assert_eq!(prompt, agent.build_system_prompt("", &[], "gpt-4o"));
+
+        // Without a topic: the same first sentence, no address of a chat root.
+        let config = AgentConfig {
+            hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
+            telegram_home_channel: Some("123456789".to_string()),
+            session_topic: Some(String::new()),
+            platform: Some("telegram".to_string()),
+            ..AgentConfig::default()
+        };
+        let prompt = self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o");
+        assert!(prompt.contains("so no send is needed for it."));
+        assert!(prompt.contains("never send to the root of a private chat"));
+        assert!(!prompt.contains("telegram:123456789"));
+        assert!(!prompt.contains("No Telegram chat of the user is configured"));
+    }
+
+    #[test]
+    fn test_system_prompt_of_a_cli_session_keeps_the_users_own_chat_text() {
+        let config = AgentConfig {
+            hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
+            telegram_home_channel: Some("123456789".to_string()),
+            platform: Some("cli".to_string()),
+            ..AgentConfig::default()
+        };
+        let prompt = self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o");
+        assert!(prompt.contains(
+            "The user's own Telegram chat is `telegram:123456789`: send there with the send_message tool (channel) or with `hermes-rs send`."
+        ));
+        assert!(!prompt.contains("no send is needed for it"));
+    }
+
+    #[test]
+    fn test_system_prompt_without_home_channel_says_to_ask_for_the_address() {
+        let config = AgentConfig {
+            hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
+            ..AgentConfig::default()
+        };
+        let prompt = self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o");
+
+        assert!(prompt.contains(
+            "No Telegram chat of the user is configured (platforms.telegram.home_channel): ask for the address, never invent one."
+        ));
+        assert!(!prompt.contains("The user's own Telegram chat"));
+        assert!(
+            !prompt.contains("{telegram_chat}"),
+            "placeholder must be replaced"
+        );
+    }
+
+    #[test]
+    fn test_self_guidance_follows_soul_and_uses_hermes_home_env() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("SOUL.md"),
+            "You are Hermes, started with `hermes dashboard`.",
+        )
+        .unwrap();
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(home.path());
+
+        let prompt =
+            self_guidance_agent(AgentConfig::default()).build_system_prompt("", &[], "gpt-4o");
+
+        let soul_at = prompt.find("started with `hermes dashboard`").unwrap();
+        let block_at = prompt.find("# You are hermes-rs").unwrap();
+        assert!(soul_at < block_at, "the block must come after SOUL.md");
+        assert!(prompt.contains(&format!("Home: `{}`", home.path().display())));
+    }
+
+    #[test]
+    fn runtime_route_refuses_a_key_for_an_unknown_provider_without_address() {
+        let agent = self_guidance_agent(AgentConfig::default());
+        let result =
+            agent.build_runtime_provider("foo", "bar", None, None, Some("sk-foo"), None, None);
+        let error = result.err().expect("no address is known for foo");
+        assert!(
+            error.to_string().contains("foo: missing provider endpoint"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn test_smart_model_routing_cheap_route_for_simple_turn() {
         use futures::stream::BoxStream;
@@ -5781,6 +8330,7 @@ mod tests {
                 args: Vec::new(),
                 oauth_token_url: None,
                 oauth_client_id: None,
+                ..Default::default()
             },
         );
 
@@ -5864,6 +8414,7 @@ mod tests {
                 ],
                 oauth_token_url: None,
                 oauth_client_id: None,
+                ..Default::default()
             },
         );
 
@@ -5939,6 +8490,7 @@ mod tests {
                 args: Vec::new(),
                 oauth_token_url: None,
                 oauth_client_id: None,
+                ..Default::default()
             },
         );
 
@@ -6026,6 +8578,7 @@ mod tests {
                 args: Vec::new(),
                 oauth_token_url: None,
                 oauth_client_id: None,
+                ..Default::default()
             },
         );
 
@@ -6127,6 +8680,7 @@ mod tests {
                 args: Vec::new(),
                 oauth_token_url: None,
                 oauth_client_id: None,
+                ..Default::default()
             },
         );
 
@@ -6436,6 +8990,7 @@ mod tests {
                 args: vec!["--acp".to_string(), "--stdio".to_string()],
                 oauth_token_url: None,
                 oauth_client_id: None,
+                ..Default::default()
             },
         );
 
@@ -6514,6 +9069,7 @@ mod tests {
                 args: vec!["--acp".to_string(), "--stdio".to_string()],
                 oauth_token_url: None,
                 oauth_client_id: None,
+                ..Default::default()
             },
         );
 
@@ -6854,12 +9410,14 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 150,
             estimated_cost: Some(0.01),
+            ..Default::default()
         };
         let b = UsageStats {
             prompt_tokens: 200,
             completion_tokens: 100,
             total_tokens: 300,
             estimated_cost: Some(0.02),
+            ..Default::default()
         };
         let merged = merge_usage(Some(a), &b);
         assert_eq!(merged.prompt_tokens, 300);
@@ -6875,6 +9433,7 @@ mod tests {
             completion_tokens: 100,
             total_tokens: 300,
             estimated_cost: None,
+            ..Default::default()
         };
         let merged = merge_usage(None, &b);
         assert_eq!(merged.prompt_tokens, 200);
@@ -6888,6 +9447,7 @@ mod tests {
             completion_tokens: 1000,
             total_tokens: 2000,
             estimated_cost: Some(0.42),
+            ..Default::default()
         };
         let cost = estimate_usage_cost_usd(&u, "openai:gpt-4o", &cfg).unwrap();
         assert!((cost - 0.42).abs() < 1e-9);
@@ -6901,9 +9461,59 @@ mod tests {
             completion_tokens: 1_000_000,
             total_tokens: 2_000_000,
             estimated_cost: None,
+            ..Default::default()
         };
         let cost = estimate_usage_cost_usd(&u, "openai:gpt-4o-mini", &cfg).unwrap();
         assert!((cost - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_reads_and_writes_are_priced_at_the_cache_price_when_the_table_has_one() {
+        let cfg = AgentConfig {
+            provider: Some("anthropic".into()),
+            ..AgentConfig::default()
+        };
+        let u = UsageStats {
+            prompt_tokens: 52_100,
+            completion_tokens: 100,
+            total_tokens: 52_200,
+            cache_read_tokens: 50_000,
+            cache_write_tokens: 2_000,
+            ..Default::default()
+        };
+        let cost = estimate_usage_cost_usd(&u, "claude-3-5-sonnet-20241022", &cfg).unwrap();
+        // 100 plain input at 3.0, 50000 read at 0.30, 2000 written at 3.75, 100 output at 15.0
+        let expected = (100.0 * 3.0 + 50_000.0 * 0.30 + 2_000.0 * 3.75 + 100.0 * 15.0) / 1e6;
+        assert!((cost - expected).abs() < 1e-9, "{cost} vs {expected}");
+        // All of the prompt at the input price would be ~6.5 times as much.
+        assert!(cost < 52_100.0 * 3.0 / 1e6 / 5.0);
+    }
+
+    #[test]
+    fn cached_tokens_without_a_cache_price_are_priced_as_today() {
+        let u = UsageStats {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 0,
+            total_tokens: 1_000_000,
+            cache_read_tokens: 800_000,
+            ..Default::default()
+        };
+        // Not in the price table of `usage_pricing`: the model table prices it.
+        let cfg = AgentConfig {
+            provider: Some("anthropic".into()),
+            ..AgentConfig::default()
+        };
+        let cost = estimate_usage_cost_usd(&u, "sonnet", &cfg).unwrap();
+        assert!((cost - 2.5).abs() < 1e-9, "{cost}");
+        // Prices set in the config have no cache column either.
+        let cfg = AgentConfig {
+            provider: Some("anthropic".into()),
+            prompt_cost_per_million_usd: Some(1.0),
+            completion_cost_per_million_usd: Some(2.0),
+            ..AgentConfig::default()
+        };
+        let cost = estimate_usage_cost_usd(&u, "claude-3-5-sonnet-20241022", &cfg).unwrap();
+        assert!((cost - 1.0).abs() < 1e-9, "{cost}");
     }
 
     /// Smoke test: config-centre OAuth metadata wins over env fallback, and
@@ -6956,6 +9566,7 @@ mod tests {
                 args: Vec::new(),
                 oauth_token_url: Some("https://cfg.example.com/token".to_string()),
                 oauth_client_id: Some("cfg-client".to_string()),
+                ..Default::default()
             },
         );
         // An unknown provider reachable only via config (env fallback is gated
@@ -6969,6 +9580,7 @@ mod tests {
                 args: Vec::new(),
                 oauth_token_url: Some("https://cfg.example.com/custom-token".to_string()),
                 oauth_client_id: Some("custom-client".to_string()),
+                ..Default::default()
             },
         );
 
@@ -6997,5 +9609,1149 @@ mod tests {
 
         std::env::remove_var("HERMES_QWEN_OAUTH_TOKEN_URL");
         std::env::remove_var("HERMES_QWEN_OAUTH_CLIENT_ID");
+    }
+}
+
+/// Tests of the prompt-cache layout: marker placement, one system prompt per
+/// session and a stable tool order.
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use hermes_core::FunctionCall;
+
+    /// Records the messages and tool schemas of every request.
+    struct CapturingProvider {
+        requests: Mutex<Vec<(Vec<Message>, Vec<ToolSchema>)>>,
+    }
+
+    impl CapturingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<(Vec<Message>, Vec<ToolSchema>)> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CapturingProvider {
+        async fn chat_completion(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> Result<hermes_core::LlmResponse, AgentError> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push((messages.to_vec(), tools.to_vec()));
+            Ok(hermes_core::LlmResponse {
+                message: Message::assistant("done"),
+                usage: None,
+                model: "capturing".into(),
+                finish_reason: Some("stop".into()),
+            })
+        }
+
+        fn chat_completion_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+            futures::stream::empty().boxed()
+        }
+    }
+
+    fn anthropic_agent(provider_name: &str) -> AgentLoop {
+        let config = AgentConfig {
+            provider: Some(provider_name.to_string()),
+            ..AgentConfig::default()
+        };
+        AgentLoop::new(
+            config,
+            Arc::new(ToolRegistry::new()),
+            CapturingProvider::new(),
+        )
+    }
+
+    fn call_message(id: &str) -> Message {
+        Message::assistant_with_tool_calls(
+            None,
+            vec![ToolCall {
+                id: id.to_string(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        )
+    }
+
+    fn marked_indexes(messages: &[Message]) -> Vec<usize> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.cache_control.is_some())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn tool_loop_history() -> Vec<Message> {
+        vec![
+            Message::system("sys"),
+            Message::user("start"),
+            call_message("c1"),
+            Message::tool_result("c1", "r1"),
+            call_message("c2"),
+            Message::tool_result("c2", "r2"),
+            call_message("c3"),
+            Message::tool_result("c3", "r3"),
+        ]
+    }
+
+    #[test]
+    fn cache_markers_cover_system_and_last_three_messages_of_any_role() {
+        let agent = anthropic_agent("anthropic");
+        let mut messages = tool_loop_history();
+        let len = messages.len();
+        agent.apply_prompt_cache_markers(&mut messages);
+        // The tool result at the tail is marked too: a tool loop ends on it.
+        assert_eq!(
+            marked_indexes(&messages),
+            vec![0, len - 3, len - 2, len - 1]
+        );
+        assert_eq!(messages[len - 1].role, MessageRole::Tool);
+
+        // A second pass after the history grew moves the window, never exceeds it.
+        messages.push(Message::assistant("answer"));
+        agent.apply_prompt_cache_markers(&mut messages);
+        let len = messages.len();
+        assert_eq!(
+            marked_indexes(&messages),
+            vec![0, len - 3, len - 2, len - 1]
+        );
+    }
+
+    #[test]
+    fn cache_markers_are_set_for_claude_behind_openrouter() {
+        let config = AgentConfig {
+            provider: Some("openrouter".to_string()),
+            model: "openrouter:anthropic/claude-opus-5-5".to_string(),
+            ..AgentConfig::default()
+        };
+        let agent = AgentLoop::new(
+            config,
+            Arc::new(ToolRegistry::new()),
+            CapturingProvider::new(),
+        );
+        let mut messages = tool_loop_history();
+        agent.apply_prompt_cache_markers(&mut messages);
+        assert!(!marked_indexes(&messages).is_empty());
+    }
+
+    #[test]
+    fn cache_markers_leave_other_providers_untouched() {
+        let agent = anthropic_agent("openai");
+        let mut messages = tool_loop_history();
+        agent.apply_prompt_cache_markers(&mut messages);
+        assert!(marked_indexes(&messages).is_empty());
+    }
+
+    fn agent_at(home: &std::path::Path, provider: &Arc<CapturingProvider>) -> AgentLoop {
+        let config = AgentConfig {
+            hermes_home: Some(home.to_string_lossy().into_owned()),
+            ..AgentConfig::default()
+        };
+        AgentLoop::new(config, Arc::new(ToolRegistry::new()), provider.clone())
+    }
+
+    fn run_turn(agent: &AgentLoop, history: Vec<Message>, tools: Option<Vec<ToolSchema>>) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(agent.run(history, tools))
+            .expect("agent run should succeed");
+    }
+
+    fn system_text(request: &(Vec<Message>, Vec<ToolSchema>)) -> String {
+        request
+            .0
+            .iter()
+            .find(|m| m.role == MessageRole::System)
+            .and_then(|m| m.content.clone())
+            .expect("request carries a system message")
+    }
+
+    fn write_memory(home: &std::path::Path, text: &str) {
+        let dir = home.join("memories");
+        std::fs::create_dir_all(&dir).expect("memories dir");
+        std::fs::write(dir.join("MEMORY.md"), text).expect("memory file");
+    }
+
+    fn tool_named(name: &str) -> ToolSchema {
+        ToolSchema::new(name, "A tool", hermes_core::JsonSchema::new("object"))
+    }
+
+    #[test]
+    fn system_prompt_stays_identical_on_the_second_turn_of_a_session() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(home.path());
+        write_memory(home.path(), "note written before the session");
+        let provider = CapturingProvider::new();
+        let agent = agent_at(home.path(), &provider);
+
+        run_turn(&agent, vec![Message::user("first")], None);
+        // Anything the prompt is built from may change between turns: the memory
+        // snapshot here, the clock in real life. The cached prefix must not move.
+        write_memory(home.path(), "note written between turns");
+        run_turn(
+            &agent,
+            vec![
+                Message::user("first"),
+                Message::assistant("done"),
+                Message::user("second"),
+            ],
+            None,
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            system_text(&requests[0]) == system_text(&requests[1]),
+            "the second turn sent a different system prompt"
+        );
+        assert!(system_text(&requests[1]).contains("note written before the session"));
+    }
+
+    #[test]
+    fn system_prompt_is_rebuilt_on_tool_set_model_change_and_reset() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(home.path());
+        write_memory(home.path(), "note one");
+        let provider = CapturingProvider::new();
+        let mut agent = agent_at(home.path(), &provider);
+        let history = || vec![Message::user("go")];
+
+        run_turn(&agent, history(), None);
+        write_memory(home.path(), "note two");
+        run_turn(&agent, history(), Some(vec![tool_named("memory")]));
+        write_memory(home.path(), "note three");
+        run_turn(&agent, history(), Some(vec![tool_named("memory")]));
+        write_memory(home.path(), "note four");
+        agent.config.model = "claude-sonnet-4-5".to_string();
+        run_turn(&agent, history(), Some(vec![tool_named("memory")]));
+        write_memory(home.path(), "note five");
+        agent.reset_system_prompt_cache();
+        run_turn(&agent, history(), Some(vec![tool_named("memory")]));
+
+        let texts: Vec<String> = provider.requests().iter().map(system_text).collect();
+        assert!(texts[0].contains("note one"));
+        assert!(texts[1].contains("note two"), "a new tool set rebuilds");
+        assert!(texts[1] == texts[2], "same tools, same model: cached");
+        assert!(texts[3].contains("note four"), "a new model rebuilds");
+        assert!(texts[4].contains("note five"), "reset rebuilds");
+    }
+
+    #[test]
+    fn tool_registry_schemas_come_sorted_by_name() {
+        let mut registry = ToolRegistry::new();
+        for name in [
+            "web",
+            "read_file",
+            "patch",
+            "terminal",
+            "memory",
+            "browser",
+            "cron",
+            "todo",
+        ] {
+            registry.register(
+                name,
+                tool_named(name),
+                Arc::new(|_args| Ok("{}".to_string())),
+            );
+        }
+        let names: Vec<String> = registry.schemas().into_iter().map(|s| s.name).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn explicit_tool_list_reaches_the_provider_sorted_by_name() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(home.path());
+        let provider = CapturingProvider::new();
+        let agent = agent_at(home.path(), &provider);
+        let tools = vec![tool_named("zeta"), tool_named("alpha"), tool_named("mid")];
+
+        run_turn(&agent, vec![Message::user("go")], Some(tools));
+
+        let sent: Vec<String> = provider.requests()[0]
+            .1
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(sent, vec!["alpha", "mid", "zeta"]);
+    }
+}
+
+/// Tests of the request-side tool pair repair and of the token-based
+/// context compression wired into the loop.
+#[cfg(test)]
+mod compression_loop_tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use hermes_core::FunctionCall;
+
+    /// Records every request it receives. Answers from a script first (one
+    /// entry per call, in order), then with canned text.
+    struct RecordingProvider {
+        requests: Mutex<Vec<Vec<Message>>>,
+        reply: String,
+        script: Mutex<std::collections::VecDeque<Result<hermes_core::LlmResponse, AgentError>>>,
+        /// Answers of `context_window`, one per call; the last one repeats.
+        /// Empty: no answer, like a hosted provider.
+        windows: Mutex<std::collections::VecDeque<Option<u64>>>,
+    }
+
+    impl RecordingProvider {
+        fn new(reply: &str) -> Arc<Self> {
+            Self::scripted(reply, Vec::new())
+        }
+
+        fn set_windows(&self, windows: Vec<Option<u64>>) {
+            *self.windows.lock().expect("windows lock") = windows.into();
+        }
+
+        fn scripted(
+            reply: &str,
+            script: Vec<Result<hermes_core::LlmResponse, AgentError>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                reply: reply.to_string(),
+                script: Mutex::new(script.into()),
+                windows: Mutex::new(std::collections::VecDeque::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<Vec<Message>> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecordingProvider {
+        async fn context_window(&self, _model: &str) -> Option<u64> {
+            let mut windows = self.windows.lock().expect("windows lock");
+            if windows.len() > 1 {
+                windows.pop_front().flatten()
+            } else {
+                windows.front().copied().flatten()
+            }
+        }
+
+        async fn chat_completion(
+            &self,
+            messages: &[Message],
+            _tools: &[ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> Result<hermes_core::LlmResponse, AgentError> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push(messages.to_vec());
+            if let Some(next) = self.script.lock().expect("script lock").pop_front() {
+                return next;
+            }
+            Ok(hermes_core::LlmResponse {
+                message: Message::assistant(self.reply.clone()),
+                usage: None,
+                model: "recording".into(),
+                finish_reason: Some("stop".into()),
+            })
+        }
+
+        fn chat_completion_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+            futures::stream::empty().boxed()
+        }
+    }
+
+    fn agent_with(provider: Arc<RecordingProvider>, config: AgentConfig) -> AgentLoop {
+        AgentLoop::new(config, Arc::new(ToolRegistry::new()), provider)
+    }
+
+    fn assistant_calling(id: &str) -> Message {
+        Message::assistant_with_tool_calls(
+            None,
+            vec![ToolCall {
+                id: id.to_string(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        )
+    }
+
+    /// Every tool result directly follows the assistant that issued its call,
+    /// and every call has a result: what Anthropic checks (HTTP 400 otherwise).
+    fn assert_tool_pairs_valid(messages: &[Message]) {
+        for (i, m) in messages.iter().enumerate() {
+            if m.role == MessageRole::Tool {
+                let id = m.tool_call_id.as_deref().unwrap_or("");
+                let owner = messages[..i]
+                    .iter()
+                    .rev()
+                    .find(|p| p.role != MessageRole::Tool)
+                    .unwrap_or_else(|| panic!("tool result {id} has no preceding message"));
+                let announced = owner
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .any(|tc| tc.id == id && owner.role == MessageRole::Assistant);
+                assert!(announced, "tool result {id} has no tool_use before it");
+            }
+            if m.role == MessageRole::Assistant {
+                for tc in m.tool_calls.iter().flatten() {
+                    let has_result = messages[i + 1..]
+                        .iter()
+                        .take_while(|n| n.role == MessageRole::Tool)
+                        .any(|n| n.tool_call_id.as_deref() == Some(tc.id.as_str()));
+                    assert!(has_result, "tool call {} has no result", tc.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn messages_for_api_call_drops_tool_result_without_call() {
+        // Shape of a history after a bad compression: summary first, then a
+        // result whose call was cut away.
+        let agent = agent_with(RecordingProvider::new("x"), AgentConfig::default());
+        let mut ctx = ContextManager::default_budget();
+        ctx.add_message(Message::system("sys"));
+        ctx.add_message(Message::user("[CONTEXT COMPACTION] earlier work"));
+        ctx.add_message(Message::tool_result("call_gone", "orphan body"));
+        ctx.add_message(Message::assistant("ok"));
+        ctx.add_message(Message::user("go on"));
+
+        let api = agent.messages_for_api_call(&ctx);
+
+        assert!(
+            !api.iter().any(|m| m.role == MessageRole::Tool),
+            "a tool_result without tool_use must not reach the provider"
+        );
+        assert_tool_pairs_valid(&api);
+    }
+
+    #[test]
+    fn messages_for_api_call_adds_stub_for_call_without_result() {
+        let agent = agent_with(RecordingProvider::new("x"), AgentConfig::default());
+        let mut ctx = ContextManager::default_budget();
+        ctx.add_message(Message::system("sys"));
+        ctx.add_message(Message::user("read it"));
+        ctx.add_message(assistant_calling("call_1"));
+        ctx.add_message(Message::user("still there?"));
+
+        let api = agent.messages_for_api_call(&ctx);
+
+        assert_tool_pairs_valid(&api);
+        assert_eq!(ctx.get_messages().len(), 4, "stored history is not changed");
+    }
+
+    #[tokio::test]
+    async fn max_iterations_request_has_no_orphan_tool_result() {
+        // `handle_max_iterations` calls the provider directly, not through
+        // `messages_for_api_call`.
+        let provider = RecordingProvider::new("summary");
+        let agent = agent_with(provider.clone(), AgentConfig::default());
+        let mut ctx = ContextManager::default_budget();
+        ctx.add_message(Message::system("sys"));
+        ctx.add_message(Message::user("[CONTEXT COMPACTION] earlier work"));
+        ctx.add_message(Message::tool_result("call_gone", "orphan body"));
+        ctx.add_message(Message::assistant("ok"));
+
+        agent
+            .handle_max_iterations(&mut ctx)
+            .await
+            .expect("final summary request");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert_tool_pairs_valid(&requests[0]);
+        assert!(!requests[0].iter().any(|m| m.role == MessageRole::Tool));
+    }
+
+    // ---- loop compression by request tokens -------------------------------
+
+    fn usage_of(prompt_tokens: u64) -> Option<UsageStats> {
+        Some(UsageStats {
+            prompt_tokens,
+            completion_tokens: 10,
+            total_tokens: prompt_tokens + 10,
+            estimated_cost: None,
+            ..Default::default()
+        })
+    }
+
+    /// An assistant turn that calls `read_file`, reporting `prompt_tokens`.
+    fn tool_call_reply(
+        id: &str,
+        prompt_tokens: u64,
+    ) -> Result<hermes_core::LlmResponse, AgentError> {
+        Ok(hermes_core::LlmResponse {
+            message: assistant_calling(id),
+            usage: usage_of(prompt_tokens),
+            model: "scripted".into(),
+            finish_reason: Some("tool_calls".into()),
+        })
+    }
+
+    fn text_reply(text: &str) -> Result<hermes_core::LlmResponse, AgentError> {
+        Ok(hermes_core::LlmResponse {
+            message: Message::assistant(text),
+            usage: None,
+            model: "scripted".into(),
+            finish_reason: Some("stop".into()),
+        })
+    }
+
+    /// `count` alternating user/assistant messages of `chars` characters; an
+    /// odd count ends on the user's new prompt.
+    fn long_history(count: usize, chars: usize) -> Vec<Message> {
+        (0..count)
+            .map(|i| {
+                let text = format!("turn {i} {}", "x".repeat(chars));
+                if i % 2 == 0 {
+                    Message::user(&text)
+                } else {
+                    Message::assistant(&text)
+                }
+            })
+            .collect()
+    }
+
+    struct Harness {
+        agent: AgentLoop,
+        provider: Arc<RecordingProvider>,
+        statuses: Arc<Mutex<Vec<(String, String)>>>,
+        _home: tempfile::TempDir,
+    }
+
+    impl Harness {
+        fn new(
+            script: Vec<Result<hermes_core::LlmResponse, AgentError>>,
+            tune: impl FnOnce(&mut AgentConfig),
+        ) -> Self {
+            use hermes_core::JsonSchema;
+            let home = tempfile::tempdir().expect("tempdir");
+            let mut config = AgentConfig {
+                // Unknown to the model table: 128K window, 64K token threshold.
+                model: "test-model".to_string(),
+                hermes_home: Some(home.path().to_string_lossy().into_owned()),
+                skip_memory: true,
+                ..AgentConfig::default()
+            };
+            tune(&mut config);
+            let mut registry = ToolRegistry::new();
+            registry.register(
+                "read_file",
+                ToolSchema::new("read_file", "Read a file", JsonSchema::new("object")),
+                Arc::new(|_args| Ok("file body".to_string())),
+            );
+            let provider = RecordingProvider::scripted("fallback reply", script);
+            let statuses = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let sink = statuses.clone();
+            let callbacks = AgentCallbacks {
+                status_callback: Some(Arc::new(move |kind, message| {
+                    sink.lock()
+                        .expect("status lock")
+                        .push((kind.to_string(), message.to_string()));
+                })),
+                ..AgentCallbacks::default()
+            };
+            let agent = AgentLoop::new(config, Arc::new(registry), provider.clone())
+                .with_callbacks(callbacks);
+            Self {
+                agent,
+                provider,
+                statuses,
+                _home: home,
+            }
+        }
+
+        fn status_texts(&self) -> Vec<String> {
+            self.statuses
+                .lock()
+                .expect("status lock")
+                .iter()
+                .filter(|(kind, _)| kind == "lifecycle")
+                .map(|(_, message)| message.clone())
+                .collect()
+        }
+
+        async fn threshold_tokens(&self) -> usize {
+            self.agent.build_token_compressor().await.threshold_tokens() as usize
+        }
+    }
+
+    /// A history whose estimate is about 1.3 times the compression threshold.
+    fn history_over_threshold(threshold_tokens: usize) -> Vec<Message> {
+        long_history((threshold_tokens * 13 / 10 / 1000).max(30) | 1, 4000)
+    }
+
+    fn is_summary(m: &Message) -> bool {
+        m.role == MessageRole::User
+            && m.content
+                .as_deref()
+                .is_some_and(|c| c.starts_with(crate::compression::SUMMARY_PREFIX))
+    }
+
+    fn system_count(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .filter(|m| m.role == MessageRole::System)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn loop_compresses_by_last_request_tokens_with_user_summary() {
+        // 25 short-of-threshold messages by estimate; the provider reports a
+        // request far over the threshold, so the pass runs after the tool turn.
+        let h = Harness::new(
+            vec![
+                tool_call_reply("call_1", 900_000),
+                text_reply("SUMMARY BODY"),
+                text_reply("all done"),
+            ],
+            |_| {},
+        );
+
+        let result = h
+            .agent
+            .run(long_history(25, 4000), None)
+            .await
+            .expect("run");
+
+        let requests = h.provider.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "main request, summary call, main request"
+        );
+        let (before, after) = (&requests[0], &requests[2]);
+        assert!(after.len() < before.len(), "history got shorter");
+        assert!(after.iter().filter(|m| is_summary(m)).count() == 1);
+        assert!(after.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("SUMMARY BODY"))));
+        // The summary is a user message; the system text is as it was.
+        assert_eq!(system_count(after), system_count(before));
+        assert_eq!(before[0].content, after[0].content);
+        assert!(!after
+            .iter()
+            .filter(|m| m.role == MessageRole::System)
+            .any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("COMPACTION"))));
+        assert_tool_pairs_valid(after);
+        let notes = h.status_texts();
+        assert!(
+            notes.iter().any(|n| n.starts_with("сжато: было ")),
+            "feed note missing: {notes:?}"
+        );
+        assert!(result.messages.iter().any(is_summary));
+    }
+
+    #[tokio::test]
+    async fn loop_ignores_chars_when_request_tokens_are_low() {
+        // 600K chars would have triggered the old 80%-of-chars check.
+        let h = Harness::new(
+            vec![tool_call_reply("call_1", 1_000), text_reply("all done")],
+            |c| c.preflight_context_compress = false,
+        );
+
+        h.agent
+            .run(long_history(151, 4000), None)
+            .await
+            .expect("run");
+
+        let requests = h.provider.requests();
+        assert_eq!(requests.len(), 2, "no summary call");
+        assert_eq!(requests[1].len(), requests[0].len() + 2);
+        assert!(!requests[1].iter().any(is_summary));
+        let notes = h.status_texts();
+        assert!(!notes.iter().any(|n| n.starts_with("сжато")));
+        assert!(
+            !notes.iter().any(|n| n.starts_with("Context pressure")),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pressure_warning_counts_request_tokens() {
+        let threshold = Harness::new(Vec::new(), |_| {}).threshold_tokens().await;
+        let h = Harness::new(
+            vec![
+                tool_call_reply("call_1", threshold as u64 * 9 / 10),
+                text_reply("all done"),
+            ],
+            |_| {},
+        );
+
+        h.agent
+            .run(vec![Message::user("read the file")], None)
+            .await
+            .expect("run");
+
+        let notes = h.status_texts();
+        assert!(
+            notes.iter().any(|n| n.starts_with("Context pressure 90%")
+                && n.ends_with(&format!("/ {threshold} tokens)"))),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compression_disabled_leaves_history_unchanged() {
+        // Over the threshold both by estimate (preflight) and by usage.
+        let probe = Harness::new(Vec::new(), |_| {});
+        let history = history_over_threshold(probe.threshold_tokens().await);
+        let h = Harness::new(
+            vec![tool_call_reply("call_1", 900_000), text_reply("all done")],
+            |c| c.compression_enabled = false,
+        );
+
+        let result = h.agent.run(history.clone(), None).await.expect("run");
+
+        let requests = h.provider.requests();
+        assert_eq!(requests.len(), 2, "no summary call");
+        assert_eq!(
+            requests[0].len(),
+            history.len() + 1,
+            "system + full history"
+        );
+        assert_eq!(requests[1].len(), requests[0].len() + 2);
+        assert!(!requests.iter().flatten().any(is_summary));
+        assert!(!result.messages.iter().any(is_summary));
+        // No compaction will run, so there is no threshold to warn about either.
+        let notes = h.status_texts();
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.starts_with("сжат") || n.starts_with("Context pressure")),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn last_request_usage_is_the_last_request_while_the_turn_result_is_the_sum() {
+        let last = Ok(hermes_core::LlmResponse {
+            message: Message::assistant("done"),
+            usage: Some(UsageStats {
+                prompt_tokens: 45_000,
+                completion_tokens: 10,
+                total_tokens: 45_010,
+                cache_read_tokens: 44_000,
+                ..Default::default()
+            }),
+            model: "scripted".into(),
+            finish_reason: Some("stop".into()),
+        });
+        let h = Harness::new(vec![tool_call_reply("call_1", 40_000), last], |_| {});
+        assert_eq!(h.agent.last_request_usage(), None);
+
+        let result = h
+            .agent
+            .run(vec![Message::user("hi")], None)
+            .await
+            .expect("run");
+
+        assert_eq!(result.usage.as_ref().unwrap().prompt_tokens, 85_000);
+        let last = h.agent.last_request_usage().expect("last request usage");
+        assert_eq!(last.prompt_tokens, 45_000);
+        assert_eq!(last.cache_read_tokens, 44_000);
+        // The session sum holds both requests; the last request stays apart.
+        let session = h.agent.session_usage().expect("session usage");
+        assert_eq!(session.prompt_tokens, 85_000);
+        assert_eq!(session.cache_read_tokens, 44_000);
+        // A new conversation on the same loop starts without them.
+        h.agent.reset_system_prompt_cache();
+        assert_eq!(h.agent.last_request_usage(), None);
+        assert_eq!(h.agent.session_usage(), None);
+    }
+
+    #[tokio::test]
+    async fn request_timing_counts_each_request_and_resets_with_the_usage() {
+        let last = Ok(hermes_core::LlmResponse {
+            message: Message::assistant("done"),
+            usage: usage_of(1_000),
+            model: "scripted".into(),
+            finish_reason: Some("stop".into()),
+        });
+        let h = Harness::new(vec![tool_call_reply("call_1", 500), last], |_| {});
+        assert_eq!(h.agent.request_timing(), None);
+
+        h.agent
+            .run(vec![Message::user("hi")], None)
+            .await
+            .expect("run");
+
+        let timing = h.agent.request_timing().expect("request timing");
+        assert_eq!(timing.count, 2);
+        assert!(timing.total >= timing.last);
+        assert!(timing.mean() <= timing.total);
+        // Same ledger, same reset as the usage numbers.
+        h.agent.reset_system_prompt_cache();
+        assert_eq!(h.agent.request_timing(), None);
+    }
+
+    #[tokio::test]
+    async fn streamed_requests_are_timed_too() {
+        struct UsageStream;
+
+        #[async_trait::async_trait]
+        impl LlmProvider for UsageStream {
+            async fn chat_completion(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> Result<hermes_core::LlmResponse, AgentError> {
+                Err(AgentError::LlmApi("non-stream path must not run".into()))
+            }
+
+            fn chat_completion_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSchema],
+                _max_tokens: Option<u32>,
+                _temperature: Option<f64>,
+                _model: Option<&str>,
+                _extra_body: Option<&serde_json::Value>,
+            ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+                futures::stream::iter(vec![
+                    Ok(StreamChunk {
+                        delta: Some(hermes_core::StreamDelta {
+                            content: Some("ok".to_string()),
+                            tool_calls: None,
+                            extra: None,
+                        }),
+                        finish_reason: None,
+                        usage: None,
+                    }),
+                    Ok(StreamChunk {
+                        delta: None,
+                        finish_reason: Some("stop".to_string()),
+                        usage: usage_of(2_000),
+                    }),
+                ])
+                .boxed()
+            }
+        }
+
+        let agent = AgentLoop::new(
+            AgentConfig {
+                max_turns: 1,
+                ..AgentConfig::default()
+            },
+            Arc::new(ToolRegistry::new()),
+            Arc::new(UsageStream),
+        );
+        // A call without a chunk callback is delegated to the non-stream `run`
+        // (`run_stream` at its top), so the test passes one.
+        agent
+            .run_stream(
+                vec![Message::user("hello")],
+                None,
+                Some(Box::new(|_chunk| {})),
+            )
+            .await
+            .expect("run_stream");
+
+        let timing = agent.request_timing().expect("request timing");
+        assert_eq!(timing.count, 1);
+        assert_eq!(timing.mean(), timing.last);
+    }
+
+    #[tokio::test]
+    async fn preflight_compresses_before_first_request() {
+        let probe = Harness::new(Vec::new(), |_| {});
+        let history = history_over_threshold(probe.threshold_tokens().await);
+        let count = history.len();
+        let h = Harness::new(
+            vec![text_reply("SUMMARY BODY"), text_reply("all done")],
+            |_| {},
+        );
+
+        h.agent.run(history, None).await.expect("run");
+
+        let requests = h.provider.requests();
+        assert_eq!(requests.len(), 2, "summary call, then the real request");
+        assert!(requests[1].len() < count, "request is shorter than history");
+        assert_eq!(requests[1].iter().filter(|m| is_summary(m)).count(), 1);
+        assert_tool_pairs_valid(&requests[1]);
+        assert!(h
+            .status_texts()
+            .iter()
+            .any(|n| n.starts_with("сжато: было ")));
+    }
+
+    #[tokio::test]
+    async fn preflight_flag_off_keeps_history() {
+        let probe = Harness::new(Vec::new(), |_| {});
+        let history = history_over_threshold(probe.threshold_tokens().await);
+        let count = history.len();
+        let h = Harness::new(Vec::new(), |c| c.preflight_context_compress = false);
+
+        h.agent.run(history, None).await.expect("run");
+
+        let requests = h.provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].len(), count + 1);
+        assert!(
+            !h.status_texts().iter().any(|n| n.starts_with("сжат")),
+            "{:?}",
+            h.status_texts()
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_model_failure_keeps_history_and_tells_the_user() {
+        let h = Harness::new(
+            vec![
+                tool_call_reply("call_1", 900_000),
+                Err(AgentError::LlmApi("summary model is down".into())),
+                text_reply("all done"),
+            ],
+            |_| {},
+        );
+
+        let result = h
+            .agent
+            .run(long_history(25, 4000), None)
+            .await
+            .expect("the run itself must survive");
+
+        let requests = h.provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].len(), requests[0].len() + 2, "nothing dropped");
+        assert!(!requests.iter().flatten().any(is_summary));
+        assert!(!result.messages.iter().any(is_summary));
+        let notes = h.status_texts();
+        assert!(
+            notes.iter().any(|n| n.starts_with("сжатие не выполнено")),
+            "failure note missing: {notes:?}"
+        );
+        assert!(!notes.iter().any(|n| n.starts_with("сжато")));
+    }
+
+    #[tokio::test]
+    async fn preflight_compression_keeps_the_persisted_user_prompt() {
+        // `persist_user_message` replaces the stored text of the last user
+        // message by index; compression moves that message.
+        let probe = Harness::new(Vec::new(), |_| {});
+        let mut history = history_over_threshold(probe.threshold_tokens().await);
+        history.last_mut().expect("history").content = Some("prompt with injected note".into());
+        let h = Harness::new(
+            vec![text_reply("SUMMARY BODY"), text_reply("all done")],
+            |c| c.persist_user_message = Some("clean prompt".to_string()),
+        );
+
+        let result = h.agent.run(history, None).await.expect("run");
+
+        let users: Vec<&str> = result
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert_eq!(users.iter().filter(|c| **c == "clean prompt").count(), 1);
+        assert!(!users.iter().any(|c| c.contains("injected note")));
+        // No other user message was overwritten by a stale index.
+        assert!(users.iter().any(|c| c.starts_with("turn 0 ")));
+    }
+
+    #[tokio::test]
+    async fn compress_history_reports_tokens_and_leaves_short_history() {
+        let h = Harness::new(vec![text_reply("SUMMARY BODY")], |_| {});
+
+        let short = vec![Message::system("sys"), Message::user("hi")];
+        let outcome = h
+            .agent
+            .compress_history(short.clone())
+            .await
+            .expect("short");
+        assert!(!outcome.compacted);
+        assert_eq!(outcome.messages, short);
+        assert_eq!(h.provider.requests().len(), 0, "no summary call");
+
+        let mut long = vec![Message::system("sys")];
+        long.extend(long_history(41, 4000));
+        let outcome = h.agent.compress_history(long.clone()).await.expect("long");
+        assert!(outcome.compacted);
+        assert!(outcome.tokens_after < outcome.tokens_before);
+        assert_eq!(
+            outcome.note(),
+            format!(
+                "сжато: было {}, стало {} токенов",
+                outcome.tokens_before, outcome.tokens_after
+            )
+        );
+        assert_eq!(outcome.messages[0], long[0], "system message unchanged");
+        assert_eq!(outcome.messages.iter().filter(|m| is_summary(m)).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn compress_history_returns_error_when_summary_model_fails() {
+        let h = Harness::new(
+            vec![Err(AgentError::LlmApi("summary model is down".into()))],
+            |_| {},
+        );
+        let mut long = vec![Message::system("sys")];
+        long.extend(long_history(41, 4000));
+
+        let err = h.agent.compress_history(long).await.expect_err("must fail");
+
+        assert!(
+            crate::compression::compression_failure_note(&err).starts_with("сжатие не выполнено")
+        );
+    }
+
+    /// A rig whose provider answers the window questions from `windows`.
+    fn windowed_agent(windows: Vec<Option<u64>>) -> (AgentLoop, tempfile::TempDir) {
+        let home = tempfile::tempdir().expect("tempdir");
+        let config = AgentConfig {
+            // Unknown to the model table: 128K window, 64K token threshold.
+            model: "test-model".to_string(),
+            hermes_home: Some(home.path().to_string_lossy().into_owned()),
+            skip_memory: true,
+            ..AgentConfig::default()
+        };
+        let provider = RecordingProvider::new("SUMMARY BODY");
+        provider.set_windows(windows);
+        (agent_with(provider, config), home)
+    }
+
+    async fn compressor_threshold(agent: &AgentLoop) -> u64 {
+        let guard = agent.token_compressor.lock().await;
+        guard.as_ref().expect("compressor built").threshold_tokens()
+    }
+
+    #[tokio::test]
+    async fn compress_history_uses_the_window_of_the_provider() {
+        // A local server serves 8K, the table says 128K for this name: about
+        // 40K tokens fit the table threshold (96K) but not the real one (6K).
+        let (agent, _home) = windowed_agent(vec![Some(8_000)]);
+        let mut long = vec![Message::system("sys")];
+        long.extend(long_history(41, 4000));
+
+        let outcome = agent.compress_history(long).await.expect("long");
+
+        assert!(outcome.compacted, "the real window is 8K");
+        assert_eq!(compressor_threshold(&agent).await, 6_000);
+    }
+
+    #[tokio::test]
+    async fn compressor_window_is_asked_again_after_the_first_response() {
+        // The server was down when the compressor was built (no answer, so
+        // the table value) and is up at the first response.
+        let (agent, _home) = windowed_agent(vec![None, Some(8_000)]);
+        let short = vec![Message::system("sys"), Message::user("hi")];
+        agent.compress_history(short).await.expect("short");
+        assert_eq!(compressor_threshold(&agent).await, 96_000);
+
+        let usage = usage_of(6_000).expect("usage");
+        agent.note_prompt_usage(&usage, 0, Duration::ZERO).await;
+
+        assert_eq!(compressor_threshold(&agent).await, 6_000);
+        let guard = agent.token_compressor.lock().await;
+        let compressor = guard.as_ref().expect("compressor");
+        assert_eq!(compressor.last_prompt_tokens(), 6_000);
+        assert!(
+            compressor.should_compress(None),
+            "6K reaches the 6K threshold"
+        );
+    }
+
+    /// The compressor that `build_token_compressor` makes for `model`, a
+    /// provider that answers `window`, and the cap `cap` of the config.
+    async fn built_compressor(
+        model: &str,
+        window: Option<u64>,
+        cap: u64,
+    ) -> (crate::compression::ContextCompressor, u64) {
+        let home = tempfile::tempdir().expect("tempdir");
+        let config = AgentConfig {
+            model: model.to_string(),
+            hermes_home: Some(home.path().to_string_lossy().into_owned()),
+            skip_memory: true,
+            compression_threshold_tokens: cap,
+            ..AgentConfig::default()
+        };
+        let provider = RecordingProvider::new("SUMMARY BODY");
+        provider.set_windows(vec![window]);
+        let agent = agent_with(provider, config);
+        (
+            agent.build_token_compressor().await,
+            agent.main_context_window().await,
+        )
+    }
+
+    #[tokio::test]
+    async fn one_million_window_of_the_provider_keeps_the_threshold_at_the_default_cap() {
+        let cap = AgentConfig::default().compression_threshold_tokens;
+        assert_eq!(cap, 100_000);
+
+        let (compressor, _) = built_compressor("test-model", Some(1_000_000), cap).await;
+
+        assert_eq!(compressor.threshold_tokens(), 100_000);
+    }
+
+    #[tokio::test]
+    async fn opus_five_from_the_table_has_a_one_million_window_and_a_capped_threshold() {
+        let cap = AgentConfig::default().compression_threshold_tokens;
+
+        let (compressor, window) = built_compressor("anthropic:claude-opus-5-5", None, cap).await;
+
+        assert_eq!(window, 1_000_000);
+        assert_eq!(compressor.threshold_tokens(), 100_000);
+    }
+
+    #[tokio::test]
+    async fn config_cap_reaches_the_compressor_and_zero_means_half_the_window() {
+        let (capped, _) = built_compressor("test-model", Some(1_000_000), 60_000).await;
+        assert_eq!(capped.threshold_tokens(), 60_000);
+
+        let (uncapped, _) = built_compressor("test-model", Some(1_000_000), 0).await;
+        assert_eq!(uncapped.threshold_tokens(), 500_000);
     }
 }

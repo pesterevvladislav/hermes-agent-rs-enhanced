@@ -11,7 +11,7 @@ mod skill;
 mod store;
 mod version;
 
-pub use guard::SkillGuard;
+pub use guard::{record_refusals_in, SkillGuard};
 pub use hub::{SkillUpdate, SkillsHubClient};
 pub use skill::{SkillError, SkillManager};
 pub use store::{FileSkillStore, SkillStore};

@@ -52,7 +52,8 @@ pub use credential_pool::{CredentialPool, PoolManager, PoolStrategy, PooledCrede
 pub use display::{
     build_tool_preview, format_context_pressure, format_cost, format_duration_compact,
     format_model_response, format_progress_bar, format_token_count, format_tool_call,
-    format_tool_result, format_usage_stats, get_cute_tool_message, render_inline_unified_diff,
+    format_tool_result, format_usage_stats, render_inline_unified_diff, tool_row, tool_seconds,
+    ToolRow, TOOL_CANCELLED_PREFIX,
 };
 pub use model_metadata::{
     estimate_messages_tokens_rough, estimate_request_tokens_rough, estimate_tokens_rough,

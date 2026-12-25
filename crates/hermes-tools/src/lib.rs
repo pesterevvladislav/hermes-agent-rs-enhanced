@@ -21,6 +21,7 @@
 pub mod approval;
 pub mod backends;
 pub mod dispatch;
+pub mod net;
 pub mod register_builtins;
 pub mod registry;
 pub mod tools;
@@ -28,6 +29,13 @@ pub mod toolset;
 pub mod toolset_distributions;
 pub mod tts_streaming;
 pub mod v4a_patch;
+
+/// Give the built-in tools the settings of the config: approval rules and yolo,
+/// web search. Each entry point calls this after it loads the config.
+pub fn configure(config: &hermes_config::GatewayConfig) {
+    approval::configure(&config.approval);
+    backends::web::configure(&config.web);
+}
 
 // Re-export registry types
 pub use registry::{ToolEntry, ToolEntryInfo, ToolRegistry};
@@ -51,7 +59,7 @@ pub use tools::browser::{
     BrowserGetImagesHandler, BrowserNavigateHandler, BrowserPressHandler, BrowserScrollHandler,
     BrowserSnapshotHandler, BrowserTypeHandler, BrowserVisionHandler,
 };
-pub use tools::clarify::{ClarifyBackend, ClarifyHandler};
+pub use tools::clarify::{clarify_reply, register_clarify, ClarifyBackend, ClarifyHandler};
 pub use tools::code_execution::{CodeExecutionBackend, ExecuteCodeHandler};
 pub use tools::credential_files::CredentialFilesHandler;
 pub use tools::cronjob::{CronjobBackend, CronjobHandler};
@@ -103,7 +111,7 @@ pub use backends::todo::FileTodoBackend;
 pub use backends::tts::MultiTtsBackend;
 pub use backends::vision::OpenAiVisionBackend;
 pub use backends::web::{
-    ExaSearchBackend, FallbackSearchBackend, FirecrawlExtractBackend, SimpleExtractBackend,
+    AutoSearchBackend, ExaSearchBackend, FirecrawlExtractBackend, SimpleExtractBackend,
 };
 
 // Re-export builtin registration helper

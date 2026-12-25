@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::tools::memory::MemoryBackend;
 use hermes_core::ToolError;
@@ -11,16 +12,34 @@ const ENTRY_DELIMITER: &str = "\n§\n";
 const MEMORY_CHAR_LIMIT: usize = 2200;
 const USER_CHAR_LIMIT: usize = 1375;
 
-/// Real memory backend that stores entries in ~/.hermes/memories/MEMORY.md and USER.md.
+static MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(MEMORY_CHAR_LIMIT);
+static USER_LIMIT: AtomicUsize = AtomicUsize::new(USER_CHAR_LIMIT);
+
+/// `memory.*` of config.yaml: the character limits of the two stores; `0` turns one off.
+pub fn set_char_limits(memory: usize, user: usize) {
+    MEMORY_LIMIT.store(memory, Ordering::Relaxed);
+    USER_LIMIT.store(user, Ordering::Relaxed);
+}
+
+/// Character limit of the store `target` (`memory` or `user`); `0` is turned off.
+pub fn char_limit(target: &str) -> usize {
+    let limit = if target == "user" {
+        &USER_LIMIT
+    } else {
+        &MEMORY_LIMIT
+    };
+    limit.load(Ordering::Relaxed)
+}
+
+/// Real memory backend that stores entries in `<hermes home>/memories/MEMORY.md` and USER.md.
 pub struct FileMemoryBackend {
     hermes_dir: std::path::PathBuf,
 }
 
 impl FileMemoryBackend {
     pub fn new() -> Self {
-        let home = dirs_home().unwrap_or_else(|| std::path::PathBuf::from("."));
         Self {
-            hermes_dir: home.join(".hermes").join("memories"),
+            hermes_dir: hermes_config::hermes_home().join("memories"),
         }
     }
 
@@ -66,6 +85,38 @@ impl FileMemoryBackend {
         })
     }
 
+    /// Exclusive lock of one store for a read-modify-write: a second writer, also in
+    /// another process, waits. Dropping the file releases it.
+    async fn lock(&self, path: &std::path::Path) -> Result<std::fs::File, ToolError> {
+        self.ensure_dir().await?;
+        let lock_path = path.with_extension("md.lock");
+        let failed = |e: String| ToolError::ExecutionFailed(format!("Failed to lock memory: {e}"));
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(lock_path)?;
+            file.lock()?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))?
+        .map_err(|e| failed(e.to_string()))
+    }
+
+    /// The refusal of a write that does not fit: what happened and both ways out.
+    fn over_limit(target: &str, total: usize, limit: usize) -> ToolError {
+        let key = if target == "user" {
+            "user_char_limit"
+        } else {
+            "memory_char_limit"
+        };
+        ToolError::ExecutionFailed(format!(
+            "NOT saved: the {target} store would hold {total}/{limit} chars. Remove or shorten \
+             entries with this tool, or raise memory.{key} in config.yaml."
+        ))
+    }
+
     fn parse_entries(content: &str) -> Vec<String> {
         if content.trim().is_empty() {
             return Vec::new();
@@ -92,11 +143,7 @@ impl FileMemoryBackend {
     }
 
     fn success_response(target: &str, entries: &[String], message: &str) -> String {
-        let limit = if target == "user" {
-            USER_CHAR_LIMIT
-        } else {
-            MEMORY_CHAR_LIMIT
-        };
+        let limit = char_limit(target);
         let current = entries.join(ENTRY_DELIMITER).chars().count();
         let pct = current
             .checked_mul(100)
@@ -114,12 +161,13 @@ impl FileMemoryBackend {
         .to_string()
     }
 
-    fn char_limit_for(target: &str) -> usize {
-        if target == "user" {
-            USER_CHAR_LIMIT
-        } else {
-            MEMORY_CHAR_LIMIT
+    fn check_enabled(target: &str) -> Result<(), ToolError> {
+        if char_limit(target) == 0 {
+            return Err(ToolError::ExecutionFailed(format!(
+                "The '{target}' memory store is turned off in config.yaml (memory.*)."
+            )));
         }
+        Ok(())
     }
 }
 
@@ -129,14 +177,11 @@ impl Default for FileMemoryBackend {
     }
 }
 
-fn dirs_home() -> Option<std::path::PathBuf> {
-    std::env::var("HOME").ok().map(std::path::PathBuf::from)
-}
-
 #[async_trait]
 impl MemoryBackend for FileMemoryBackend {
     async fn add(&self, target: &str, content: &str) -> Result<String, ToolError> {
         let path = self.path_for(target)?;
+        Self::check_enabled(target)?;
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err(ToolError::InvalidParams(
@@ -144,6 +189,7 @@ impl MemoryBackend for FileMemoryBackend {
             ));
         }
 
+        let _lock = self.lock(&path).await?;
         let content = self.read_file(&path).await?;
         let mut entries = Self::parse_entries(&content);
 
@@ -158,18 +204,21 @@ impl MemoryBackend for FileMemoryBackend {
         let mut new_entries = entries.clone();
         new_entries.push(trimmed.to_string());
         let new_total = new_entries.join(ENTRY_DELIMITER).chars().count();
-        let limit = Self::char_limit_for(target);
+        let limit = char_limit(target);
         if new_total > limit {
-            let current = entries.join(ENTRY_DELIMITER).chars().count();
-            return Err(ToolError::ExecutionFailed(format!(
-                "Memory at {current}/{limit} chars. Adding this entry ({}) would exceed the limit.",
-                trimmed.chars().count()
-            )));
+            return Err(Self::over_limit(target, new_total, limit));
         }
 
+        // Append to the text as it is: the file can be a link to a file kept by hand.
+        let updated = if entries.is_empty() {
+            trimmed.to_string()
+        } else {
+            let body = content.trim_end_matches('\n');
+            let end = &content[body.len()..];
+            format!("{body}{ENTRY_DELIMITER}{trimmed}{end}")
+        };
         entries = new_entries;
-        self.write_file(&path, &Self::format_entries(&entries))
-            .await?;
+        self.write_file(&path, &updated).await?;
         Ok(Self::success_response(target, &entries, "Entry added."))
     }
 
@@ -193,6 +242,7 @@ impl MemoryBackend for FileMemoryBackend {
             ));
         }
 
+        let _lock = self.lock(&path).await?;
         let content = self.read_file(&path).await?;
         let mut entries = Self::parse_entries(&content);
 
@@ -234,11 +284,11 @@ impl MemoryBackend for FileMemoryBackend {
         let mut candidate = entries.clone();
         candidate[idx] = new_content.to_string();
         let new_total = candidate.join(ENTRY_DELIMITER).chars().count();
-        let limit = Self::char_limit_for(target);
-        if new_total > limit {
-            return Err(ToolError::ExecutionFailed(format!(
-                "Replacement would put memory at {new_total}/{limit} chars."
-            )));
+        Self::check_enabled(target)?;
+        let limit = char_limit(target);
+        // A store over its limit must still accept the edit that makes it smaller.
+        if new_total > limit && new_total > entries.join(ENTRY_DELIMITER).chars().count() {
+            return Err(Self::over_limit(target, new_total, limit));
         }
         entries = candidate;
         self.write_file(&path, &Self::format_entries(&entries))
@@ -255,6 +305,7 @@ impl MemoryBackend for FileMemoryBackend {
             ));
         }
 
+        let _lock = self.lock(&path).await?;
         let content = self.read_file(&path).await?;
         let mut entries = Self::parse_entries(&content);
         let matches: Vec<usize> = entries
@@ -297,5 +348,133 @@ impl MemoryBackend for FileMemoryBackend {
             .await?;
 
         Ok(Self::success_response(target, &entries, "Entry removed."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_config::managed_gateway::test_lock;
+
+    /// Point `HERMES_HOME` at `home` and restore the old value on drop.
+    struct HomeScope {
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl HomeScope {
+        fn set(home: &std::path::Path) -> Self {
+            let lock = test_lock::lock();
+            let previous = std::env::var_os("HERMES_HOME");
+            std::env::set_var("HERMES_HOME", home);
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for HomeScope {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("HERMES_HOME", value),
+                None => std::env::remove_var("HERMES_HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn new_stores_memories_in_hermes_home_env() {
+        // The memory tool must write into the hermes-rs home, not into ~/.hermes.
+        let tmp = tempfile::tempdir().unwrap();
+        let _scope = HomeScope::set(tmp.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let backend = FileMemoryBackend::new();
+        runtime
+            .block_on(backend.add("memory", "hermes-rs home memory entry"))
+            .unwrap();
+
+        let stored = std::fs::read_to_string(tmp.path().join("memories").join("MEMORY.md"))
+            .expect("MEMORY.md is written under HERMES_HOME/memories");
+        assert!(stored.contains("hermes-rs home memory entry"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_writers_keep_every_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Two backends, as two processes have: nothing in memory is shared.
+        let writer = |name: &'static str| {
+            let backend = FileMemoryBackend::with_dir(tmp.path().to_path_buf());
+            tokio::spawn(async move {
+                for i in 0..50 {
+                    backend.add("memory", &format!("{name}{i}")).await.unwrap();
+                }
+            })
+        };
+        let (a, b) = (writer("a"), writer("b"));
+        a.await.unwrap();
+        b.await.unwrap();
+
+        let stored = std::fs::read_to_string(tmp.path().join("MEMORY.md")).unwrap();
+        assert_eq!(FileMemoryBackend::parse_entries(&stored).len(), 100);
+    }
+
+    /// A store whose MEMORY.md is a link to a file kept by hand.
+    #[cfg(unix)]
+    fn linked_store(content: &str) -> (tempfile::TempDir, std::path::PathBuf, FileMemoryBackend) {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared.md");
+        std::fs::write(&shared, content).unwrap();
+        std::os::unix::fs::symlink(&shared, tmp.path().join("MEMORY.md")).unwrap();
+        let backend = FileMemoryBackend::with_dir(tmp.path().to_path_buf());
+        (tmp, shared, backend)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn add_keeps_a_linked_file_as_it_is() {
+        let before = "one\n§\n    indented code\n§\nlast\n";
+        let (tmp, shared, backend) = linked_store(before);
+
+        backend.add("memory", "a new lesson").await.unwrap();
+
+        assert!(tmp.path().join("MEMORY.md").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(shared).unwrap(),
+            "one\n§\n    indented code\n§\nlast\n§\na new lesson\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_over_the_limit_is_refused_with_the_way_out() {
+        let before = "old lesson ".repeat(300);
+        let (_tmp, shared, backend) = linked_store(&before);
+
+        let error = backend
+            .add("memory", "a new lesson")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("NOT saved"), "{error}");
+        assert!(error.contains("memory.memory_char_limit"), "{error}");
+        assert_eq!(std::fs::read_to_string(shared).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn replace_may_shrink_a_store_over_its_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let before = format!("big {}\n§\nother {}", "x".repeat(2500), "y".repeat(2400));
+        std::fs::write(tmp.path().join("MEMORY.md"), before).unwrap();
+        let backend = FileMemoryBackend::with_dir(tmp.path().to_path_buf());
+
+        let shrunk = backend.replace("memory", "big ", "small").await;
+
+        assert!(shrunk.is_ok(), "{shrunk:?}");
     }
 }

@@ -1,20 +1,40 @@
 //! Real [`CronjobBackend`] implementation backed by [`CronScheduler`].
 //!
 //! This backend bridges the `cronjob` agent tool (from `hermes-tools`) to the
-//! live scheduler in `hermes-cron`. When wired in the binary layer, the
-//! agent's tool call immediately creates / lists / pauses / resumes / removes
-//! / runs real cron jobs instead of returning a "pending" envelope.
+//! job store of `hermes-cron`. The scheduler of the gateway or of `hermes serve`
+//! reads that store and runs the jobs.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::json;
 
+use hermes_core::approval_chat::current_approval_chat;
 use hermes_core::ToolError;
 use hermes_tools::tools::cronjob::CronjobBackend;
 
-use crate::job::{CronJob, JobStatus};
+use crate::job::{CronJob, DeliverConfig, JobStatus};
 use crate::scheduler::{CronError, CronScheduler};
+
+const WHEN_JOBS_RUN: &str =
+    "Jobs run while `hermes gateway` or `hermes serve` is running, within a minute of their time.";
+
+/// Where the result goes: the named target, else the chat that asked, else the local log.
+fn delivery(deliver: Option<&str>) -> Result<DeliverConfig, ToolError> {
+    let origin = || match current_approval_chat() {
+        Some(chat) => format!("{}:{}", chat.platform, chat.chat_id),
+        None => "local".to_string(),
+    };
+    let text = match deliver.map(str::trim).filter(|d| !d.is_empty()) {
+        None | Some("origin") => origin(),
+        Some(named) => named.to_string(),
+    };
+    DeliverConfig::parse(&text).ok_or_else(|| {
+        ToolError::InvalidParams(format!(
+            "Unknown delivery target '{text}'. Use origin, local, or <platform>[:<chat id>]."
+        ))
+    })
+}
 
 /// A [`CronjobBackend`] that delegates to a running [`CronScheduler`].
 pub struct ScheduledCronjobBackend {
@@ -54,8 +74,10 @@ impl CronjobBackend for ScheduledCronjobBackend {
         schedule: &str,
         task: &str,
         toolset: Option<&str>,
+        deliver: Option<&str>,
     ) -> Result<String, ToolError> {
         let mut job = CronJob::new(schedule, task);
+        job.deliver = Some(delivery(deliver)?);
         if !name.trim().is_empty() {
             job.name = Some(name.to_string());
         }
@@ -77,6 +99,7 @@ impl CronjobBackend for ScheduledCronjobBackend {
             "schedule": schedule,
             "task": task,
             "toolset": toolset,
+            "note": WHEN_JOBS_RUN,
         })
         .to_string())
     }
@@ -95,6 +118,8 @@ impl CronjobBackend for ScheduledCronjobBackend {
                     "next_run": j.next_run,
                     "last_run": j.last_run,
                     "run_count": j.run_count,
+                    "deliver": j.deliver,
+                    "last_error": j.last_error,
                 })
             })
             .collect();
@@ -169,24 +194,10 @@ impl CronjobBackend for ScheduledCronjobBackend {
     }
 
     async fn run(&self, id: &str) -> Result<String, ToolError> {
-        let res = self.scheduler.run_job(id).await.map_err(cron_err_to_tool)?;
-        let last_text = res
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| {
-                matches!(m.role, hermes_core::MessageRole::Assistant)
-                    .then(|| m.content.clone())
-                    .flatten()
-            })
-            .unwrap_or_default();
-        Ok(json!({
-            "action": "ran",
-            "id": id,
-            "finished_naturally": res.finished_naturally,
-            "turns": res.total_turns,
-            "output": last_text,
-        })
-        .to_string())
+        self.scheduler
+            .trigger_job(id)
+            .await
+            .map_err(cron_err_to_tool)?;
+        Ok(json!({"action": "triggered", "id": id, "note": WHEN_JOBS_RUN}).to_string())
     }
 }

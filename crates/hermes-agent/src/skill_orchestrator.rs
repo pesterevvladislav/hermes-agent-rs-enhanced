@@ -1,6 +1,6 @@
 //! Skill orchestrator and slash command system.
 //!
-//! Scans `~/.hermes/skills/` for SKILL.md files, builds a `/command` → skill
+//! Scans `<hermes home>/skills/` for SKILL.md files, builds a `/command` → skill
 //! mapping, and provides helpers for invoking skills via slash commands and
 //! preloading skills for session-wide use.
 //!
@@ -124,10 +124,9 @@ impl SkillOrchestrator {
         }
     }
 
-    /// Create an orchestrator using the default `~/.hermes/skills/` directory.
+    /// Create an orchestrator using the default `<hermes home>/skills/` directory.
     pub fn default_dir() -> Self {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        Self::new(home.join(".hermes").join("skills"))
+        Self::new(hermes_config::hermes_home().join("skills"))
     }
 
     /// Scan the skills directory and build the command mapping.
@@ -342,6 +341,149 @@ impl SkillOrchestrator {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Built-in skill
+// ---------------------------------------------------------------------------
+
+/// The built-in `hermes-agent` skill: what hermes-rs is, its commands, files and
+/// Telegram send. One file, compiled into the binary.
+pub const BUILTIN_HERMES_AGENT_SKILL: &str = include_str!("../assets/skills/hermes-agent/SKILL.md");
+
+/// Location of the built-in skill under `<hermes home>/skills/`. The Python
+/// Hermes keeps a skill of the same name there when `HERMES_HOME` points to its
+/// home; such a file is not ours and is never replaced.
+const BUILTIN_HERMES_AGENT_SKILL_PATH: [&str; 3] =
+    ["autonomous-ai-agents", "hermes-agent", "SKILL.md"];
+
+/// Name of the copy of the built-in text that lies next to `SKILL.md`, as hermes-rs wrote
+/// it. A `SKILL.md` that still equals this copy was never edited, so a newer built-in text
+/// may replace it. The leading dot keeps it out of skill listings.
+const BUILTIN_SKILL_ORIG_NAME: &str = ".SKILL.md.orig";
+
+/// What lies at a path that hermes-rs may overwrite.
+enum Slot {
+    Missing,
+    Text(Vec<u8>),
+    /// Not a regular file, or not readable: never touched.
+    Foreign,
+}
+
+/// Read a file, but only after its metadata says it is a regular file: opening a FIFO
+/// for reading blocks the start of the program.
+fn read_slot(path: &Path) -> Slot {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Slot::Missing,
+        Err(e) => {
+            tracing::warn!(
+                "built-in skill left alone, cannot read {}: {e}",
+                path.display()
+            );
+            return Slot::Foreign;
+        }
+    };
+    if !meta.file_type().is_file() {
+        tracing::warn!(
+            "built-in skill left alone, {} is not a regular file",
+            path.display()
+        );
+        return Slot::Foreign;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => Slot::Text(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Slot::Missing,
+        Err(e) => {
+            tracing::warn!(
+                "built-in skill left alone, cannot read {}: {e}",
+                path.display()
+            );
+            Slot::Foreign
+        }
+    }
+}
+
+/// Write `bytes` through a temp file in the same folder and a rename, so a parallel
+/// start never reads half a file.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Make the `.orig` copy equal to the built-in text. An `.orig` that is not a regular
+/// file stays as it is.
+fn refresh_orig(orig_path: &Path) -> std::io::Result<()> {
+    match read_slot(orig_path) {
+        Slot::Text(orig) if orig == BUILTIN_HERMES_AGENT_SKILL.as_bytes() => Ok(()),
+        Slot::Foreign => Ok(()),
+        Slot::Missing | Slot::Text(_) => {
+            write_atomically(orig_path, BUILTIN_HERMES_AGENT_SKILL.as_bytes())
+        }
+    }
+}
+
+/// Write the built-in skills into `<hermes_home>/skills/`. Next to `SKILL.md` lies
+/// `.SKILL.md.orig`, the built-in text as hermes-rs wrote it:
+/// - `SKILL.md` missing: write it, then the `.orig` file.
+/// - `SKILL.md` equals the built-in text: write the `.orig` file when it is missing or
+///   different.
+/// - `SKILL.md` equals the `.orig` file (nobody edited it): replace it, then the `.orig`
+///   file.
+/// - Anything else is somebody's own text and stays byte for byte, as does a path that is
+///   not a regular file or cannot be read.
+///
+/// Returns `true` when `SKILL.md` was written.
+pub fn ensure_builtin_skills(hermes_home: &Path) -> std::io::Result<bool> {
+    let path = BUILTIN_HERMES_AGENT_SKILL_PATH
+        .iter()
+        .fold(hermes_home.join("skills"), |path, part| path.join(part));
+    let orig_path = path.with_file_name(BUILTIN_SKILL_ORIG_NAME);
+    let built_in = BUILTIN_HERMES_AGENT_SKILL.as_bytes();
+    match read_slot(&path) {
+        Slot::Foreign => Ok(false),
+        Slot::Missing => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_atomically(&path, built_in)?;
+            refresh_orig(&orig_path)?;
+            Ok(true)
+        }
+        Slot::Text(existing) if existing == built_in => {
+            refresh_orig(&orig_path)?;
+            Ok(false)
+        }
+        Slot::Text(existing) => match read_slot(&orig_path) {
+            Slot::Text(orig) if orig == existing => {
+                write_atomically(&path, built_in)?;
+                refresh_orig(&orig_path)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +611,365 @@ mod tests {
         assert_eq!(missing, vec!["nonexistent"]);
         assert!(prompt.contains("Write clean code."));
         assert!(prompt.contains("preloaded"));
+    }
+
+    #[test]
+    fn test_default_dir_uses_hermes_home_env() {
+        // The skill index must follow HERMES_HOME (hermes-rs home), not ~/.hermes.
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join("skills").join("demo-home-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-home-skill\ndescription: Lives in the hermes-rs home\n---\nBody.",
+        )
+        .unwrap();
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(tmp.path());
+
+        let mut orch = SkillOrchestrator::default_dir();
+        let commands = orch.scan_skill_commands();
+
+        assert!(commands.contains_key("/demo-home-skill"));
+    }
+
+    fn builtin_skill_path(home: &Path) -> PathBuf {
+        home.join("skills")
+            .join("autonomous-ai-agents")
+            .join("hermes-agent")
+            .join("SKILL.md")
+    }
+
+    /// The copy of the built-in text that sits next to `SKILL.md`.
+    fn orig_path(home: &Path) -> PathBuf {
+        builtin_skill_path(home).with_file_name(".SKILL.md.orig")
+    }
+
+    /// One frontmatter key of a SKILL.md, as text.
+    fn frontmatter_text(content: &str, key: &str) -> Option<String> {
+        let (frontmatter, _) = hermes_tools::tools::skill_utils::parse_frontmatter(content);
+        let value = frontmatter.get(key)?;
+        Some(
+            value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string),
+        )
+    }
+
+    fn skill_version(content: &str) -> Option<String> {
+        frontmatter_text(content, "version")
+    }
+
+    #[test]
+    fn test_builtin_skill_frontmatter_names_hermes_agent_and_has_version() {
+        let (frontmatter, body) = parse_frontmatter(BUILTIN_HERMES_AGENT_SKILL);
+        assert_eq!(frontmatter.name.as_deref(), Some("hermes-agent"));
+        assert!(frontmatter
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("hermes-rs")));
+        assert!(skill_version(BUILTIN_HERMES_AGENT_SKILL).is_some());
+        assert!(body.contains("hermes-rs send --to telegram:"));
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_writes_missing_skill() {
+        let home = tempfile::tempdir().unwrap();
+
+        assert!(ensure_builtin_skills(home.path()).unwrap());
+
+        let written = fs::read_to_string(builtin_skill_path(home.path())).unwrap();
+        assert_eq!(written, BUILTIN_HERMES_AGENT_SKILL);
+        // A second start with the same version writes nothing.
+        assert!(!ensure_builtin_skills(home.path()).unwrap());
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_replaces_untouched_older_copy_and_keeps_references() {
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        let skill_dir = path.parent().unwrap();
+        fs::create_dir_all(skill_dir.join("references")).unwrap();
+        // The older text, exactly as an earlier start wrote it next to its `.orig` copy.
+        let older = "---\nname: hermes-agent\ndescription: Old hermes-rs copy\nversion: 3.3.0\nauthor: hermes-rs\n---\nOld text.";
+        fs::write(&path, older).unwrap();
+        fs::write(orig_path(home.path()), older).unwrap();
+        fs::write(skill_dir.join("references").join("cli.md"), "ref").unwrap();
+
+        assert!(ensure_builtin_skills(home.path()).unwrap());
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            BUILTIN_HERMES_AGENT_SKILL
+        );
+        assert_eq!(
+            fs::read_to_string(orig_path(home.path())).unwrap(),
+            BUILTIN_HERMES_AGENT_SKILL
+        );
+        assert_eq!(
+            fs::read_to_string(skill_dir.join("references").join("cli.md")).unwrap(),
+            "ref"
+        );
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_keeps_file_with_same_version() {
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        let version = skill_version(BUILTIN_HERMES_AGENT_SKILL).unwrap();
+        let edited = format!(
+            "---\nname: hermes-agent\nversion: {version}\nauthor: hermes-rs\n---\nEdited by the user."
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &edited).unwrap();
+
+        assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    /// Terminals of the Python Hermes export `HERMES_HOME=~/.hermes`, so a
+    /// hermes-rs started there sees the Python skill of the same name.
+    #[test]
+    fn test_ensure_builtin_skills_keeps_foreign_file_with_other_version() {
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        let foreign =
+            b"---\nname: hermes-agent\ndescription: Python copy\nversion: 3.3.0\n---\nPython text.";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, foreign).unwrap();
+
+        assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_keeps_file_of_another_author() {
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        let foreign = b"---\nname: hermes-agent\nversion: 3.3.0\nauthor: Nous Research\n---\nText.";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, foreign).unwrap();
+
+        assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_keeps_file_without_frontmatter() {
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"Just notes of the user.").unwrap();
+
+        assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+        assert_eq!(fs::read(&path).unwrap(), b"Just notes of the user.");
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_keeps_file_that_is_not_utf8() {
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        // Valid hermes-rs frontmatter followed by a byte that is not UTF-8.
+        let mut bytes =
+            b"---\nname: hermes-agent\nversion: 3.3.0\nauthor: hermes-rs\n---\n".to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_keeps_unreadable_path() {
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        // A directory where the file should be: reading fails, but it is not NotFound.
+        fs::create_dir_all(&path).unwrap();
+
+        assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_writes_orig_copy_and_leaves_no_temp_file() {
+        let home = tempfile::tempdir().unwrap();
+
+        assert!(ensure_builtin_skills(home.path()).unwrap());
+
+        assert_eq!(
+            fs::read_to_string(orig_path(home.path())).unwrap(),
+            BUILTIN_HERMES_AGENT_SKILL
+        );
+        let mut names: Vec<String> =
+            fs::read_dir(builtin_skill_path(home.path()).parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        names.sort();
+        assert_eq!(names, [".SKILL.md.orig", "SKILL.md"]);
+    }
+
+    /// A file of hermes-rs with another version is the user's own once it differs from
+    /// the `.orig` copy, or when there is no `.orig` copy at all.
+    #[test]
+    fn test_ensure_builtin_skills_keeps_user_edit_whatever_author_and_version() {
+        for version in ["version: 4.0.1\n", "version: 4.2.0\n", ""] {
+            for orig in [
+                None,
+                Some("---\nname: hermes-agent\nauthor: hermes-rs\n---\nOlder."),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let path = builtin_skill_path(home.path());
+                let edited = format!(
+                    "---\nname: hermes-agent\n{version}author: hermes-rs\n---\nEdited by the user."
+                );
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, &edited).unwrap();
+                if let Some(orig) = orig {
+                    fs::write(orig_path(home.path()), orig).unwrap();
+                }
+
+                assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+                assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+                assert_eq!(
+                    fs::read_to_string(orig_path(home.path())).ok().as_deref(),
+                    orig
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ensure_builtin_skills_restores_missing_or_stale_orig_of_current_skill() {
+        for stale in [None, Some("stale text")] {
+            let home = tempfile::tempdir().unwrap();
+            let path = builtin_skill_path(home.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, BUILTIN_HERMES_AGENT_SKILL).unwrap();
+            if let Some(stale) = stale {
+                fs::write(orig_path(home.path()), stale).unwrap();
+            }
+
+            assert!(!ensure_builtin_skills(home.path()).unwrap());
+
+            assert_eq!(
+                fs::read_to_string(orig_path(home.path())).unwrap(),
+                BUILTIN_HERMES_AGENT_SKILL
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                BUILTIN_HERMES_AGENT_SKILL
+            );
+        }
+    }
+
+    /// Run `ensure_builtin_skills` on a thread: a read of a FIFO would block it forever.
+    #[cfg(unix)]
+    fn ensure_within_seconds(home: &Path) -> Option<std::io::Result<bool>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let home = home.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(ensure_builtin_skills(&home));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_builtin_skills_leaves_a_fifo_skill_alone() {
+        use std::os::unix::fs::FileTypeExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        make_fifo(&path);
+
+        let result = ensure_within_seconds(home.path()).expect("start blocked on a FIFO");
+
+        assert!(!result.unwrap());
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_builtin_skills_leaves_a_fifo_orig_alone() {
+        use std::os::unix::fs::FileTypeExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = builtin_skill_path(home.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "Edited by the user.").unwrap();
+        make_fifo(&orig_path(home.path()));
+
+        let result = ensure_within_seconds(home.path()).expect("start blocked on a FIFO");
+
+        assert!(!result.unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Edited by the user.");
+        assert!(fs::symlink_metadata(orig_path(home.path()))
+            .unwrap()
+            .file_type()
+            .is_fifo());
+    }
+
+    #[tokio::test]
+    async fn test_orig_copy_is_not_listed_as_a_skill() {
+        use hermes_skills::{FileSkillStore, SkillStore};
+
+        let home = tempfile::tempdir().unwrap();
+        ensure_builtin_skills(home.path()).unwrap();
+        let skills = home.path().join("skills");
+
+        let metas = FileSkillStore::new(skills.clone()).list().await.unwrap();
+        assert_eq!(metas.len(), 1, "{metas:?}");
+        assert_eq!(metas[0].name, "hermes-agent");
+
+        let mut orch = SkillOrchestrator::new(&skills);
+        assert_eq!(orch.scan_skill_commands().len(), 1);
+
+        let category_dir = skills.join("autonomous-ai-agents");
+        let found = hermes_tools::tools::skill_utils::discover_skills(&[category_dir]);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].content.is_empty());
+    }
+
+    #[test]
+    fn test_builtin_skill_is_indexed_by_the_orchestrator() {
+        let home = tempfile::tempdir().unwrap();
+        ensure_builtin_skills(home.path()).unwrap();
+
+        let mut orch = SkillOrchestrator::new(home.path().join("skills"));
+        let commands = orch.scan_skill_commands();
+
+        let info = commands.get("/hermes-agent").expect("indexed");
+        assert_eq!(info.name, "hermes-agent");
+        assert!(info.description.contains("hermes-rs"));
+    }
+
+    #[tokio::test]
+    async fn test_builtin_skill_is_found_by_skill_store() {
+        use hermes_skills::{FileSkillStore, SkillStore};
+
+        let home = tempfile::tempdir().unwrap();
+        ensure_builtin_skills(home.path()).unwrap();
+
+        let store = FileSkillStore::new(home.path().join("skills"));
+        let skill = store.load("hermes-agent").await.unwrap().expect("found");
+
+        assert_eq!(skill.name, "hermes-agent");
+        assert!(skill.content.contains("hermes-rs send"));
     }
 }

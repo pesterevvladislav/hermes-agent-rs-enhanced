@@ -23,6 +23,7 @@
 //!     action: allow
 //! ```
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
@@ -531,6 +532,115 @@ impl Default for TirithSecurity {
 // ---------------------------------------------------------------------------
 
 /// Tool handler for URL safety checks. Uses the `WebsitePolicy` engine.
+/// Refuse a URL that a fetch tool must not open: a scheme other than http(s),
+/// a cloud metadata host, or a host that resolves to a non-public address.
+/// `HERMES_ALLOW_PRIVATE_URLS=true`, or `allow_private_urls` in `security` or
+/// `browser` of config.yaml, opens private addresses, never metadata.
+pub async fn check_fetch_url(url: &url::Url) -> Result<(), String> {
+    resolve_fetch_url(url).await.map(|_| ())
+}
+
+/// [`check_fetch_url`] that also gives the checked addresses of a host name. Connect
+/// only to them: a second DNS answer may differ (rebinding). Empty for an IP
+/// literal and for a name that only the proxy resolves.
+pub(crate) async fn resolve_fetch_url(url: &url::Url) -> Result<Vec<SocketAddr>, String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("only http and https URLs can be fetched".into());
+    }
+    let env_is_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    let (host, addresses): (String, Vec<IpAddr>) = match url.host() {
+        Some(url::Host::Ipv4(ip)) => (ip.to_string(), vec![ip.into()]),
+        Some(url::Host::Ipv6(ip)) => (ip.to_string(), vec![ip.into()]),
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            if matches!(name.as_str(), "metadata.google.internal" | "metadata.goog") {
+                return Err(format!("{name} is a private or internal address"));
+            }
+            let found = tokio::net::lookup_host((name.as_str(), 0))
+                .await
+                .map(|found| found.map(|a| a.ip()).collect::<Vec<_>>());
+            match found {
+                Ok(found) => (name, found),
+                // A proxy resolves names itself.
+                Err(_)
+                    if ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]
+                        .iter()
+                        .any(|p| env_is_set(p) || env_is_set(&p.to_ascii_lowercase())) =>
+                {
+                    return Ok(Vec::new())
+                }
+                Err(e) => return Err(format!("cannot resolve {name}: {e}")),
+            }
+        }
+        None => return Err("the URL has no host".into()),
+    };
+    let allow_private = match std::env::var("HERMES_ALLOW_PRIVATE_URLS") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+        Err(_) => ["security", "browser"]
+            .iter()
+            .any(|s| crate::net::config_flag(s, "allow_private_urls") == Some(true)),
+    };
+    let refused = addresses
+        .iter()
+        .map(|ip| ip.to_canonical())
+        .any(|ip| is_metadata_ip(ip) || (!allow_private && !is_public_ip(ip)));
+    if refused {
+        return Err(format!("{host} is a private or internal address"));
+    }
+    if !matches!(url.host(), Some(url::Host::Domain(_))) {
+        return Ok(Vec::new());
+    }
+    Ok(addresses
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, 0))
+        .collect())
+}
+
+/// Link-local (169.254.169.254 and friends) and the other cloud metadata hosts.
+fn is_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.octets() == [100, 100, 100, 200],
+        IpAddr::V6(v6) => v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254],
+    }
+}
+
+/// Not loopback, private, link-local, carrier NAT, multicast or reserved.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // NAT64 carries an IPv4 address in the last 32 bits.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [a, b] = s[6].to_be_bytes();
+                let [c, d] = s[7].to_be_bytes();
+                return is_public_ip(IpAddr::V4([a, b, c, d].into()));
+            }
+            // `::`, `::1` and IPv4-compatible addresses have six zero segments.
+            !(s[..6] == [0; 6]
+                || v6.is_multicast()
+                || s[0] & 0xfe00 == 0xfc00
+                || s[0] & 0xffc0 == 0xfe80
+                || s[0] & 0xffc0 == 0xfec0
+                || s[..4] == [0x100, 0, 0, 0]
+                || (s[0] == 0x2001 && s[1] == 0xdb8)
+                || s[0] == 0x2002)
+        }
+    }
+}
+
 pub struct UrlSafetyHandler {
     policy: Arc<WebsitePolicy>,
 }
@@ -541,22 +651,26 @@ impl UrlSafetyHandler {
     }
 }
 
-impl Default for UrlSafetyHandler {
-    fn default() -> Self {
-        // Try to load from default path
+impl WebsitePolicy {
+    /// The rules of `~/.hermes/website_policy.yaml`, else the built-in ones.
+    pub fn from_user_file() -> Self {
         let policy_path = dirs_home()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".hermes")
             .join("website_policy.yaml");
 
-        let policy = if policy_path.exists() {
-            WebsitePolicy::from_file(policy_path)
+        if policy_path.exists() {
+            Self::from_file(policy_path)
         } else {
-            WebsitePolicy::new()
-        };
+            Self::new()
+        }
+    }
+}
 
+impl Default for UrlSafetyHandler {
+    fn default() -> Self {
         Self {
-            policy: Arc::new(policy),
+            policy: Arc::new(WebsitePolicy::from_user_file()),
         }
     }
 }
@@ -613,6 +727,30 @@ fn dirs_home() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fetch_urls_to_internal_addresses_are_refused() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://localhost:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.1.2.3/",
+            "http://192.168.0.1/",
+            "http://100.100.100.200/",
+            "http://[::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[fd00:ec2::254]/",
+            "http://metadata.google.internal./",
+            "file:///etc/passwd",
+        ] {
+            let parsed = url::Url::parse(url).unwrap();
+            assert!(check_fetch_url(&parsed).await.is_err(), "{url}");
+        }
+        for url in ["https://93.184.216.34/", "http://[2606:4700::1111]/"] {
+            let parsed = url::Url::parse(url).unwrap();
+            assert_eq!(check_fetch_url(&parsed).await, Ok(()), "{url}");
+        }
+    }
 
     // -- Domain glob matching ------------------------------------------------
 

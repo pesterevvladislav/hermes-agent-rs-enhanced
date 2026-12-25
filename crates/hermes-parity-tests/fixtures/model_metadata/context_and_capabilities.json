@@ -31,7 +31,7 @@
       "id": "deepseek_context",
       "op": "get_model_context_length",
       "input": { "model": "deepseek-chat" },
-      "expected": 128000
+      "expected": 1000000
     },
     {
       "id": "unknown_model_fallback",

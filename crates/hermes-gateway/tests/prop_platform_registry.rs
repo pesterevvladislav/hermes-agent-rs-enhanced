@@ -43,6 +43,9 @@ proptest! {
         enable_webhook in any::<bool>(),
         enable_telegram in any::<bool>(),
     ) {
+        // The lock file of the bot must not land in the real state folder.
+        let state = tempfile::tempdir().expect("state folder");
+        std::env::set_var("XDG_STATE_HOME", state.path());
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let actual = rt.block_on(async {
             let gateway = make_gateway();

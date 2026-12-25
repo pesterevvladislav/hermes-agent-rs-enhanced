@@ -66,11 +66,12 @@ impl FileSkillStore {
         Self { skills_dir }
     }
 
-    /// Return the default skills directory: `~/.hermes/skills/`.
+    /// Return the default skills directory: `<hermes home>/skills/`.
+    ///
+    /// The home comes from `hermes_config::hermes_home()` (`$HERMES_HOME`, else
+    /// `~/.hermes`), so the hermes-rs launcher's own home is honoured.
     pub fn default_dir() -> PathBuf {
-        directories::ProjectDirs::from("com", "hermes", "hermes")
-            .map(|dirs| dirs.data_dir().join("skills"))
-            .unwrap_or_else(|| PathBuf::from(".hermes/skills"))
+        hermes_config::hermes_home().join("skills")
     }
 
     /// Compute the directory path for a given skill name and optional category.
@@ -397,5 +398,64 @@ mod tests {
         let store = FileSkillStore::new(dir.path().to_path_buf());
         let result = store.load("nope").await.unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_default_dir_uses_hermes_home_env() {
+        // skill_view reads default_dir(): it must be the hermes-rs home, not the
+        // platform data dir or ~/.hermes.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("HERMES_HOME");
+
+        let home = tempdir().unwrap();
+        let skill_dir = home.path().join("skills").join("demo-home-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-home-skill\ndescription: Lives in the hermes-rs home\n---\n# Demo\nBody.",
+        )
+        .unwrap();
+        std::env::set_var("HERMES_HOME", home.path());
+
+        let resolved = FileSkillStore::default_dir();
+        let loaded = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(FileSkillStore::new(resolved.clone()).load("demo-home-skill"));
+
+        match previous {
+            Some(value) => std::env::set_var("HERMES_HOME", value),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
+        assert_eq!(resolved, home.path().join("skills"));
+        assert!(loaded.unwrap().is_some());
+    }
+
+    /// Guard: the reference loses a skill folder that is a symlink.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_skill_folder_is_listed() {
+        let root = tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere/linked");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("SKILL.md"),
+            "---\nname: linked\ndescription: Behind a link\n---\nBody.",
+        )
+        .unwrap();
+        let skills = root.path().join("skills");
+        std::fs::create_dir(&skills).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, skills.join("linked")).unwrap();
+
+        let listed = FileSkillStore::new(skills).list().await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|meta| meta.name.as_str())
+                .collect::<Vec<_>>(),
+            ["linked"]
+        );
     }
 }

@@ -4,7 +4,7 @@ use chrono::Utc;
 use hermes_core::{AgentResult, MessageRole};
 use serde::Serialize;
 
-use crate::job::CronJob;
+use crate::job::{CronJob, DeliverConfig};
 
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -33,6 +33,12 @@ pub struct CronCompletionEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assistant_snippet: Option<String>,
     pub finished_at: String,
+    /// The chat that gets the result; not part of the webhook payload.
+    #[serde(skip)]
+    pub deliver: Option<DeliverConfig>,
+    /// The whole answer of the run, for the delivery to the chat.
+    #[serde(skip)]
+    pub output: Option<String>,
 }
 
 impl CronCompletionEvent {
@@ -43,19 +49,26 @@ impl CronCompletionEvent {
         outcome: Result<&AgentResult, String>,
     ) -> Self {
         let finished_at = Utc::now().to_rfc3339();
-        let (ok, error, total_turns, assistant_snippet) = match outcome {
+        let (ok, error, total_turns, output) = match outcome {
             Ok(r) => {
-                let snippet = r.messages.iter().rev().find_map(|m| {
+                let output = r.messages.iter().rev().find_map(|m| {
                     if m.role == MessageRole::Assistant {
-                        m.content.as_ref().map(|c| truncate_chars(c, 2000))
+                        m.content.clone()
                     } else {
                         None
                     }
                 });
-                (true, None, Some(r.total_turns), snippet)
+                // A run that ended on an error is not ok, whatever it wrote before.
+                (
+                    r.error.is_none(),
+                    r.error.clone(),
+                    Some(r.total_turns),
+                    output,
+                )
             }
             Err(msg) => (false, Some(msg), None, None),
         };
+        let assistant_snippet = output.as_deref().map(|c| truncate_chars(c, 2000));
         Self {
             event: "cron_job_finished",
             trigger,
@@ -68,6 +81,8 @@ impl CronCompletionEvent {
             total_turns,
             assistant_snippet,
             finished_at,
+            deliver: job.deliver.clone(),
+            output,
         }
     }
 }

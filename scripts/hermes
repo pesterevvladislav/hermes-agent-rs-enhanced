@@ -2,7 +2,24 @@
 # 优先直接跑已编译的 CLI，避免每次 `cargo run` 与 rust-analyzer 抢 target 锁。
 # 需要强制走 cargo 时：HERMES_USE_CARGO=1 scripts/hermes …
 set -eu
-ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+SCRIPT="$(readlink -f -- "$0")"
+ROOT="$(CDPATH= cd -- "$(dirname "$SCRIPT")/.." && pwd)"
+DEFAULT_HOME="$HOME/.hermes-rs"
+case "${0##*/}" in
+  hermes-rs-codex) DEFAULT_HOME="$DEFAULT_HOME/profiles/master-codex" ;;
+  hermes-rs-opencode) DEFAULT_HOME="$DEFAULT_HOME/profiles/master-opencode" ;;
+esac
+export HERMES_HOME="${HERMES_HOME:-$DEFAULT_HOME}"
+# config.yaml can send model requests through a billion-context proxy on port 8787.
+# Start the proxy when nothing answers there. It keeps running after this program ends.
+BILI=http://127.0.0.1:8787
+# Profiles too: `-p` and delegate_task take their configuration.
+if grep -qs "$BILI/bili/" "$HERMES_HOME/config.yaml" "$HERMES_HOME"/profiles/*/config.yaml &&
+  ! curl -sf -m 2 -o /dev/null "$BILI/__bili/health"; then
+  BILI_STRICT_PORT=1 setsid -f bili start --port 8787 </dev/null >/dev/null 2>&1
+  curl -sf -o /dev/null --retry 15 --retry-delay 1 --retry-connrefused "$BILI/__bili/health" ||
+    echo "billion-context did not start on port 8787, see ~/.local/state/billion-context/bili.log" >&2
+fi
 BIN="$ROOT/target/debug/hermes"
 if [ "${HERMES_USE_CARGO:-}" != 1 ] && [ -x "$BIN" ]; then
   exec "$BIN" "$@"

@@ -23,7 +23,10 @@ pub mod scheduler;
 
 // Re-export primary types
 pub use backend::ScheduledCronjobBackend;
-pub use cli_support::{cron_scheduler_for_data_dir, MinimalCronLlm};
+pub use cli_support::{
+    cron_scheduler_for_config, cron_scheduler_for_data_dir, cron_scheduler_for_data_dir_with_llm,
+    register_cronjob_tool, MinimalCronLlm,
+};
 pub use completion::CronCompletionEvent;
 pub use job::{CronJob, DeliverConfig, DeliverTarget, JobStatus, ModelConfig};
 pub use persistence::{FileJobPersistence, JobPersistence, SqliteJobPersistence};

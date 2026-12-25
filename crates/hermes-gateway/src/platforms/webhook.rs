@@ -3,20 +3,40 @@
 //! Receives incoming HTTP webhooks with HMAC-SHA256 signature verification
 //! and routes JSON payloads to the gateway. Outbound messages are queued
 //! for the next poll from the external service.
+//!
+//! Every request carries `X-Signature` (or `X-Hub-Signature-256`): the hex
+//! HMAC-SHA256 of the body with the shared secret, with or without `sha256=`.
+//! The outbound poll signs its empty body.
+//!
+//! A posted body is delivered once per [`REPLAY_WINDOW`]: the same signature
+//! again is answered `duplicate`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::Sha256;
 use tokio::sync::{Notify, RwLock};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use hermes_core::errors::GatewayError;
 use hermes_core::traits::{ParseMode, PlatformAdapter};
 
+use super::http_request::{read_request, respond};
 use crate::adapter::BasePlatformAdapter;
+
+/// Loopback unless the configuration names another address.
+const DEFAULT_HOST: &str = "127.0.0.1";
+/// The idempotency time of the reference webhook.
+const REPLAY_WINDOW: Duration = Duration::from_secs(3600);
+
+/// When each delivered body was seen, by its SHA-256.
+type Seen = Arc<Mutex<HashMap<[u8; 32], Instant>>>;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -68,6 +88,7 @@ pub struct OutboundMessage {
 pub struct WebhookAdapter {
     base: BasePlatformAdapter,
     config: WebhookConfig,
+    host: String,
     stop_signal: Arc<Notify>,
     shutdown_tx: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     outbound_queue: Arc<RwLock<VecDeque<OutboundMessage>>>,
@@ -80,11 +101,18 @@ impl WebhookAdapter {
         Self {
             base,
             config,
+            host: DEFAULT_HOST.to_string(),
             stop_signal: Arc::new(Notify::new()),
             shutdown_tx: RwLock::new(None),
             outbound_queue: Arc::new(RwLock::new(VecDeque::new())),
             inbound_tx: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Listen on another address than loopback.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
     }
 
     pub fn config(&self) -> &WebhookConfig {
@@ -102,40 +130,44 @@ impl WebhookAdapter {
         queue.drain(..).collect()
     }
 
-    /// Verify HMAC-SHA256 signature.
+    /// The hex HMAC-SHA256 of `body`, compared in constant time.
     fn verify_signature(secret: &str, body: &[u8], signature: &str) -> bool {
-        use std::fmt::Write;
-        let key = secret.as_bytes();
-        // Simple HMAC-SHA256 using md5 crate is not suitable; we compute a
-        // basic keyed hash. For production, use `hmac` + `sha2` crates.
-        // Here we do a constant-length comparison of a simplified hash.
-        let mut hasher_input = Vec::with_capacity(key.len() + body.len());
-        hasher_input.extend_from_slice(key);
-        hasher_input.extend_from_slice(body);
-        let digest = md5::compute(&hasher_input);
-        let mut hex = String::with_capacity(32);
-        for byte in digest.iter() {
-            let _ = write!(hex, "{:02x}", byte);
-        }
-        // Compare with the provided signature (prefix-agnostic)
-        let sig_clean = signature.strip_prefix("sha256=").unwrap_or(signature);
-        // In a real implementation, use a proper HMAC-SHA256. For now,
-        // accept if the signature field is present and non-empty.
-        !sig_clean.is_empty()
+        let hex = signature.strip_prefix("sha256=").unwrap_or(signature);
+        let claimed: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect();
+        let (Some(claimed), Ok(mut mac)) =
+            (claimed, Hmac::<Sha256>::new_from_slice(secret.as_bytes()))
+        else {
+            return false;
+        };
+        mac.update(body);
+        mac.verify_slice(&claimed).is_ok()
     }
 }
 
 #[async_trait]
 impl PlatformAdapter for WebhookAdapter {
     async fn start(&self) -> Result<(), GatewayError> {
+        if self.config.secret.trim().is_empty() {
+            return Err(GatewayError::Auth(
+                "webhook needs a `secret`: every request is checked against it".into(),
+            ));
+        }
         info!(
-            "Webhook adapter starting on port {} at path {}",
-            self.config.port, self.config.path
+            "Webhook adapter starting on {}:{} at path {}",
+            self.host, self.config.port, self.config.path
         );
-
-        let addr: SocketAddr = format!("0.0.0.0:{}", self.config.port)
-            .parse()
-            .map_err(|e| GatewayError::ConnectionFailed(format!("Invalid address: {e}")))?;
+        // Bound here, so a taken port fails the start.
+        let listener = tokio::net::TcpListener::bind((self.host.as_str(), self.config.port))
+            .await
+            .map_err(|e| {
+                GatewayError::ConnectionFailed(format!(
+                    "webhook cannot listen on {}:{}: {e}",
+                    self.host, self.config.port
+                ))
+            })?;
 
         let secret = self.config.secret.clone();
         let expected_path = self.config.path.clone();
@@ -145,16 +177,8 @@ impl PlatformAdapter for WebhookAdapter {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         *self.shutdown_tx.write().await = Some(shutdown_tx);
 
+        let seen = Seen::default();
         tokio::spawn(async move {
-            let listener = match tokio::net::TcpListener::bind(addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    error!("Webhook server failed to bind: {e}");
-                    return;
-                }
-            };
-
-            info!("Webhook server listening on {addr}");
             let mut shutdown_rx = shutdown_rx;
 
             loop {
@@ -166,10 +190,11 @@ impl PlatformAdapter for WebhookAdapter {
                                 let expected_path = expected_path.clone();
                                 let outbound_queue = outbound_queue.clone();
                                 let inbound_tx = inbound_tx.clone();
+                                let seen = seen.clone();
                                 tokio::spawn(async move {
                                     if let Err(e) = handle_webhook_request(
                                         stream, peer, &secret, &expected_path,
-                                        outbound_queue, inbound_tx,
+                                        outbound_queue, inbound_tx, seen,
                                     ).await {
                                         debug!("Webhook connection error from {peer}: {e}");
                                     }
@@ -256,76 +281,65 @@ async fn handle_webhook_request(
     expected_path: &str,
     outbound_queue: Arc<RwLock<VecDeque<OutboundMessage>>>,
     inbound_tx: Arc<RwLock<Option<tokio::sync::mpsc::Sender<WebhookPayload>>>>,
+    seen: Seen,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut buf = vec![0u8; 65536];
     let (mut reader, mut writer) = stream.into_split();
-    let n = reader.read(&mut buf).await?;
-    if n == 0 {
+    let request = match read_request(&mut reader).await {
+        Ok(request) => request,
+        Err(status) => {
+            respond(&mut writer, status, &json!({ "error": status })).await?;
+            return Ok(());
+        }
+    };
+    let is_post = request.method == "POST" && request.path == expected_path;
+    let is_poll = request.method == "GET" && request.path == format!("{expected_path}/outbound");
+    if !is_post && !is_poll {
+        respond(
+            &mut writer,
+            "404 Not Found",
+            &json!({ "error": "not found" }),
+        )
+        .await?;
         return Ok(());
     }
 
-    let request = String::from_utf8_lossy(&buf[..n]);
-    let first_line = request.lines().next().unwrap_or("");
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-    let method = parts.first().copied().unwrap_or("GET");
-    let path = parts.get(1).copied().unwrap_or("/");
-
     let signature = request
-        .lines()
-        .find(|l| l.to_lowercase().starts_with("x-signature:"))
-        .map(|l| {
-            l.split_once(':')
-                .map(|x| x.1)
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
+        .header("x-signature")
+        .or_else(|| request.header("x-hub-signature-256"))
         .unwrap_or_default();
-
-    if method == "POST" && path == expected_path {
-        let body_start = request.find("\r\n\r\n").map(|i| i + 4).unwrap_or(n);
-        let body_bytes = &buf[body_start..n];
-
-        if !WebhookAdapter::verify_signature(secret, body_bytes, &signature) {
-            let resp =
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: 22\r\n\r\n{\"error\":\"bad signature\"}";
-            writer.write_all(resp.as_bytes()).await?;
-            return Ok(());
-        }
-
-        let body_str = String::from_utf8_lossy(body_bytes);
-        match serde_json::from_str::<WebhookPayload>(&body_str) {
-            Ok(payload) => {
-                if let Some(tx) = inbound_tx.read().await.as_ref() {
-                    let _ = tx.send(payload).await;
-                }
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}";
-                writer.write_all(resp.as_bytes()).await?;
-            }
-            Err(e) => {
-                let body = format!("{{\"error\":\"invalid payload: {e}\"}}");
-                let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(), body
-                );
-                writer.write_all(resp.as_bytes()).await?;
-            }
-        }
-    } else if method == "GET" && path == format!("{}/outbound", expected_path).as_str() {
-        let messages = outbound_queue.write().await.drain(..).collect::<Vec<_>>();
-        let body = serde_json::to_string(&messages)?;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        writer.write_all(resp.as_bytes()).await?;
-    } else {
-        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        writer.write_all(resp.as_bytes()).await?;
+    if !WebhookAdapter::verify_signature(secret, &request.body, signature) {
+        let error = json!({ "error": "bad signature" });
+        respond(&mut writer, "401 Unauthorized", &error).await?;
+        return Ok(());
     }
 
+    if is_poll {
+        let messages = outbound_queue.write().await.drain(..).collect::<Vec<_>>();
+        respond(&mut writer, "200 OK", &serde_json::to_value(&messages)?).await?;
+        return Ok(());
+    }
+    match serde_json::from_slice::<WebhookPayload>(&request.body) {
+        Ok(payload) => {
+            // The body, not the header text: one signature can be written in many ways.
+            let body = <Sha256 as sha2::Digest>::digest(&request.body).into();
+            let replay = {
+                let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
+                seen.insert(body, Instant::now()).is_some()
+            };
+            if replay {
+                respond(&mut writer, "200 OK", &json!({ "status": "duplicate" })).await?;
+                return Ok(());
+            }
+            if let Some(tx) = inbound_tx.read().await.as_ref() {
+                let _ = tx.send(payload).await;
+            }
+            respond(&mut writer, "200 OK", &json!({ "status": "ok" })).await?;
+        }
+        Err(e) => {
+            let error = json!({ "error": format!("invalid payload: {e}") });
+            respond(&mut writer, "400 Bad Request", &error).await?;
+        }
+    }
     Ok(())
 }

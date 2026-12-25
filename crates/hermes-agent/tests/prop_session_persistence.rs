@@ -16,8 +16,8 @@ proptest! {
     #[test]
     fn session_persistence_round_trip(messages in prop::collection::vec(arb_message(), 0..20)) {
         let tmp = tempdir().expect("tempdir");
-        let home = tmp.keep();
-        let sp = SessionPersistence::new(&home);
+        let home = tmp.path();
+        let sp = SessionPersistence::new(home);
         let _ = sp.ensure_db();
 
         sp.persist_session("prop-sid", &messages, Some("openai:gpt-4o"), Some("test"), None, None)
@@ -37,8 +37,8 @@ proptest! {
     #[test]
     fn session_count_matches_distinct_ids(ids in prop::collection::hash_set("[a-z0-9]{1,16}", 0..40)) {
         let tmp = tempdir().expect("tempdir");
-        let home = tmp.keep();
-        let sp = SessionPersistence::new(&home);
+        let home = tmp.path();
+        let sp = SessionPersistence::new(home);
         let _ = sp.ensure_db();
 
         for sid in &ids {
@@ -50,15 +50,18 @@ proptest! {
                 tool_call_id: None,
                 reasoning_content: None,
                 cache_control: None,
+                reasoning_signature: None,
+                sent_at: None,
+                finish_reason: None,
             }];
             sp.persist_session(sid, &msg, Some("openai:gpt-4o"), Some("test"), None, None)
                 .expect("persist");
         }
 
         let conn = rusqlite::Connection::open(home.join("sessions.db")).expect("open sqlite");
-        let count: usize = conn
+        let count: i64 = conn
             .query_row("SELECT COUNT(DISTINCT id) FROM sessions", [], |row| row.get(0))
             .expect("count");
-        prop_assert_eq!(count, ids.len());
+        prop_assert_eq!(count as usize, ids.len());
     }
 }

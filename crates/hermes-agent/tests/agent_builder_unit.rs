@@ -1,19 +1,29 @@
 use std::sync::Arc;
 
 use hermes_agent::agent_builder::{
-    bridge_tool_registry, build_agent_config, provider_api_key_from_env,
+    bridge_tool_registry, build_agent_config, parse_model_string, provider_api_key_from_env,
 };
 use hermes_config::GatewayConfig;
 use hermes_environments::LocalBackend;
 use hermes_tools::ToolRegistry;
 
 #[test]
+fn python_custom_model_keeps_provider_and_model_separate() {
+    assert_eq!(
+        parse_model_string("custom:opencode-console:opencode-go/test-model"),
+        ("opencode-console", "opencode-go/test-model"),
+    );
+}
+
+#[test]
 fn build_agent_config_copies_core_fields() {
-    let mut cfg = GatewayConfig::default();
-    cfg.max_turns = 42;
-    cfg.system_prompt = Some("sys".to_string());
-    cfg.personality = Some("coder".to_string());
-    cfg.model = Some("openai:gpt-4o-mini".to_string());
+    let mut cfg = GatewayConfig {
+        max_turns: 42,
+        system_prompt: Some("sys".to_string()),
+        personality: Some("coder".to_string()),
+        model: Some("openai:gpt-4o-mini".to_string()),
+        ..GatewayConfig::default()
+    };
     cfg.smart_model_routing.enabled = true;
     cfg.smart_model_routing.max_simple_chars = 123;
     cfg.smart_model_routing.max_simple_words = 17;
@@ -30,6 +40,84 @@ fn build_agent_config_copies_core_fields() {
     assert_eq!(agent_cfg.memory_nudge_interval, 3);
     assert_eq!(agent_cfg.skill_creation_nudge_interval, 4);
     assert!(!agent_cfg.background_review_enabled);
+}
+
+#[test]
+fn build_agent_config_passes_the_compression_threshold_cap() {
+    let model = "openai:gpt-4o-mini";
+    let mut cfg = GatewayConfig::default();
+    assert_eq!(
+        build_agent_config(&cfg, model, None).compression_threshold_tokens,
+        100_000
+    );
+
+    cfg.session.compression_threshold_tokens = 60_000;
+    assert_eq!(
+        build_agent_config(&cfg, model, None).compression_threshold_tokens,
+        60_000
+    );
+}
+
+#[test]
+fn build_agent_config_takes_the_telegram_home_channel_from_the_platform_block() {
+    let model = "openai:gpt-4o-mini";
+    let mut cfg = GatewayConfig::default();
+    assert_eq!(
+        build_agent_config(&cfg, model, None).telegram_home_channel,
+        None
+    );
+
+    cfg.platforms.insert(
+        "telegram".to_string(),
+        hermes_config::PlatformConfig {
+            home_channel: Some("123456789".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        build_agent_config(&cfg, model, None)
+            .telegram_home_channel
+            .as_deref(),
+        Some("123456789")
+    );
+}
+
+#[test]
+fn build_agent_config_treats_a_blank_home_channel_as_absent() {
+    let model = "openai:gpt-4o-mini";
+    for blank in ["", "   ", "\t", "telegram:", "telegram:  "] {
+        let mut cfg = GatewayConfig::default();
+        cfg.platforms.insert(
+            "telegram".to_string(),
+            hermes_config::PlatformConfig {
+                home_channel: Some(blank.to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            build_agent_config(&cfg, model, None).telegram_home_channel,
+            None,
+            "{blank:?}"
+        );
+    }
+    // The value in the agent config is the bare id, whatever the address was written like.
+    for written in [" 123 ", "telegram:123", " telegram: 123 "] {
+        let mut cfg = GatewayConfig::default();
+        cfg.platforms.insert(
+            "telegram".to_string(),
+            hermes_config::PlatformConfig {
+                home_channel: Some(written.to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            build_agent_config(&cfg, model, None)
+                .telegram_home_channel
+                .as_deref(),
+            Some("123"),
+            "{written:?}"
+        );
+    }
 }
 
 #[test]
@@ -64,5 +152,29 @@ fn bridge_tool_registry_keeps_schema_count() {
         bridged_names.len(),
         defs.len(),
         "bridged registry count should match source definitions"
+    );
+}
+
+#[test]
+fn build_agent_config_sends_clamped_effort() {
+    let cfg = GatewayConfig {
+        reasoning_effort: Some("max".to_string()),
+        ..GatewayConfig::default()
+    };
+    let body = |model: &str| build_agent_config(&cfg, model, None).extra_body;
+    // Manual-thinking model (4.5): no "max", clamped down. Adaptive 5.x keeps "max".
+    assert_eq!(
+        body("anthropic:claude-sonnet-4-5").unwrap()["reasoning_effort"],
+        "xhigh"
+    );
+    assert_eq!(
+        body("anthropic:claude-opus-5-5").unwrap()["reasoning_effort"],
+        "max"
+    );
+    assert_eq!(body("codex:gpt-5.6").unwrap()["reasoning_effort"], "max");
+    assert!(
+        build_agent_config(&GatewayConfig::default(), "anthropic:x", None)
+            .extra_body
+            .is_none()
     );
 }

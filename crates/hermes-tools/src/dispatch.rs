@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use hermes_core::output::truncate_head_tail;
 use hermes_core::{BudgetConfig, ToolCall, ToolResult};
 use tokio::task::JoinSet;
 
@@ -95,19 +96,9 @@ pub async fn dispatch_tools(
     while let Some(res) = join_set.join_next().await {
         match res {
             Ok(dr) => {
-                let mut content = dr.content;
-                // Per-result truncation
-                if content.len() > budget.max_result_size_chars {
-                    let truncated = &content[..budget.max_result_size_chars];
-                    let removed = content.len() - budget.max_result_size_chars;
-                    content = format!(
-                        "{}\n\n[... truncated {} characters ...]",
-                        truncated, removed
-                    );
-                }
                 results.push(ToolResult {
                     tool_call_id: dr.tool_call_id,
-                    content,
+                    content: truncate_head_tail(&dr.content, budget.max_result_size_chars),
                     is_error: dr.is_error,
                 });
             }
@@ -128,14 +119,7 @@ pub async fn dispatch_tools(
         for result in results.iter_mut() {
             let target_len = ((result.content.len() as f64) * ratio) as usize;
             let min_len = target_len.max(200);
-            if result.content.len() > min_len {
-                let removed = result.content.len() - min_len;
-                result.content = format!(
-                    "{}\n\n[... truncated {} characters ...]",
-                    &result.content[..min_len],
-                    removed
-                );
-            }
+            result.content = truncate_head_tail(&result.content, min_len);
         }
     }
 
@@ -162,20 +146,9 @@ pub async fn dispatch_single(
 
     let is_error = result.starts_with(r#"{"error"#);
 
-    let content = if result.len() > max_result_size_chars {
-        let truncated = &result[..max_result_size_chars];
-        let removed = result.len() - max_result_size_chars;
-        format!(
-            "{}\n\n[... truncated {} characters ...]",
-            truncated, removed
-        )
-    } else {
-        result
-    };
-
     ToolResult {
         tool_call_id: call.id,
-        content,
+        content: truncate_head_tail(&result, max_result_size_chars),
         is_error,
     }
 }
@@ -183,6 +156,67 @@ pub async fn dispatch_single(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn long_cyrillic_result_is_cut_between_letters() {
+        struct Long;
+        #[async_trait::async_trait]
+        impl hermes_core::ToolHandler for Long {
+            async fn execute(
+                &self,
+                params: serde_json::Value,
+            ) -> Result<String, hermes_core::ToolError> {
+                Ok(format!(
+                    "{}{}",
+                    params["pad"].as_str().unwrap_or(""),
+                    "я".repeat(600)
+                ))
+            }
+            fn schema(&self) -> hermes_core::ToolSchema {
+                hermes_core::tool_schema("long", "long", hermes_core::JsonSchema::new("object"))
+            }
+        }
+        let registry = Arc::new(ToolRegistry::new());
+        let handler = Arc::new(Long);
+        let schema = hermes_core::ToolHandler::schema(handler.as_ref());
+        registry.register(
+            "long",
+            "test",
+            schema,
+            handler,
+            Arc::new(|| true),
+            vec![],
+            false,
+            "long",
+            "🔊",
+            None,
+        );
+        let call = |id: &str, pad: &str| ToolCall {
+            id: id.to_string(),
+            function: hermes_core::FunctionCall {
+                name: "long".to_string(),
+                arguments: format!(r#"{{"pad":"{pad}"}}"#),
+            },
+        };
+        // Two paddings so that one of them puts the cut inside a letter.
+        for pad in ["", "a"] {
+            let single = dispatch_single(call("1", pad), registry.clone(), 101).await;
+            assert!(single.content.contains("truncated"));
+            let budget = BudgetConfig {
+                max_result_size_chars: 301,
+                max_aggregate_chars: 401,
+            };
+            let results = dispatch_tools(
+                vec![call("1", pad), call("2", pad)],
+                registry.clone(),
+                budget,
+                2,
+            )
+            .await;
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|r| r.content.contains("truncated")));
+        }
+    }
 
     #[test]
     fn test_dispatched_result_conversion() {

@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod client;
+pub mod configured;
 pub mod serve;
 pub mod server;
 pub mod transport;
@@ -90,9 +91,14 @@ impl From<serde_json::Error> for McpError {
 // Re-export primary types
 pub use auth::{BearerTokenAuth, McpAuthProvider, OAuthConfig};
 pub use client::{
-    McpClient, McpManager, McpProbeResult, McpServerConfig, McpServerStatus, PromptArgument,
-    PromptInfo, PromptMessage, PromptResult, ResourceInfo, SamplingConfig,
+    mcp_tool_name, McpClient, McpManager, McpProbeResult, McpServerConfig, McpServerStatus,
+    PromptArgument, PromptInfo, PromptMessage, PromptResult, ResourceInfo, SamplingConfig,
 };
+pub use configured::{
+    configured_servers, register_configured_tools, reload_configured_tools, McpReport,
+};
+/// Server settings as `hermes mcp add` writes them.
+pub use hermes_config::McpServerEntry;
 pub use serve::{
     ApprovalStore as McpApprovalStore, BridgeEvent, EventBridge, HermesMcpServe,
     InMemorySessionStore, PendingApproval, SessionEntry, SessionMessage, SessionStore,

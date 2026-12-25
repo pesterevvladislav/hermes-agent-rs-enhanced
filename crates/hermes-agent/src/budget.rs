@@ -13,8 +13,8 @@ pub fn truncate_result(content: &str, max_chars: usize) -> String {
     if content.len() <= max_chars {
         return content.to_string();
     }
-    let truncated = &content[..max_chars];
-    let removed = content.len() - max_chars;
+    let truncated = &content[..content.floor_char_boundary(max_chars)];
+    let removed = content.len() - truncated.len();
     format!("{truncated}\n\n[... truncated {removed} characters ...]")
 }
 
@@ -71,6 +71,14 @@ mod tests {
         assert!(truncated.len() < 300); // original + suffix
         assert!(truncated.contains("truncated"));
         assert!(truncated.starts_with(&"a".repeat(100)));
+    }
+
+    #[test]
+    fn test_truncate_result_cuts_between_letters() {
+        let content = format!("a{}", "я".repeat(60_000));
+        let truncated = truncate_result(&content, 1000);
+        assert!(truncated.starts_with(&format!("a{}", "я".repeat(499))));
+        assert!(truncated.contains("truncated"));
     }
 
     #[test]

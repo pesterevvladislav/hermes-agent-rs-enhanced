@@ -15,9 +15,11 @@
 //! context management into a fully autonomous loop that runs until the
 //! model finishes naturally or the turn budget is exhausted.
 
+pub mod account_usage;
 pub mod agent_builder;
 pub mod agent_loop;
 pub mod api_bridge;
+pub mod auth;
 pub mod auxiliary_builder;
 pub mod budget;
 pub mod compression;
@@ -33,23 +35,27 @@ pub mod local_agent_service;
 pub mod memory_manager;
 pub mod memory_plugins;
 pub mod oauth;
+pub mod ollama;
 pub mod plugins;
 pub mod provider;
 pub mod providers_extra;
 pub mod python_alignment;
 pub mod rate_limit;
 pub mod reasoning;
+pub mod reasoning_effort;
 pub mod session_persistence;
+pub mod shell_hooks;
 pub mod skill_orchestrator;
 pub mod smart_model_routing;
 pub mod steer;
 pub mod sub_agent_orchestrator;
 pub mod subdirectory_hints;
+pub mod tool_redact;
 
 // Re-export primary agent types
 pub use agent_loop::{
     AgentCallbacks, AgentConfig, AgentLoop, ApiMode, CheapModelRouteConfig, ErrorClass,
-    RetryConfig, SmartModelRoutingConfig, TurnMetrics,
+    RequestTiming, RetryConfig, SmartModelRoutingConfig, ToolDone, TurnMetrics,
 };
 
 // Re-export context management
@@ -111,8 +117,8 @@ pub use python_alignment::{
 
 // Re-export sub-agent orchestrator
 pub use sub_agent_orchestrator::{
-    SubAgentLineage, SubAgentOrchestrator, SubAgentOrchestratorConfig, SubAgentRequest,
-    SubAgentStatus,
+    ChildRegistry, FinishedChild, FinishedHandler, SubAgentLineage, SubAgentOrchestrator,
+    SubAgentOrchestratorConfig, SubAgentRequest, SubAgentStatus,
 };
 
 // Re-export honcho provider
