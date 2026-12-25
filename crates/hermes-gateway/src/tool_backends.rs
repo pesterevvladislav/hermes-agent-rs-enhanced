@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::timeout;
 
-use hermes_core::ToolError;
+use hermes_core::{GatewayError, ToolError};
 use hermes_tools::tools::clarify::ClarifyBackend;
 use hermes_tools::tools::messaging::MessagingBackend;
 
@@ -51,11 +51,63 @@ impl MessagingBackend for GatewayMessagingBackend {
         self.gateway
             .send_message(platform, recipient, message, None)
             .await
+            .map_err(|e| {
+                let text = format!("gateway send failed: {e}");
+                match e {
+                    // Only the Telegram adapter uses this error for "the chat may have the
+                    // message": the tool does not send it again.
+                    GatewayError::ConnectionFailed(_) if platform == "telegram" => {
+                        ToolError::Timeout(text)
+                    }
+                    _ => ToolError::ExecutionFailed(text),
+                }
+            })?;
+        Ok(json!({
+            "type": "messaging_result",
+            "platform": platform,
+            "recipient": recipient,
+            "status": "sent",
+        })
+        .to_string())
+    }
+
+    async fn send_file(
+        &self,
+        platform: &str,
+        recipient: &str,
+        file_path: &str,
+        caption: Option<&str>,
+    ) -> Result<String, ToolError> {
+        self.gateway
+            .send_file(platform, recipient, file_path, caption)
+            .await
             .map_err(|e| ToolError::ExecutionFailed(format!("gateway send failed: {}", e)))?;
         Ok(json!({
             "type": "messaging_result",
             "platform": platform,
             "recipient": recipient,
+            "file": file_path,
+            "status": "sent",
+        })
+        .to_string())
+    }
+
+    async fn send_files(
+        &self,
+        platform: &str,
+        recipient: &str,
+        file_paths: &[String],
+        caption: Option<&str>,
+    ) -> Result<String, ToolError> {
+        self.gateway
+            .send_files(platform, recipient, file_paths, caption)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("gateway send failed: {}", e)))?;
+        Ok(json!({
+            "type": "messaging_result",
+            "platform": platform,
+            "recipient": recipient,
+            "files": file_paths,
             "status": "sent",
         })
         .to_string())

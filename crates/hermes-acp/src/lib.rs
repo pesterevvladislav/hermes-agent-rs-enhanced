@@ -11,6 +11,7 @@
 //! - **Events**: thinking, tool progress, message streaming
 //! - **Permissions**: approval callback bridging
 
+pub mod client;
 pub mod events;
 pub mod handler;
 pub mod permissions;
@@ -18,8 +19,11 @@ pub mod protocol;
 pub mod server;
 pub mod session;
 
+pub use client::AcpClient;
 pub use events::{AcpEvent, AcpEventKind, EventSink, ToolCallIdTracker};
-pub use handler::{AcpHandler, DefaultAcpHandler, HermesAcpHandler};
+pub use handler::{
+    AcpHandler, DefaultAcpHandler, HermesAcpHandler, PromptReply, PromptRunner, PromptTurn,
+};
 pub use permissions::{
     ApprovalCallback, PermissionKind, PermissionOption, PermissionOutcome, PermissionRequest,
     PermissionStore,
@@ -70,25 +74,12 @@ impl Default for AcpConfig {
     }
 }
 
-/// Start the ACP server from CLI context.
-pub async fn start_acp_server(config: AcpConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let session_manager = Arc::new(SessionManager::new());
-    let event_sink = Arc::new(EventSink::default());
-    let permission_store = Arc::new(PermissionStore::new());
-
-    let handler = Arc::new(HermesAcpHandler::new(
-        session_manager.clone(),
-        event_sink.clone(),
-        permission_store.clone(),
-    ));
-
-    start_acp_server_with_handler(config, handler).await
-}
-
-/// Start the ACP server with a custom handler implementation.
-pub async fn start_acp_server_with_handler(
+/// Start the ACP server from CLI context. `runner` answers the prompts; `client` is
+/// how it asks the editor.
+pub async fn start_acp_server(
     config: AcpConfig,
-    handler: Arc<dyn AcpHandler>,
+    runner: Arc<dyn PromptRunner>,
+    client: AcpClient,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
         "Starting ACP server: model={}, tools={:?}, max_turns={}",
@@ -97,6 +88,21 @@ pub async fn start_acp_server_with_handler(
         config.max_turns,
     );
 
-    let server = AcpServer::new(handler);
-    server.run().await
+    let session_manager = Arc::new(SessionManager::new());
+    let event_sink = Arc::new(EventSink::default());
+    let permission_store = Arc::new(PermissionStore::new());
+
+    let handler = Arc::new(
+        HermesAcpHandler::new(
+            session_manager.clone(),
+            event_sink.clone(),
+            permission_store.clone(),
+        )
+        .with_runner(runner),
+    );
+
+    AcpServer::with_components(handler, session_manager, event_sink, permission_store)
+        .with_client(client)
+        .run()
+        .await
 }

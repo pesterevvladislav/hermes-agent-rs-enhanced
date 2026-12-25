@@ -6,7 +6,7 @@ use std::path::Path;
 pub use hermes_core::ConfigError;
 
 use crate::config::{GatewayConfig, ProxyConfig};
-use crate::merge::merge_configs;
+use crate::merge::{merge_configs, merge_raw_layers};
 use crate::paths;
 
 // ---------------------------------------------------------------------------
@@ -32,14 +32,13 @@ fn io_to_config_error(e: std::io::Error) -> ConfigError {
 // load_dotenv
 // ---------------------------------------------------------------------------
 
-/// Load variables from `$HERMES_HOME/.env` into the process environment.
+/// Load variables from the `.env` file `env_file` into the process environment.
 ///
 /// Only sets a variable if it is not already present in the environment,
 /// so real env vars always win. Supports `#` comments, blank lines, and
 /// optional single/double quoting of values.
-pub fn load_dotenv() {
-    let env_file = paths::env_path();
-    let contents = match std::fs::read_to_string(&env_file) {
+fn load_dotenv(env_file: &Path) {
+    let contents = match std::fs::read_to_string(env_file) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -84,58 +83,54 @@ fn strip_quotes(s: &str) -> &str {
 ///
 /// If `home_dir` is provided it overrides the `HERMES_HOME` env var.
 pub fn load_config(home_dir: Option<&str>) -> Result<GatewayConfig, ConfigError> {
-    // Load .env before anything else so env overrides see those values.
-    load_dotenv();
-
     // Determine effective hermes home
     let effective_home = home_dir
         .map(|s| s.to_string())
         .or_else(|| std::env::var("HERMES_HOME").ok())
         .unwrap_or_else(|| paths::hermes_home().to_string_lossy().to_string());
 
+    // Load .env before anything else so env overrides see those values. Only the .env of
+    // the effective home: `-C DIR` must not pick up the .env of `$HERMES_HOME`.
+    load_dotenv(&Path::new(&effective_home).join(".env"));
+
     let config_yaml_path = Path::new(&effective_home).join("config.yaml");
     let cli_config_yaml_path = Path::new(&effective_home).join("cli-config.yaml");
     let gateway_json_path = Path::new(&effective_home).join("gateway.json");
 
-    // Start from defaults
-    let mut config = GatewayConfig::default();
-
-    // Layer 1: gateway.json (lowest priority file source)
-    if gateway_json_path.exists() {
-        match load_from_json(&gateway_json_path) {
-            Ok(json_cfg) => config = json_cfg,
+    // Files from the lowest to the highest priority: gateway.json, config.yaml,
+    // cli-config.yaml (CLI-specific + high-priority overlay). A file that does not
+    // deserialize on its own is skipped.
+    let mut layers: Vec<ConfigLayer> = Vec::new();
+    for (path, is_json) in [
+        (&gateway_json_path, true),
+        (&config_yaml_path, false),
+        (&cli_config_yaml_path, false),
+    ] {
+        if !path.exists() {
+            continue;
+        }
+        let layer = if is_json {
+            load_json_layer(path)
+        } else {
+            load_yaml_layer(path)
+        };
+        match layer {
+            Ok(layer) => layers.push(layer),
             Err(e) => {
-                tracing::warn!("Failed to load {}: {e}", gateway_json_path.display());
+                tracing::warn!("Failed to load {}: {e}", path.display());
             }
         }
     }
 
-    // Layer 2: config.yaml (higher priority file source)
-    if config_yaml_path.exists() {
-        match load_from_yaml(&config_yaml_path) {
-            Ok(yaml_cfg) => {
-                config = merge_configs(&yaml_cfg, &config);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load {}: {e}", config_yaml_path.display());
-            }
-        }
-    }
-
-    // Layer 2.5: cli-config.yaml (CLI-specific + high-priority overlay)
-    if cli_config_yaml_path.exists() {
-        match load_from_yaml(&cli_config_yaml_path) {
-            Ok(cli_cfg) => {
-                config = merge_configs(&cli_cfg, &config);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load {}: {e}", cli_config_yaml_path.display());
-            }
-        }
-    }
+    // Combine the files; defaults when there are none
+    let files: Vec<serde_json::Value> = layers.iter().filter_map(|l| l.raw.clone()).collect();
+    let mut config = merge_layers(layers);
 
     // Layer 3: environment variables (highest priority)
+    let before = serde_json::to_value(&config).unwrap_or_default();
     apply_env_overrides(&mut config);
+    let after = serde_json::to_value(&config).unwrap_or_default();
+    log_env_overrides(&files, &before, &after);
 
     // Record the effective home dir
     config.home_dir = Some(effective_home);
@@ -146,18 +141,177 @@ pub fn load_config(home_dir: Option<&str>) -> Result<GatewayConfig, ConfigError>
     Ok(config)
 }
 
+/// Write one log line for each config file value that the environment replaced. Keys
+/// only: the values can be secrets.
+fn log_env_overrides(
+    files: &[serde_json::Value],
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let default = serde_json::to_value(GatewayConfig::default()).unwrap_or_default();
+    let mut changed = Vec::new();
+    changed_keys(&mut Vec::new(), before, after, &mut changed);
+    for path in changed {
+        let in_a_file = |path: &[String]| files.iter().any(|file| at(file, path).is_some());
+        // A provider of a file with no address of its own still moves to the new one.
+        let moves_provider = matches!(path.as_slice(), [root, name, field]
+            if root == "llm_providers" && field == "base_url"
+                && in_a_file(&[root.clone(), name.clone()]));
+        // The second test covers a file that uses another spelling of the key.
+        if in_a_file(&path) || moves_provider || at(before, &path) != at(&default, &path) {
+            tracing::warn!(
+                "the environment (shell or .env) overrides `{}` of the config file",
+                path.join(".")
+            );
+        }
+    }
+}
+
+/// The value at `path`; `None` when it is absent or null.
+fn at<'a>(value: &'a serde_json::Value, path: &[String]) -> Option<&'a serde_json::Value> {
+    path.iter()
+        .try_fold(value, |value, key| value.get(key))
+        .filter(|value| !value.is_null())
+}
+
+/// Paths of the values that differ; a list counts as one value.
+fn changed_keys(
+    path: &mut Vec<String>,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    out: &mut Vec<Vec<String>>,
+) {
+    if before == after {
+        return;
+    }
+    let empty = serde_json::Map::new();
+    let (old, new) = (before.as_object(), after.as_object());
+    if old.is_none() && new.is_none() {
+        out.push(path.clone());
+        return;
+    }
+    let (old, new) = (old.unwrap_or(&empty), new.unwrap_or(&empty));
+    let keys: std::collections::BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    for key in keys {
+        path.push(key.clone());
+        let null = serde_json::Value::Null;
+        changed_keys(
+            path,
+            old.get(key).unwrap_or(&null),
+            new.get(key).unwrap_or(&null),
+            out,
+        );
+        path.pop();
+    }
+}
+
+/// One config file that deserialized on its own.
+struct ConfigLayer {
+    is_json: bool,
+    config: GatewayConfig,
+    /// The file as a plain value (after the Python-format normalization); `None` when
+    /// it cannot be written as JSON, e.g. a YAML key that is not text.
+    raw: Option<serde_json::Value>,
+}
+
+fn load_json_layer(path: &Path) -> Result<ConfigLayer, ConfigError> {
+    let contents = std::fs::read_to_string(path).map_err(io_to_config_error)?;
+    Ok(ConfigLayer {
+        is_json: true,
+        config: serde_json::from_str(&contents).map_err(json_to_config_error)?,
+        raw: serde_json::from_str(&contents).ok(),
+    })
+}
+
+fn load_yaml_layer(path: &Path) -> Result<ConfigLayer, ConfigError> {
+    let root = read_yaml_normalized(path)?;
+    let mut unread = Vec::new();
+    let config = serde_ignored::deserialize(root.clone(), |ignored| {
+        // `?` stands for an `Option` around a block.
+        let ignored = ignored.to_string().replace(".?", "");
+        if !LIFTED_KEYS.contains(&ignored.as_str()) {
+            unread.push(ignored);
+        }
+    })
+    .map_err(yaml_to_config_error)?;
+    if !unread.is_empty() {
+        tracing::warn!(
+            "{}: nothing reads these keys, check the spelling: {}",
+            path.display(),
+            unread.join(", ")
+        );
+    }
+    Ok(ConfigLayer {
+        is_json: false,
+        config,
+        raw: serde_json::to_value(&root).ok(),
+    })
+}
+
+/// Python keys that the normalization copies to their Rust place and leaves behind.
+const LIFTED_KEYS: &[&str] = &[
+    "_config_version",
+    "agent.max_turns",
+    "agent.reasoning_effort",
+    "agent.reasoning_overrides",
+    "display.platforms",
+    "fallback_providers",
+    "session_reset",
+];
+
+/// Combine the files into one config. The raw values are merged key by key and
+/// deserialized once, so a key a file does not hold never overrides an earlier file with
+/// its default (`display.tool_icons: false` in `config.yaml` survives a `cli-config.yaml`
+/// that only sets `max_turns`). When that is not possible, the typed configs are merged
+/// one after another.
+fn merge_layers(layers: Vec<ConfigLayer>) -> GatewayConfig {
+    if layers.is_empty() {
+        return GatewayConfig::default();
+    }
+    if let Some(raws) = layers
+        .iter()
+        .map(|l| l.raw.clone())
+        .collect::<Option<Vec<_>>>()
+    {
+        match merge_raw_layers(&raws) {
+            Ok(config) => return config,
+            Err(e) => tracing::warn!(
+                "Failed to deserialize the merged config files: {e}; merging them one by one"
+            ),
+        }
+    }
+    let mut config = GatewayConfig::default();
+    for layer in layers {
+        config = if layer.is_json {
+            layer.config
+        } else {
+            merge_configs(&layer.config, &config)
+        };
+    }
+    config
+}
+
 // ---------------------------------------------------------------------------
 // load_from_yaml
 // ---------------------------------------------------------------------------
 
-/// Load a GatewayConfig from a YAML file.
-pub fn load_from_yaml(path: &Path) -> Result<GatewayConfig, ConfigError> {
+/// Read a YAML file and apply the Python-format normalization, without deserializing.
+fn read_yaml_normalized(path: &Path) -> Result<serde_yaml::Value, ConfigError> {
     let contents = std::fs::read_to_string(path).map_err(io_to_config_error)?;
     let mut root: serde_yaml::Value =
         serde_yaml::from_str(&contents).map_err(yaml_to_config_error)?;
     if let serde_yaml::Value::Mapping(ref mut m) = root {
         crate::python_yaml_compat::normalize_config_yaml_root(m);
     }
+    Ok(root)
+}
+
+/// Load a GatewayConfig from a YAML file.
+pub fn load_from_yaml(path: &Path) -> Result<GatewayConfig, ConfigError> {
+    let root = read_yaml_normalized(path)?;
     let config: GatewayConfig = serde_yaml::from_value(root).map_err(yaml_to_config_error)?;
     Ok(config)
 }
@@ -487,7 +641,7 @@ pub fn save_config_yaml(path: &Path, config: &GatewayConfig) -> Result<(), Confi
     let mut to_save = config.clone();
     to_save.home_dir = None;
     let yaml = serde_yaml::to_string(&to_save).map_err(yaml_to_config_error)?;
-    std::fs::write(path, yaml).map_err(io_to_config_error)?;
+    crate::paths::write_secret_file(path, yaml).map_err(io_to_config_error)?;
     Ok(())
 }
 
@@ -564,7 +718,10 @@ pub fn apply_env_overrides(config: &mut GatewayConfig) {
             .get_or_insert_with(crate::config::ProxyConfig::default);
         proxy.socks_proxy = Some(v);
     }
-    if let Ok(v) = std::env::var("HERMES_LLM_API_KEY") {
+    if let Some(v) = std::env::var("HERMES_LLM_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
         for provider in config.llm_providers.values_mut() {
             provider.api_key = Some(v.clone());
         }
@@ -591,7 +748,7 @@ pub fn apply_env_overrides(config: &mut GatewayConfig) {
         ("NOUS_API_KEY", "nous"),
         ("GITHUB_COPILOT_TOKEN", "copilot"),
     ] {
-        if let Ok(v) = std::env::var(env_var) {
+        if let Some(v) = std::env::var(env_var).ok().filter(|v| !v.trim().is_empty()) {
             config
                 .llm_providers
                 .entry(provider_name.to_string())
@@ -653,6 +810,20 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    for (field, value) in [
+        ("display.skin", &config.display.skin),
+        ("display.theme", &config.display.theme),
+        ("display.language", &config.display.language),
+    ] {
+        if let Some(v) = value {
+            if v.trim().is_empty() {
+                return Err(ConfigError::ValidationError(format!(
+                    "{field} must not be blank when set"
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -697,6 +868,21 @@ mod tests {
             },
         );
         config.llm_providers = providers;
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn validate_blank_display_fields() {
+        let mut config = GatewayConfig::default();
+        config.display.language = Some("   ".into());
+        assert!(validate_config(&config).is_err());
+
+        let mut config = GatewayConfig::default();
+        config.display.theme = Some("".into());
+        assert!(validate_config(&config).is_err());
+
+        let mut config = GatewayConfig::default();
+        config.display.skin = Some("\t".into());
         assert!(validate_config(&config).is_err());
     }
 
@@ -793,5 +979,337 @@ mod tests {
             user_config_field_display(&c, "llm.openai.args").unwrap(),
             "--stdio,--model,gpt-4o-mini"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // load_config through a temp home
+    // -----------------------------------------------------------------------
+
+    /// Holds the workspace env lock, clears the named variables and restores them on drop,
+    /// also when the test panics.
+    struct EnvGuard {
+        original: Vec<(&'static str, Option<String>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let lock = crate::managed_gateway::test_lock::lock();
+            let original = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            Self {
+                original,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.original {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// Variables that `load_config` reads and a test could pick up from the machine.
+    const LOAD_CONFIG_ENV: [&str; 3] = ["HERMES_HOME", "HERMES_MAX_TURNS", "HERMES_MODEL"];
+
+    fn write_home_file(home: &Path, name: &str, text: &str) {
+        std::fs::write(home.join(name), text).unwrap();
+    }
+
+    #[test]
+    fn dotenv_comes_from_the_effective_home_only() {
+        let _env = EnvGuard::new(&[
+            "HERMES_HOME",
+            "HERMES_MAX_TURNS",
+            "HERMES_MODEL",
+            "HERMES_TEST_DOTENV_EXPLICIT",
+            "HERMES_TEST_DOTENV_ENV_HOME",
+            "HERMES_TEST_DOTENV_REAL_WINS",
+        ]);
+        let explicit = tempfile::tempdir().unwrap();
+        let env_home = tempfile::tempdir().unwrap();
+        write_home_file(
+            explicit.path(),
+            ".env",
+            "HERMES_TEST_DOTENV_EXPLICIT=\"yes\"\nHERMES_TEST_DOTENV_REAL_WINS=from-file\n",
+        );
+        write_home_file(env_home.path(), ".env", "HERMES_TEST_DOTENV_ENV_HOME=yes\n");
+        std::env::set_var("HERMES_HOME", env_home.path());
+        std::env::set_var("HERMES_TEST_DOTENV_REAL_WINS", "from-env");
+
+        load_config(Some(explicit.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(
+            std::env::var("HERMES_TEST_DOTENV_EXPLICIT").as_deref(),
+            Ok("yes")
+        );
+        assert!(
+            std::env::var("HERMES_TEST_DOTENV_ENV_HOME").is_err(),
+            "the .env of $HERMES_HOME was read although another home was asked for"
+        );
+        assert_eq!(
+            std::env::var("HERMES_TEST_DOTENV_REAL_WINS").as_deref(),
+            Ok("from-env")
+        );
+
+        // Without an explicit home the .env of $HERMES_HOME is read, as before.
+        load_config(None).unwrap();
+        assert_eq!(
+            std::env::var("HERMES_TEST_DOTENV_ENV_HOME").as_deref(),
+            Ok("yes")
+        );
+    }
+
+    #[test]
+    fn null_display_and_session_fields_keep_the_rest_of_the_file() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(
+            home.path(),
+            "config.yaml",
+            "max_turns: 7\n\
+             display:\n  show_reasoning: null\n  tool_icons:\n  timestamps: true\n  skin: ~\n\
+             session:\n  compression_enabled: null\n  max_context_messages: ~\n",
+        );
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.max_turns, 7);
+        // A null field falls back to its default, a field next to it keeps its value.
+        assert!(config.display.show_reasoning);
+        assert!(config.display.tool_icons);
+        assert!(config.display.timestamps);
+        assert!(config.session.compression_enabled);
+    }
+
+    #[test]
+    fn compression_threshold_tokens_key_absent_null_value_and_zero() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let load = |session_block: &str| {
+            let home = tempfile::tempdir().unwrap();
+            write_home_file(home.path(), "config.yaml", session_block);
+            load_config(Some(home.path().to_str().unwrap()))
+                .unwrap()
+                .session
+                .compression_threshold_tokens
+        };
+
+        assert_eq!(load("max_turns: 7\n"), 100_000, "absent key");
+        assert_eq!(
+            load("session:\n  compression_threshold_tokens: null\n  compression_enabled: false\n"),
+            100_000,
+            "null key falls back to the default"
+        );
+        assert_eq!(
+            load("session:\n  compression_threshold_tokens: 60000\n"),
+            60_000
+        );
+        assert_eq!(
+            load("session:\n  compression_threshold_tokens: 0\n"),
+            0,
+            "0 means no cap"
+        );
+    }
+
+    #[test]
+    fn empty_top_level_blocks_keep_the_rest_of_the_file() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        // `display:` with every key commented out reads as null, like the other blocks.
+        write_home_file(
+            home.path(),
+            "config.yaml",
+            "model: x\n\
+             max_turns: 7\n\
+             display:\n\
+             session:\n\
+             streaming:\n\
+             budget:\n",
+        );
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.model.as_deref(), Some("x"));
+        assert_eq!(config.max_turns, 7);
+        // The empty blocks fall back to their defaults.
+        assert!(config.display.show_reasoning);
+        assert!(config.session.compression_enabled);
+    }
+
+    #[test]
+    fn second_config_file_does_not_turn_explicit_off_back_on() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(
+            home.path(),
+            "config.yaml",
+            "max_turns: 12\n\
+             display:\n  tool_icons: false\n  show_reasoning: false\n\
+             session:\n  compression_enabled: false\n",
+        );
+        write_home_file(home.path(), "cli-config.yaml", "max_turns: 7\n");
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.max_turns, 7);
+        assert!(!config.display.tool_icons);
+        assert!(!config.display.show_reasoning);
+        assert!(!config.session.compression_enabled);
+    }
+
+    #[test]
+    fn config_files_keep_their_priority_order() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(
+            home.path(),
+            "gateway.json",
+            r#"{"max_turns": 3, "model": "from-json", "personality": "from-json", "system_prompt": "from-json"}"#,
+        );
+        write_home_file(
+            home.path(),
+            "config.yaml",
+            "max_turns: 5\nmodel: from-yaml\npersonality: from-yaml\n",
+        );
+        write_home_file(
+            home.path(),
+            "cli-config.yaml",
+            "max_turns: 7\npersonality: from-cli\n",
+        );
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.max_turns, 7);
+        assert_eq!(config.personality.as_deref(), Some("from-cli"));
+        assert_eq!(config.model.as_deref(), Some("from-yaml"));
+        assert_eq!(config.system_prompt.as_deref(), Some("from-json"));
+    }
+
+    #[test]
+    fn config_file_that_does_not_deserialize_alone_is_skipped() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(home.path(), "gateway.json", r#"{"model": "from-json"}"#);
+        write_home_file(home.path(), "config.yaml", "max_turns: not-a-number\n");
+        write_home_file(home.path(), "cli-config.yaml", "personality: from-cli\n");
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.model.as_deref(), Some("from-json"));
+        assert_eq!(config.personality.as_deref(), Some("from-cli"));
+        assert_eq!(config.max_turns, GatewayConfig::default().max_turns);
+    }
+
+    #[test]
+    fn one_key_under_two_names_falls_back_to_the_struct_merge() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        // `default_model` is the alias of `model`: the merged value would hold both.
+        write_home_file(
+            home.path(),
+            "config.yaml",
+            "llm_providers:\n  p:\n    default_model: from-yaml\n    base_url: https://yaml.invalid/v1\n",
+        );
+        write_home_file(
+            home.path(),
+            "cli-config.yaml",
+            "llm_providers:\n  p:\n    model: from-cli\n",
+        );
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        let provider = config.llm_providers.get("p").expect("provider kept");
+        assert_eq!(provider.model.as_deref(), Some("from-cli"));
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://yaml.invalid/v1")
+        );
+    }
+
+    #[test]
+    fn python_approvals_block_sets_the_timeout_in_a_loaded_file() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(
+            home.path(),
+            "config.yaml",
+            "approvals:\n  mode: smart\n  timeout: 120\n",
+        );
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.approval.timeout, 120);
+    }
+
+    #[test]
+    fn both_approval_block_names_in_one_file_load_and_the_own_block_wins() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(
+            home.path(),
+            "config.yaml",
+            "max_turns: 7\napproval:\n  timeout: 45\napprovals:\n  timeout: 120\n",
+        );
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.approval.timeout, 45);
+        assert_eq!(config.max_turns, 7);
+    }
+
+    #[test]
+    fn approvals_of_a_lower_file_does_not_beat_approval_of_a_later_file() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(home.path(), "config.yaml", "approvals:\n  timeout: 120\n");
+        write_home_file(home.path(), "cli-config.yaml", "approval:\n  timeout: 45\n");
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.approval.timeout, 45);
+    }
+
+    #[test]
+    fn approvals_of_a_later_file_beats_approval_of_a_lower_file() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        let home = tempfile::tempdir().unwrap();
+        write_home_file(home.path(), "config.yaml", "approval:\n  timeout: 45\n");
+        write_home_file(
+            home.path(),
+            "cli-config.yaml",
+            "approvals:\n  timeout: 120\n",
+        );
+
+        let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+        assert_eq!(config.approval.timeout, 120);
+    }
+
+    #[test]
+    fn a_bad_approval_timeout_keeps_the_rest_of_the_file() {
+        let _env = EnvGuard::new(&LOAD_CONFIG_ENV);
+        for timeout in ["null", "-5", "text"] {
+            for block in ["approval", "approvals"] {
+                let home = tempfile::tempdir().unwrap();
+                write_home_file(
+                    home.path(),
+                    "config.yaml",
+                    &format!("max_turns: 7\n{block}:\n  timeout: {timeout}\n"),
+                );
+
+                let config = load_config(Some(home.path().to_str().unwrap())).unwrap();
+
+                assert_eq!(config.approval.timeout, 300, "{block}.timeout: {timeout}");
+                assert_eq!(config.max_turns, 7, "{block}.timeout: {timeout}");
+            }
+        }
     }
 }

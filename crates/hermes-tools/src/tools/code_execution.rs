@@ -50,6 +50,8 @@ impl ToolHandler for ExecuteCodeHandler {
         let language = params.get("language").and_then(|v| v.as_str());
         let timeout = params.get("timeout").and_then(|v| v.as_u64());
 
+        // A script can do all that a shell command can, so it asks the same way.
+        crate::approval::guard_code(code).await?;
         self.backend.execute(code, language, timeout).await
     }
 
@@ -103,6 +105,22 @@ mod tests {
         ) -> Result<String, ToolError> {
             Ok(format!("Output of: {}", code))
         }
+    }
+
+    #[tokio::test]
+    async fn a_dangerous_script_asks_and_does_not_start_after_a_deny() {
+        use crate::approval::{set_approval_backend, DenyAll, TEST_TURN};
+
+        let _turn = TEST_TURN.lock().await;
+        let asked = Arc::new(DenyAll::default());
+        set_approval_backend(Some(asked.clone()));
+        let handler = ExecuteCodeHandler::new(Arc::new(MockCodeBackend));
+        let result = handler
+            .execute(json!({"code": "import os\nos.system('sudo systemctl stop nginx')"}))
+            .await;
+        set_approval_backend(None);
+        assert!(result.is_err(), "the script ran: {result:?}");
+        assert_eq!(asked.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

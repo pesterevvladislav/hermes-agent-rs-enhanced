@@ -150,12 +150,10 @@ impl SkillsHubClient {
             exp: now + 3600, // 1 hour
         };
 
-        encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret(self.api_key.as_bytes()),
-        )
-        .map_err(|e| SkillError::HubError(format!("JWT encoding failed: {}", e)))
+        let key = EncodingKey::from_secret(self.api_key.as_bytes())
+            .map_err(|e| SkillError::HubError(format!("JWT key failed: {}", e)))?;
+        encode(&Header::default(), &claims, &key)
+            .map_err(|e| SkillError::HubError(format!("JWT encoding failed: {}", e)))
     }
 
     // -----------------------------------------------------------------------

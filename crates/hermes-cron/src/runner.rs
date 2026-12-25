@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use hermes_agent::agent_loop::ToolRegistry;
+use hermes_agent::sub_agent_orchestrator::SubAgentOrchestrator;
 use hermes_agent::{AgentConfig, AgentLoop};
 use hermes_core::{AgentResult, LlmProvider, Message, ToolSchema};
 
@@ -26,6 +27,26 @@ pub struct CronRunner {
     llm_provider: Arc<dyn LlmProvider>,
     /// Tool registry providing available tools.
     tool_registry: Arc<ToolRegistry>,
+    /// The agent settings of the program; a job adds its model and prompt.
+    agent_config: AgentConfig,
+    /// How many jobs run now.
+    running: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts a run while it lives, also when the run fails or its future is dropped.
+struct RunningJob<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> RunningJob<'a> {
+    fn new(running: &'a std::sync::atomic::AtomicUsize) -> Self {
+        running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(running)
+    }
+}
+
+impl Drop for RunningJob<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl CronRunner {
@@ -34,7 +55,20 @@ impl CronRunner {
         Self {
             llm_provider,
             tool_registry,
+            agent_config: AgentConfig::default(),
+            running: Default::default(),
         }
+    }
+
+    /// How many jobs run now, scheduled and manual ones.
+    pub fn running_jobs(&self) -> usize {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Run the jobs with these agent settings instead of the defaults.
+    pub fn with_agent_config(mut self, agent_config: AgentConfig) -> Self {
+        self.agent_config = agent_config;
+        self
     }
 
     /// Run a cron job.
@@ -45,6 +79,7 @@ impl CronRunner {
     /// The agent is run with a restricted tool set that excludes the
     /// `cronjob` tool to prevent recursive scheduling.
     pub async fn run_job(&self, job: &CronJob) -> Result<AgentResult, CronError> {
+        let _running = RunningJob::new(&self.running);
         tracing::info!(
             "Running cron job '{}' ({})",
             job.name.as_deref().unwrap_or(&job.id),
@@ -52,29 +87,43 @@ impl CronRunner {
         );
 
         // Build agent config from job settings
-        let mut config = AgentConfig::default();
+        let mut config = self.agent_config.clone();
         if let Some(ref model_cfg) = job.model {
             if let Some(ref model) = model_cfg.model {
                 config.model = model.clone();
             }
         }
         // System prompt includes safety notice that cron tools are unavailable
-        config.system_prompt = Some(format!(
+        let notice = format!(
             "You are executing a scheduled cron job. \
              You cannot schedule or manage other cron jobs from within a cron job execution. \
              Focus on completing the assigned task.\n\nTask: {}",
             job.prompt
-        ));
+        );
+        config.system_prompt = Some(match config.system_prompt.take() {
+            Some(base) => format!("{base}\n\n{notice}"),
+            None => notice,
+        });
 
         // Build tool list, excluding the cronjob tool to prevent recursive scheduling
         let tools = self.filtered_tool_schemas();
 
-        // Create a fresh agent loop
+        // Create a fresh agent loop. It has an orchestrator: without one `delegate_task`
+        // starts nothing. No later turn reads a background child of a job, so the orchestrator
+        // makes `background: true` wait; its children get no `cronjob` tool, as the job has none.
+        let hermes_home = config
+            .hermes_home
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(hermes_config::hermes_home);
         let agent_loop = AgentLoop::new(
             config,
             self.tool_registry.clone(),
             self.llm_provider.clone(),
         );
+        let orchestrator = SubAgentOrchestrator::from_parent(&agent_loop, hermes_home)
+            .withholding_tools(&["cronjob"]);
+        let agent_loop = agent_loop.with_sub_agent_orchestrator(Arc::new(orchestrator));
 
         // Build initial messages
         let messages = self.build_messages(job);
@@ -174,14 +223,12 @@ impl CronRunner {
             | DeliverTarget::BlueBubbles
             | DeliverTarget::Sms
             | DeliverTarget::HomeAssistant => {
-                // Platform delivery requires a platform adapter, which is not
-                // directly available in the runner. This would be wired up
-                // through the gateway crate. For now, log the intended delivery.
-                tracing::info!(
-                    "Cron job result delivery to {:?} (platform: {:?}):\n{}",
+                // The program with the chat connection delivers it from the
+                // completion event; the runner has no platform adapter.
+                tracing::debug!(
+                    "Cron job result for {:?} (chat: {:?})",
                     deliver.target,
-                    deliver.platform,
-                    text
+                    deliver.platform
                 );
             }
         }
@@ -223,10 +270,7 @@ mod tests {
             }),
         );
 
-        let runner = CronRunner {
-            llm_provider: Arc::new(MockLlmProvider),
-            tool_registry: Arc::new(registry),
-        };
+        let runner = CronRunner::new(Arc::new(MockLlmProvider), Arc::new(registry));
 
         let schemas = runner.filtered_tool_schemas();
         let names: Vec<&str> = schemas.iter().map(|s| s.name.as_str()).collect();
@@ -239,10 +283,7 @@ mod tests {
         let mut job = CronJob::new("0 9 * * *", "Say hello");
         job.skills = Some(vec!["web_search".to_string(), "terminal".to_string()]);
 
-        let runner = CronRunner {
-            llm_provider: Arc::new(MockLlmProvider),
-            tool_registry: Arc::new(ToolRegistry::new()),
-        };
+        let runner = CronRunner::new(Arc::new(MockLlmProvider), Arc::new(ToolRegistry::new()));
 
         let messages = runner.build_messages(&job);
         // Should have skill context + prompt message
@@ -256,10 +297,7 @@ mod tests {
         let mut job = CronJob::new("0 9 * * *", "Say hello");
         job.script = Some("echo hello world".to_string());
 
-        let runner = CronRunner {
-            llm_provider: Arc::new(MockLlmProvider),
-            tool_registry: Arc::new(ToolRegistry::new()),
-        };
+        let runner = CronRunner::new(Arc::new(MockLlmProvider), Arc::new(ToolRegistry::new()));
 
         let messages = runner.build_messages(&job);
         // Script overrides prompt as user message
@@ -302,5 +340,120 @@ mod tests {
         > {
             Box::pin(futures::stream::empty())
         }
+    }
+
+    /// Answers by the history: the job (`go`) calls `delegate_task` with `background: true`,
+    /// then ends; a child says `готово`. Keeps the requests.
+    struct Delegating(std::sync::Mutex<Vec<Vec<Message>>>);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for Delegating {
+        async fn chat_completion(
+            &self,
+            messages: &[hermes_core::Message],
+            _tools: &[hermes_core::ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> Result<hermes_core::LlmResponse, hermes_core::AgentError> {
+            self.0.lock().unwrap().push(messages.to_vec());
+            let asked = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == hermes_core::MessageRole::User)
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or_default();
+            let answered = messages
+                .iter()
+                .any(|m| m.role == hermes_core::MessageRole::Tool);
+            let message = if !asked.ends_with("go") {
+                Message::assistant("готово")
+            } else if answered {
+                Message::assistant("job done")
+            } else {
+                Message::assistant_with_tool_calls(
+                    None,
+                    vec![hermes_core::ToolCall {
+                        id: "c1".into(),
+                        function: hermes_core::FunctionCall {
+                            name: "delegate_task".into(),
+                            arguments: r#"{"task":"look","background":true}"#.into(),
+                        },
+                    }],
+                )
+            };
+            Ok(hermes_core::LlmResponse {
+                message,
+                usage: None,
+                model: "delegating".to_string(),
+                finish_reason: Some("stop".to_string()),
+            })
+        }
+
+        fn chat_completion_stream(
+            &self,
+            _messages: &[hermes_core::Message],
+            _tools: &[hermes_core::ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> futures::stream::BoxStream<
+            'static,
+            Result<hermes_core::StreamChunk, hermes_core::AgentError>,
+        > {
+            Box::pin(futures::stream::empty())
+        }
+    }
+
+    /// A job that delegates in the background has no later turn to read the child: the call
+    /// waits for the child and carries its result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cron_job_runs_a_delegated_child() {
+        let home = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            "delegate_task",
+            hermes_core::tool_schema(
+                "delegate_task",
+                "Delegate",
+                hermes_core::JsonSchema::new("object"),
+            ),
+            Arc::new(|_params: serde_json::Value| -> Result<String, ToolError> {
+                Err(ToolError::ExecutionFailed(
+                    "delegate_task needs a sub-agent orchestrator; none is attached, no child was started."
+                        .to_string(),
+                ))
+            }),
+        );
+        let provider = Arc::new(Delegating(std::sync::Mutex::default()));
+        let runner =
+            CronRunner::new(provider.clone(), Arc::new(registry)).with_agent_config(AgentConfig {
+                hermes_home: Some(home.path().to_string_lossy().into_owned()),
+                skip_memory: true,
+                quiet_mode: true,
+                memory_nudge_interval: 0,
+                skill_creation_nudge_interval: 0,
+                background_review_enabled: false,
+                ..AgentConfig::default()
+            });
+
+        let result = runner
+            .run_job(&CronJob::new("0 9 * * *", "go"))
+            .await
+            .expect("the job ends");
+
+        let answer = result
+            .messages
+            .iter()
+            .find(|m| m.role == hermes_core::MessageRole::Tool)
+            .and_then(|m| m.content.clone())
+            .expect("the call has an answer");
+        assert!(
+            answer.contains("готово"),
+            "the answer carries the child: {answer}"
+        );
+        assert!(!answer.contains("started"), "{answer}");
     }
 }

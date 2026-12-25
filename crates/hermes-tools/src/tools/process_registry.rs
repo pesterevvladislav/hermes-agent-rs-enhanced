@@ -21,6 +21,8 @@
 //! `~/.hermes/processes.json` for recovery after restart.
 
 use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,11 +30,11 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use hermes_core::{tool_schema, JsonSchema, ToolError, ToolHandler, ToolSchema};
+use hermes_core::{tool_schema, BackgroundJob, JsonSchema, ToolError, ToolHandler, ToolSchema};
 
 // ---------------------------------------------------------------------------
 // Ring buffer for captured output
@@ -126,12 +128,36 @@ pub struct ProcessInfo {
     pub stopped_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Where the output of a process is.
+enum Captured {
+    /// Spawned by the registry: both streams are read into memory.
+    Rings {
+        stdout: Arc<Mutex<RingBuffer>>,
+        stderr: Arc<Mutex<RingBuffer>>,
+    },
+    /// Adopted from a terminal backend: both streams go to this file.
+    Log(PathBuf),
+}
+
 /// Internal state for a running process.
 struct ManagedProcess {
     info: ProcessInfo,
     child: Option<tokio::process::Child>,
-    stdout_buf: Arc<Mutex<RingBuffer>>,
-    stderr_buf: Arc<Mutex<RingBuffer>>,
+    output: Captured,
+}
+
+impl Drop for ManagedProcess {
+    /// A process that the registry spawned ends with it, together with all that
+    /// the process started. An adopted background command lives on.
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if matches!(self.output, Captured::Rings { .. })
+            && self.child.is_some()
+            && self.info.status == ProcessStatus::Running
+        {
+            hermes_core::tool_cancel::kill_group(Some(self.info.pid));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -182,10 +208,15 @@ impl ProcessManager {
         }
 
         let mut cmd = Command::new(command);
+        // No stdin of ours (it is the terminal of the TUI), and a group of its own
+        // so that `stop` reaches everything it starts.
         cmd.args(args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        hermes_core::tool_cancel::new_session(&mut cmd);
 
         if let Some(dir) = working_dir {
             cmd.current_dir(dir);
@@ -196,6 +227,15 @@ impl ProcessManager {
                 cmd.env(k, v);
             }
         }
+
+        // After `env_vars`: what the caller passes on purpose stays.
+        hermes_core::secret_env::scrub_secret_env(&mut cmd);
+
+        // In a read-only scope (`/plan`) the process gets the kernel write ban, or
+        // it does not start.
+        hermes_core::read_only::restrict(&mut cmd).map_err(|e| {
+            ToolError::ExecutionFailed(format!("Failed to spawn '{}': {}", command, e))
+        })?;
 
         let mut child = cmd.spawn().map_err(|e| {
             ToolError::ExecutionFailed(format!("Failed to spawn '{}': {}", command, e))
@@ -236,14 +276,42 @@ impl ProcessManager {
         let managed = ManagedProcess {
             info: info.clone(),
             child: Some(child),
-            stdout_buf,
-            stderr_buf,
+            output: Captured::Rings {
+                stdout: stdout_buf,
+                stderr: stderr_buf,
+            },
         };
 
         procs.insert(name.to_string(), managed);
         tracing::info!(name = name, pid = pid, command = command, "Process spawned");
 
         Ok(info)
+    }
+
+    /// Take over a background command of a terminal backend, as `bg-<pid>`.
+    pub async fn adopt(&self, job: BackgroundJob) -> ProcessInfo {
+        let pid = job.child.id().unwrap_or(0);
+        let info = ProcessInfo {
+            name: format!("bg-{pid}"),
+            pid,
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), job.command],
+            working_dir: job.workdir,
+            status: ProcessStatus::Running,
+            exit_code: None,
+            started_at: chrono::Utc::now(),
+            stopped_at: None,
+        };
+        let managed = ManagedProcess {
+            info: info.clone(),
+            child: Some(job.child),
+            output: Captured::Log(job.log),
+        };
+        self.processes
+            .lock()
+            .await
+            .insert(info.name.clone(), managed);
+        info
     }
 
     /// List all tracked processes (refreshes status).
@@ -282,9 +350,12 @@ impl ProcessManager {
             .get(name)
             .ok_or_else(|| ToolError::ExecutionFailed(format!("No process named '{name}'")))?;
 
-        let buf = match stream {
-            "stderr" => &proc.stderr_buf,
-            _ => &proc.stdout_buf,
+        let buf = match &proc.output {
+            Captured::Log(path) => {
+                return read_log(path, tail_bytes.unwrap_or(self.buffer_capacity)).await;
+            }
+            Captured::Rings { stderr, .. } if stream == "stderr" => stderr,
+            Captured::Rings { stdout, .. } => stdout,
         };
 
         let buf = buf.lock().await;
@@ -306,16 +377,9 @@ impl ProcessManager {
         }
 
         if let Some(ref mut child) = proc.child {
-            // Try graceful shutdown first
+            // Try graceful shutdown first, for the whole group.
             #[cfg(unix)]
-            {
-                // Send SIGTERM via kill command (avoids libc dependency)
-                if let Some(pid) = child.id() {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .output();
-                }
-            }
+            hermes_core::tool_cancel::terminate_group(Some(proc.info.pid));
             #[cfg(not(unix))]
             {
                 let _ = child.start_kill();
@@ -344,6 +408,9 @@ impl ProcessManager {
                     proc.info.status = ProcessStatus::Stopped;
                 }
             }
+            // Members that ignored SIGTERM or outlived the leader.
+            #[cfg(unix)]
+            hermes_core::tool_cancel::kill_group(Some(proc.info.pid));
         }
 
         proc.info.stopped_at = Some(chrono::Utc::now());
@@ -399,6 +466,21 @@ async fn refresh_status(proc: &mut ManagedProcess) {
     }
 }
 
+/// The last `max` bytes of a log file.
+async fn read_log(path: &Path, max: usize) -> Result<String, ToolError> {
+    let max = max as u64;
+    let read = async {
+        let mut file = tokio::fs::File::open(path).await?;
+        let len = file.metadata().await?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(max))).await?;
+        let mut bytes = Vec::new();
+        file.take(max).read_to_end(&mut bytes).await?;
+        Ok::<_, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    read.await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Cannot read {}: {e}", path.display())))
+}
+
 /// Background task to capture output from a reader into a ring buffer.
 async fn capture_output<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
@@ -439,6 +521,26 @@ impl Default for ProcessRegistryHandler {
     }
 }
 
+/// `K=v K2=v2 program args`, the variables in the order of their names, so that
+/// the same call reads the same.
+fn command_line(env: Option<&HashMap<String, String>>, program: &str, args: &[&str]) -> String {
+    let mut words: Vec<String> = env
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| {
+            if value.contains(char::is_whitespace) {
+                format!("{name}='{value}'")
+            } else {
+                format!("{name}={value}")
+            }
+        })
+        .collect();
+    words.sort();
+    words.push(program.to_owned());
+    words.extend(args.iter().map(|arg| (*arg).to_owned()));
+    words.join(" ")
+}
+
 #[async_trait]
 impl ToolHandler for ProcessRegistryHandler {
     async fn execute(&self, params: Value) -> Result<String, ToolError> {
@@ -473,6 +575,11 @@ impl ToolHandler for ProcessRegistryHandler {
                             .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                             .collect()
                     });
+
+                // The same question as `terminal`, over the whole command line,
+                // with `env` as a shell writes it: it changes what runs.
+                let line = command_line(env_vars.as_ref(), command, &args);
+                crate::approval::guard_in(&line, working_dir).await?;
 
                 let info = self
                     .manager
@@ -828,6 +935,71 @@ mod tests {
         assert!(info.stopped_at.is_some());
     }
 
+    /// Still running: present in `/proc` and not a zombie.
+    #[cfg(target_os = "linux")]
+    fn alive(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+    }
+
+    async fn output_line(mgr: &ProcessManager, name: &str) -> String {
+        for _ in 0..100 {
+            let output = mgr.output(name, "stdout", None).await.unwrap();
+            if let Some((line, _)) = output.split_once('\n') {
+                return line.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("process '{name}' printed no line");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_and_drop_kill_the_children_of_the_process() {
+        let mgr = ProcessManager::new().with_buffer_capacity(1024);
+        let script = ["-c", "sleep 99 & echo $!; wait"];
+        for name in ["stopped", "dropped"] {
+            mgr.spawn(name, "sh", &script, None, None).await.unwrap();
+        }
+        let stopped = output_line(&mgr, "stopped").await;
+        let dropped = output_line(&mgr, "dropped").await;
+
+        mgr.stop("stopped", Duration::from_secs(2)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let survived_stop = alive(&stopped);
+        drop(mgr);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let survived_drop = alive(&dropped);
+
+        for pid in [&stopped, &dropped] {
+            let _ = std::process::Command::new("kill").arg(pid).output();
+        }
+        assert!(!survived_stop, "a child of the stopped process lives");
+        assert!(!survived_drop, "a child of the dropped process lives");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn spawned_process_does_not_read_our_stdin() {
+        let mgr = ProcessManager::new().with_buffer_capacity(1024);
+        mgr.spawn("probe", "readlink", &["/proc/self/fd/0"], None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(output_line(&mgr, "probe").await, "/dev/null");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_process_does_not_see_the_secrets_of_the_agent() {
+        std::env::set_var("QA_PROBE_SPAWN_API_KEY", "leak-spawn");
+        let mgr = ProcessManager::new().with_buffer_capacity(1024);
+        let script = ["-c", "echo \"[$QA_PROBE_SPAWN_API_KEY]\""];
+        mgr.spawn("probe", "sh", &script, None, None).await.unwrap();
+
+        assert_eq!(output_line(&mgr, "probe").await, "[]");
+    }
+
     #[tokio::test]
     async fn status_nonexistent() {
         let mgr = ProcessManager::new();
@@ -865,6 +1037,50 @@ mod tests {
     }
 
     // -- Handler tests -------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_dangerous_spawn_asks_and_does_not_start_after_a_deny() {
+        use crate::approval::{set_approval_backend, DenyAll, HomeScope, TEST_TURN};
+
+        let _turn = TEST_TURN.lock().await;
+        // The question looks for a rule of the folder in the Hermes home: a temp one.
+        let home = tempfile::tempdir().unwrap();
+        let _env = HomeScope::set(home.path());
+        let asked = Arc::new(DenyAll::default());
+        set_approval_backend(Some(asked.clone()));
+        let handler = ProcessRegistryHandler::default();
+        // `echo` is harmless; the word `sudo` makes the command ask.
+        let result = handler
+            .execute(json!({"action": "spawn", "command": "echo", "args": ["sudo"]}))
+            .await;
+        set_approval_backend(None);
+        assert!(result.is_err(), "the process started: {result:?}");
+        assert_eq!(*asked.0.lock().unwrap(), ["echo sudo"]);
+        assert!(handler.manager.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_question_shows_and_checks_the_env_of_a_spawn() {
+        use crate::approval::{set_approval_backend, DenyAll, HomeScope, TEST_TURN};
+
+        let _turn = TEST_TURN.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let _env = HomeScope::set(home.path());
+        let asked = Arc::new(DenyAll::default());
+        set_approval_backend(Some(asked.clone()));
+        let handler = ProcessRegistryHandler::default();
+        let result = handler
+            .execute(json!({
+                "action": "spawn",
+                "command": "true",
+                "env": {"LD_PRELOAD": "/tmp/x.so"}
+            }))
+            .await;
+        set_approval_backend(None);
+        assert!(result.is_err(), "the process started: {result:?}");
+        assert_eq!(*asked.0.lock().unwrap(), ["LD_PRELOAD=/tmp/x.so true"]);
+        assert!(handler.manager.list().await.is_empty());
+    }
 
     #[tokio::test]
     async fn handler_spawn_and_list() {
@@ -943,5 +1159,54 @@ mod tests {
         let schema = handler.schema();
         assert_eq!(schema.name, "process_registry");
         assert!(schema.description.contains("background processes"));
+    }
+
+    /// Spawn `sh -c script` as process `name`, wait until its stdout holds `after`
+    /// (the write was tried and is over), and return the stderr text.
+    #[cfg(target_os = "linux")]
+    async fn run_writer(mgr: &ProcessManager, name: &str, script: &str, read_only: bool) -> String {
+        let args = ["-c", script];
+        let spawn = mgr.spawn(name, "sh", &args, None, None);
+        if read_only {
+            hermes_core::read_only::READ_ONLY_COMMANDS
+                .scope(true, spawn)
+                .await
+        } else {
+            spawn.await
+        }
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let out = mgr.output(name, "stdout", None).await.unwrap();
+            if out.contains("after") {
+                return mgr.output(name, "stderr", None).await.unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`{name}` never printed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn read_only_spawn_writes_nothing() {
+        if !hermes_core::read_only::is_supported() {
+            eprintln!("skipped: the kernel of this machine has no Landlock");
+            return;
+        }
+        let mgr = ProcessManager::new().with_buffer_capacity(4096);
+        let free = tempfile::tempdir().unwrap();
+        let script = |d: &std::path::Path| format!("echo x > '{}/new'; echo after", d.display());
+
+        // Control: outside the scope the same process writes, so "after" means "tried".
+        run_writer(&mgr, "free", &script(free.path()), false).await;
+        assert!(free.path().join("new").exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        let stderr = run_writer(&mgr, "locked", &script(dir.path()), true).await;
+        assert!(stderr.contains("Permission denied"), "{stderr}");
+        assert!(!dir.path().join("new").exists());
     }
 }

@@ -41,6 +41,7 @@ pub mod ssrf;
 pub mod sticker_cache;
 pub mod stream;
 pub mod tool_backends;
+pub mod turn_control;
 pub mod voice;
 
 // Re-export core types from hermes-core
@@ -63,8 +64,8 @@ pub use session::{Session, SessionManager};
 
 // Slash commands (built-in + [`register_slash_command_extension`])
 pub use commands::{
-    all_commands, handle_command, register_slash_command_extension, ExtensionCommandInfo,
-    SlashCommandExtension,
+    all_commands, handle_command, register_slash_command_extension, ChatCall, ChatCommands,
+    ChatFile, ChatReply, ExtensionCommandInfo, SlashCommandExtension, TurnEnd,
 };
 
 // Re-export stream management

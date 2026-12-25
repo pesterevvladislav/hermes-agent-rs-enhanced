@@ -8,6 +8,7 @@
 //! and sensible defaults.
 
 pub mod config;
+pub mod home_channels;
 pub mod loader;
 pub mod managed_gateway;
 pub mod merge;
@@ -21,10 +22,11 @@ pub mod streaming;
 
 // Re-export key types for convenience
 pub use config::{
-    AgentLoopBehaviorConfig, ApprovalConfig, CheapModelRouteConfig, GatewayConfig,
-    LlmProviderConfig, McpServerEntry, ProfileConfig, ProxyConfig, SkillsSettings,
-    SmartModelRoutingConfig, TerminalBackendType, TerminalConfig, ToolCapabilityConfig,
-    ToolsSettings,
+    AgentLoopBehaviorConfig, ApprovalConfig, AuxiliarySettings, CheapModelRouteConfig,
+    CompressionSettings, DelegationSettings, DisplaySettings, GatewayConfig, LlmProviderConfig,
+    McpServerEntry, McpToolFilter, MemorySettings, ModelChoice, ProfileConfig, ProxyConfig,
+    SkillsSettings, SmartModelRoutingConfig, TerminalBackendType, TerminalConfig,
+    ToolCapabilityConfig, ToolsSettings,
 };
 pub use loader::{
     apply_user_config_patch, load_config, load_user_config_file, save_config_yaml,
@@ -41,7 +43,8 @@ pub use managed_gateway::{
 pub use merge::{deep_merge, merge_configs};
 pub use paths::{
     cli_config_path, config_path, cron_dir, env_path, gateway_json_path, gateway_pid_path,
-    gateway_pid_path_in, hermes_home, memory_path, sessions_dir, skills_dir, state_dir, user_path,
+    gateway_pid_path_in, hermes_home, memory_path, root_home, sessions_dir, skills_dir, state_dir,
+    user_path, write_secret_file,
 };
 pub use platform::{extra_string, platform_token_or_extra, PlatformConfig, UnauthorizedDmBehavior};
 pub use session::{DailyReset, IdleReset, SessionConfig, SessionResetPolicy, SessionType};

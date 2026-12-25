@@ -16,6 +16,28 @@ fn e2e_cli_gateway_status_command_runs() {
 }
 
 #[test]
+fn e2e_cli_setup_reads_the_masked_key_from_stdin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = Command::cargo_bin("hermes").expect("binary exists");
+    cmd.env("HERMES_HOME", dir.path());
+    cmd.env("HOME", dir.path());
+    cmd.arg("setup");
+    cmd.write_stdin("sk-secret-42\n1\ndefault\n");
+    let output = cmd.output().expect("run setup");
+    assert!(output.status.success(), "setup failed: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("sk-secret-42"),
+        "the masked key must not be echoed: {stdout}"
+    );
+    let raw = fs::read_to_string(dir.path().join("config.yaml")).expect("read config");
+    assert!(
+        raw.contains("api_key: sk-secret-42"),
+        "expected the key in yaml: {raw}"
+    );
+}
+
+#[test]
 fn e2e_cli_config_set_persists_model_to_yaml() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = Command::cargo_bin("hermes").expect("binary exists");
@@ -50,4 +72,35 @@ fn e2e_cli_config_set_dotted_llm_and_get_masks_key() {
         text.contains("***"),
         "expected masked api key, got: {text:?}"
     );
+}
+
+/// `hermes <flags>` in an empty home: exit code 1 and the message on stderr.
+fn failing_start(args: &[&str]) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = Command::cargo_bin("hermes").expect("binary exists");
+    cmd.env("HERMES_HOME", dir.path());
+    cmd.env("HOME", dir.path());
+    cmd.args(args);
+    let output = cmd.output().expect("run hermes");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn e2e_cli_resume_without_a_saved_session_fails_with_code_1() {
+    for args in [
+        &["--resume"][..],
+        &["--resume", "nope"],
+        &["-c"],
+        &["--continue"],
+    ] {
+        let stderr = failing_start(args);
+        assert!(stderr.contains("No saved session"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn e2e_cli_resume_flags_are_refused_for_other_commands() {
+    let stderr = failing_start(&["--resume", "serve"]);
+    assert!(stderr.contains("interactive chat"), "{stderr}");
 }

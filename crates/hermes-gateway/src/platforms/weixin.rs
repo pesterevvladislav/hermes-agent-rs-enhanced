@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
-use rand::Rng;
+use rand::RngExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,8 +19,7 @@ use tracing::{debug, info, warn};
 use url::Url;
 use uuid::Uuid;
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::Aes128;
 
 use hermes_core::errors::GatewayError;
@@ -112,12 +111,11 @@ fn pkcs7_unpad(padded: &[u8]) -> Result<Vec<u8>, GatewayError> {
 }
 
 fn aes128_ecb_encrypt(plaintext: &[u8], key_bytes: &[u8; 16]) -> Vec<u8> {
-    let key = GenericArray::from_slice(key_bytes);
-    let cipher = Aes128::new(key);
+    let cipher = Aes128::new(&Array::from(*key_bytes));
     let padded = pkcs7_pad(plaintext, 16);
     let mut out = Vec::with_capacity(padded.len());
     for chunk in padded.chunks(16) {
-        let mut block = GenericArray::clone_from_slice(chunk);
+        let mut block = Array::<u8, _>::try_from(chunk).expect("16-byte chunk");
         cipher.encrypt_block(&mut block);
         out.extend_from_slice(&block);
     }
@@ -130,11 +128,10 @@ fn aes128_ecb_decrypt(ciphertext: &[u8], key_bytes: &[u8; 16]) -> Result<Vec<u8>
             "weixin: invalid AES ciphertext length".into(),
         ));
     }
-    let key = GenericArray::from_slice(key_bytes);
-    let cipher = Aes128::new(key);
+    let cipher = Aes128::new(&Array::from(*key_bytes));
     let mut padded = Vec::with_capacity(ciphertext.len());
     for chunk in ciphertext.chunks(16) {
-        let mut block = GenericArray::clone_from_slice(chunk);
+        let mut block = Array::<u8, _>::try_from(chunk).expect("16-byte chunk");
         cipher.decrypt_block(&mut block);
         padded.extend_from_slice(&block);
     }
@@ -191,6 +188,38 @@ fn cdn_upload_url(
         .append_pair("encrypted_query_param", upload_param)
         .append_pair("filekey", filekey);
     Ok(url.into())
+}
+
+/// Media hosts of the Python reference (`_WEIXIN_CDN_ALLOWLIST`).
+const WEIXIN_MEDIA_HOSTS: [&str; 7] = [
+    "novac2c.cdn.weixin.qq.com",
+    "ilinkai.weixin.qq.com",
+    "wx.qlogo.cn",
+    "thirdwx.qlogo.cn",
+    "res.wx.qq.com",
+    "mmbiz.qpic.cn",
+    "mmbiz.qlogo.cn",
+];
+
+/// `full_url` comes from the message, so only an https Weixin host is fetched.
+fn check_media_url(url: &str) -> Result<(), GatewayError> {
+    let allowed = reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|host| WEIXIN_MEDIA_HOSTS.contains(&host))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(GatewayError::Platform(
+            "weixin media: full_url refused, not an https Weixin CDN host".into(),
+        ))
+    }
+}
+
+/// Whether a redirect takes a request from a Weixin media host to another one.
+fn leaves_media_hosts(first: &str, next: &str) -> bool {
+    check_media_url(first).is_ok() && check_media_url(next).is_err()
 }
 
 fn mime_from_path(path: &Path) -> &'static str {
@@ -344,7 +373,19 @@ impl WeChatAdapter {
         }
         let base = BasePlatformAdapter::new(&config.token).with_proxy(config.proxy.clone());
         base.validate_token()?;
-        let client = base.build_client()?;
+        let redirects = reqwest::redirect::Policy::custom(|hop| {
+            let first = hop.previous().first().map_or("", |url| url.as_str());
+            if leaves_media_hosts(first, hop.url().as_str()) || hop.previous().len() > 10 {
+                hop.stop()
+            } else {
+                hop.follow()
+            }
+        });
+        let client = base
+            .client_builder()?
+            .redirect(redirects)
+            .build()
+            .map_err(|e| GatewayError::ConnectionFailed(format!("weixin HTTP client: {e}")))?;
         let inner = Arc::new(WeixinInner {
             config,
             client,
@@ -453,6 +494,7 @@ impl WeChatAdapter {
             let u = cdn_download_url(&inner.config.cdn_base_url, eq)?;
             Self::download_bytes_http(inner, &u, timeout).await?
         } else if let Some(u) = full_url.filter(|s| !s.is_empty()) {
+            check_media_url(u)?;
             Self::download_bytes_http(inner, u, timeout).await?
         } else {
             return Err(GatewayError::Platform(
@@ -763,7 +805,7 @@ impl WeChatAdapter {
         }
         let _ = std::fs::create_dir_all(Self::accounts_dir());
         let p = Self::context_path(&inner.config.account_id);
-        std::fs::write(p, serde_json::to_string(&out)?)
+        hermes_config::write_secret_file(&p, serde_json::to_string(&out)?)
     }
 
     fn ilink_headers(token: Option<&str>, body: &str) -> reqwest::header::HeaderMap {
@@ -1115,11 +1157,11 @@ impl WeChatAdapter {
             .await
             .map_err(|e| GatewayError::SendFailed(format!("weixin read file: {e}")))?;
         let (filekey, aes_key, aeskey_hex) = {
-            let mut rng = rand::thread_rng();
+            let mut rng = rand::rng();
             let filekey: String = (0..16)
-                .map(|_| format!("{:02x}", rng.gen::<u8>()))
+                .map(|_| format!("{:02x}", rng.random::<u8>()))
                 .collect();
-            let aes_key: [u8; 16] = rng.gen();
+            let aes_key: [u8; 16] = rng.random();
             let aeskey_hex: String = aes_key.iter().map(|b| format!("{b:02x}")).collect();
             (filekey, aes_key, aeskey_hex)
         };
@@ -1388,6 +1430,52 @@ mod weixin_send_file_tests {
             group_allow_from: vec![],
             proxy: AdapterProxyConfig::default(),
         }
+    }
+
+    #[test]
+    fn a_media_redirect_stays_on_weixin_hosts() {
+        let cdn = "https://novac2c.cdn.weixin.qq.com/x";
+        assert!(leaves_media_hosts(cdn, "http://127.0.0.1/secret"));
+        assert!(!leaves_media_hosts(cdn, "https://mmbiz.qpic.cn/y"));
+        assert!(!leaves_media_hosts(
+            "https://api.example.com/a",
+            "https://api.example.com/b"
+        ));
+    }
+
+    #[tokio::test]
+    async fn full_url_outside_weixin_cdn_is_not_fetched() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("internal"))
+            .mount(&server)
+            .await;
+        let adapter = WeChatAdapter::new(sample_cfg(&server.uri())).expect("adapter");
+
+        for url in [
+            format!("{}/secret", server.uri()),
+            "http://novac2c.cdn.weixin.qq.com/x".to_string(),
+            "https://novac2c.cdn.weixin.qq.com.example.invalid/x".to_string(),
+        ] {
+            let got = WeChatAdapter::download_and_decrypt_media(
+                &adapter.inner,
+                None,
+                None,
+                Some(&url),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                matches!(&got, Err(e) if e.to_string().contains("refused")),
+                "{url}: {got:?}"
+            );
+        }
+        assert!(server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty());
+        assert!(check_media_url("https://mmbiz.qpic.cn/a.jpg").is_ok());
     }
 
     #[tokio::test]

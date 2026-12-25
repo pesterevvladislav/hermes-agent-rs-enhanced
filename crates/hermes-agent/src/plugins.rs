@@ -42,6 +42,8 @@ pub enum HookType {
     OnSessionEnd,
     OnSessionFinalize,
     OnSessionReset,
+    /// A new message of the user starts a run.
+    OnUserMessage,
 }
 
 impl HookType {
@@ -57,6 +59,7 @@ impl HookType {
             HookType::OnSessionEnd,
             HookType::OnSessionFinalize,
             HookType::OnSessionReset,
+            HookType::OnUserMessage,
         ]
     }
 
@@ -72,6 +75,7 @@ impl HookType {
             HookType::OnSessionEnd => "on_session_end",
             HookType::OnSessionFinalize => "on_session_finalize",
             HookType::OnSessionReset => "on_session_reset",
+            HookType::OnUserMessage => "on_user_message",
         }
     }
 }
@@ -179,6 +183,10 @@ fn validate_hook_payload(hook: HookType, context: &Value) -> Result<(), String> 
         HookType::OnSessionReset => {
             require_type(obj, "turns", "number", Value::is_number)?;
             require_type(obj, "source", "string", Value::is_string)?;
+            optional_string_or_null(obj, "session_id")?;
+        }
+        HookType::OnUserMessage => {
+            require_type(obj, "message", "string", Value::is_string)?;
             optional_string_or_null(obj, "session_id")?;
         }
     }

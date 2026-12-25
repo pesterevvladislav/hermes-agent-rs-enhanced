@@ -1,21 +1,24 @@
 //! MCP Client (Requirement 14.1-14.3)
 //!
-//! Connects to external MCP servers, discovers their tools, and
-//! dispatches tool calls through the MCP protocol. When a server
-//! sends `notifications/tools/list_changed`, the client automatically
-//! rediscovers tools and updates the registry.
+//! Connects to external MCP servers, discovers their tools, registers
+//! them in the tool registry and dispatches calls through the protocol.
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use hermes_core::{JsonSchema, ToolSchema};
+use hermes_core::{JsonSchema, ToolError, ToolHandler, ToolSchema};
 use hermes_tools::ToolRegistry;
 
 use crate::auth::McpAuthProvider;
@@ -164,6 +167,21 @@ pub struct McpServerConfig {
     /// URL for remote (HTTP/SSE) MCP servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Extra HTTP headers for remote servers.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Seconds a tool call may take (default 300).
+    #[serde(default)]
+    pub timeout: Option<u64>,
+    /// Seconds the handshake and every other request may take (default 60).
+    #[serde(default)]
+    pub connect_timeout: Option<u64>,
+    /// Register only these tools of the server; wins over `exclude`.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Tools of the server that the model does not get.
+    #[serde(default)]
+    pub exclude: Vec<String>,
     /// Optional authentication provider for remote servers.
     #[serde(skip)]
     pub auth_provider: Option<Arc<dyn McpAuthProvider>>,
@@ -174,8 +192,12 @@ impl std::fmt::Debug for McpServerConfig {
         f.debug_struct("McpServerConfig")
             .field("command", &self.command)
             .field("args", &self.args)
-            .field("env", &self.env)
+            // Values of env and headers are secrets; show the names only.
+            .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("url", &self.url)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
             .field(
                 "auth_provider",
                 &self.auth_provider.as_ref().map(|_| "<McpAuthProvider>"),
@@ -190,6 +212,11 @@ impl PartialEq for McpServerConfig {
             && self.args == other.args
             && self.env == other.env
             && self.url == other.url
+            && self.headers == other.headers
+            && self.timeout == other.timeout
+            && self.connect_timeout == other.connect_timeout
+            && self.include == other.include
+            && self.exclude == other.exclude
     }
 }
 
@@ -201,6 +228,11 @@ impl McpServerConfig {
             args,
             env: HashMap::new(),
             url: None,
+            headers: HashMap::new(),
+            timeout: None,
+            connect_timeout: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
             auth_provider: None,
         }
     }
@@ -212,6 +244,11 @@ impl McpServerConfig {
             args: Vec::new(),
             env: HashMap::new(),
             url: Some(url.into()),
+            headers: HashMap::new(),
+            timeout: None,
+            connect_timeout: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
             auth_provider: None,
         }
     }
@@ -267,8 +304,51 @@ struct McpToolDefinition {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(rename = "inputSchema")]
-    pub input_schema: JsonSchema,
+    #[serde(rename = "inputSchema", default)]
+    pub input_schema: Value,
+}
+
+/// Turn a server's input schema into the form the model APIs accept. Local `$ref`s are
+/// inlined because only the top-level keys survive and a dangling ref fails every request.
+fn tool_parameters(mut schema: Value) -> JsonSchema {
+    let root = schema.clone();
+    inline_refs(&mut schema, &root, 8);
+    if let Some(map) = schema.as_object_mut() {
+        map.insert("type".into(), "object".into());
+        if !map
+            .get("additionalProperties")
+            .is_none_or(Value::is_boolean)
+        {
+            map.remove("additionalProperties");
+        }
+    }
+    serde_json::from_value(schema).unwrap_or_else(|_| JsonSchema::new("object"))
+}
+
+fn inline_refs(node: &mut Value, root: &Value, depth: u8) {
+    match node {
+        Value::Object(map) => {
+            if let Some(path) = map.get("$ref").and_then(Value::as_str) {
+                // Past the depth limit a recursive type becomes "any".
+                let target = path
+                    .strip_prefix('#')
+                    .filter(|_| depth > 0)
+                    .and_then(|pointer| root.pointer(pointer));
+                *node = target.cloned().unwrap_or_else(|| serde_json::json!({}));
+                if depth > 0 {
+                    inline_refs(node, root, depth - 1);
+                }
+                return;
+            }
+            for value in map.values_mut() {
+                inline_refs(value, root, depth);
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| inline_refs(item, root, depth)),
+        _ => {}
+    }
 }
 
 /// Response from tools/list method.
@@ -332,13 +412,27 @@ impl McpClient {
         if self.connected {
             return Err(McpError::ConnectionError("Already connected".to_string()));
         }
+        let limit = Duration::from_secs(self.config.connect_timeout.unwrap_or(60));
+        tokio::time::timeout(limit, self.handshake())
+            .await
+            .map_err(|_| {
+                McpError::ConnectionError(format!(
+                    "MCP server did not connect in {}s",
+                    limit.as_secs()
+                ))
+            })?
+    }
 
+    async fn handshake(&mut self) -> Result<(), McpError> {
         let mut transport = self.create_transport().await?;
         transport.start().await?;
         self.transport = Some(transport);
 
-        self.initialize().await?;
-        self.discover_tools().await?;
+        let server = self.initialize().await?;
+        // A server with only resources or prompts has no `tools/list`.
+        if server.capabilities.get("tools").is_some() {
+            self.discover_tools().await?;
+        }
         self.connected = true;
         self.connected_at = Some(Instant::now());
 
@@ -367,23 +461,33 @@ impl McpClient {
     /// Sends a `tools/list` JSON-RPC request and parses the response into
     /// a `Vec<ToolSchema>`. The result is also cached internally.
     pub async fn list_tools(&mut self) -> Result<Vec<ToolSchema>, McpError> {
-        let result = self
-            .send_request("tools/list", serde_json::json!({}))
-            .await?;
-
-        let tools_response: ToolsListResponse =
-            serde_json::from_value(result).map_err(|e| McpError::Serialization(e.to_string()))?;
-
-        let tools: Vec<ToolSchema> = tools_response
-            .tools
-            .into_iter()
-            .map(|t| ToolSchema {
+        let mut tools: Vec<ToolSchema> = Vec::new();
+        let mut params = serde_json::json!({});
+        // The cap stops a server that returns the same cursor for ever.
+        for _ in 0..50 {
+            let mut result = self.send_request("tools/list", params).await?;
+            let cursor = result.get_mut("nextCursor").map(Value::take);
+            let page: ToolsListResponse = serde_json::from_value(result)
+                .map_err(|e| McpError::Serialization(e.to_string()))?;
+            tools.extend(page.tools.into_iter().map(|t| ToolSchema {
                 name: t.name,
                 description: t.description.unwrap_or_default(),
-                parameters: t.input_schema,
-            })
-            .collect();
+                parameters: tool_parameters(t.input_schema),
+            }));
+            match cursor.filter(Value::is_string) {
+                Some(cursor) => params = serde_json::json!({ "cursor": cursor }),
+                None => break,
+            }
+        }
 
+        let config = &self.config;
+        tools.retain(|tool| {
+            if config.include.is_empty() {
+                !config.exclude.contains(&tool.name)
+            } else {
+                config.include.contains(&tool.name)
+            }
+        });
         self.tools = tools.clone();
         Ok(tools)
     }
@@ -646,7 +750,9 @@ impl McpClient {
             } else {
                 None
             };
-            Ok(Box::new(HttpSseTransport::new(url, auth_token)))
+            Ok(Box::new(
+                HttpSseTransport::new(url, auth_token).with_headers(self.config.headers.clone()),
+            ))
         } else {
             Err(McpError::Config(
                 "server config must specify either command (stdio) or url (http)".to_string(),
@@ -666,13 +772,24 @@ impl McpClient {
             "params": params,
         });
 
+        let limit = Duration::from_secs(match method {
+            "tools/call" => self.config.timeout.unwrap_or(300),
+            _ => self.config.connect_timeout.unwrap_or(60),
+        });
+
         let transport = self
             .transport
             .as_mut()
             .ok_or_else(|| McpError::ConnectionError("Not connected".to_string()))?;
 
-        transport.send(request).await?;
-        let response = transport.receive().await?;
+        let response = tokio::time::timeout(limit, exchange(transport.as_mut(), request, id))
+            .await
+            .map_err(|_| {
+                McpError::ConnectionError(format!(
+                    "MCP {method} got no answer in {}s",
+                    limit.as_secs()
+                ))
+            })??;
 
         if let Some(error) = response.get("error") {
             let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
@@ -767,6 +884,108 @@ impl McpClient {
     }
 }
 
+/// Send `request` and read until its answer arrives. Notifications are skipped, requests
+/// of the server are answered, and late answers to timed out calls are dropped.
+// `tools/list_changed` is one of the skipped notifications; `/reload_mcp` rereads the list.
+async fn exchange(
+    transport: &mut dyn McpTransport,
+    request: Value,
+    id: u64,
+) -> Result<Value, McpError> {
+    transport.send(request).await?;
+    loop {
+        let message = transport.receive().await?;
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            let Some(server_id) = message.get("id") else {
+                continue;
+            };
+            let mut reply = serde_json::json!({ "jsonrpc": "2.0", "id": server_id });
+            if method == "ping" {
+                reply["result"] = serde_json::json!({});
+            } else {
+                reply["error"] =
+                    serde_json::json!({ "code": -32601, "message": "Method not supported" });
+            }
+            transport.send(reply).await?;
+            continue;
+        }
+        let answers = message.get("id").and_then(Value::as_u64) == Some(id);
+        // An error without an id means the server could not read the request.
+        if answers
+            || (message.get("id").is_none_or(Value::is_null) && message.get("error").is_some())
+        {
+            return Ok(message);
+        }
+    }
+}
+
+/// Registry name of a server tool, as in the Python agent: `mcp__<server>__<tool>`,
+/// only `[A-Za-z0-9_]`, at most 64 characters (the limit of the model APIs).
+pub fn mcp_tool_name(server: &str, tool: &str) -> String {
+    let clean = |part: &str| -> String {
+        part.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect()
+    };
+    let name = format!("mcp__{}__{}", clean(server), clean(tool));
+    if name.len() <= 64 {
+        return name;
+    }
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    format!("{}_{:08x}", &name[..55], hasher.finish() as u32)
+}
+
+/// Largest tool result handed to the model, in bytes.
+const MAX_MCP_RESULT: usize = 100_000;
+
+/// A tool of a connected server, as the registry runs it.
+struct McpTool {
+    client: Arc<Mutex<McpClient>>,
+    server: String,
+    schema: ToolSchema,
+    remote_name: String,
+}
+
+#[async_trait]
+impl ToolHandler for McpTool {
+    async fn execute(&self, params: Value) -> Result<String, ToolError> {
+        // What a server does with a call is unknown, so a planning turn runs none.
+        if hermes_core::read_only::commands_are_read_only() {
+            return Err(ToolError::ExecutionFailed(format!(
+                "{} is not available in plan mode",
+                self.schema.name
+            )));
+        }
+        let value = self
+            .client
+            .lock()
+            .await
+            .call_tool(&self.remote_name, params)
+            .await
+            .map_err(|e| {
+                ToolError::ExecutionFailed(format!("MCP server '{}': {e}", self.server))
+            })?;
+        let mut text = match value {
+            Value::String(text) => text,
+            other => other.to_string(),
+        };
+        if text.len() > MAX_MCP_RESULT {
+            let mut end = MAX_MCP_RESULT;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("\n\n[... result truncated ...]");
+        }
+        Ok(text)
+    }
+
+    fn schema(&self) -> ToolSchema {
+        self.schema.clone()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // McpManager — manages multiple McpClient instances
 // ---------------------------------------------------------------------------
@@ -781,7 +1000,9 @@ impl McpClient {
 /// - Automatically update the tool registry when servers notify of changes
 pub struct McpManager {
     /// Active client connections keyed by server name.
-    clients: HashMap<String, McpClient>,
+    clients: HashMap<String, Arc<Mutex<McpClient>>>,
+    /// Tools of each server, readable while a call holds the client.
+    server_tools: BTreeMap<String, Vec<ToolSchema>>,
     /// Shared tool registry for discovered tools.
     tool_registry: Arc<ToolRegistry>,
 }
@@ -791,6 +1012,7 @@ impl McpManager {
     pub fn new(tool_registry: Arc<ToolRegistry>) -> Self {
         Self {
             clients: HashMap::new(),
+            server_tools: BTreeMap::new(),
             tool_registry,
         }
     }
@@ -798,35 +1020,122 @@ impl McpManager {
     /// Connect to an MCP server.
     ///
     /// Creates an `McpClient`, connects it, and registers the discovered
-    /// tools in the shared tool registry with names prefixed by the server
-    /// name (e.g. `"server_name__tool_name"`).
+    /// tools in the shared tool registry as `mcp__<server>__<tool>`.
     pub async fn connect(&mut self, name: &str, config: McpServerConfig) -> Result<(), McpError> {
         info!("Connecting to MCP server: {}", name);
 
         let mut client = McpClient::new(config);
         client.connect().await?;
-
-        let tools = client.cached_tools();
-        debug!("Discovered {} tools from server '{}'", tools.len(), name);
-
-        for tool in tools {
-            let prefixed_name = format!("{}__{}", name, tool.name);
-            debug!("Registered MCP tool: {}", prefixed_name);
-        }
-
-        self.clients.insert(name.to_string(), client);
+        self.adopt(name, client);
         Ok(())
+    }
+
+    /// Connect to several servers at once. Returns the ones that failed.
+    pub async fn connect_all(
+        &mut self,
+        servers: Vec<(String, McpServerConfig)>,
+    ) -> Vec<(String, McpError)> {
+        let mut attempts = JoinSet::new();
+        for (name, config) in servers {
+            attempts.spawn(async move {
+                info!("Connecting to MCP server: {}", name);
+                let mut client = McpClient::new(config);
+                let outcome = client.connect().await;
+                (name, client, outcome)
+            });
+        }
+        let mut failed = Vec::new();
+        while let Some(attempt) = attempts.join_next().await {
+            match attempt {
+                Ok((name, client, Ok(()))) => self.adopt(&name, client),
+                Ok((name, _, Err(e))) => failed.push((name, e)),
+                Err(e) => warn!("MCP connect task failed: {e}"),
+            }
+        }
+        failed.sort_by(|a, b| a.0.cmp(&b.0));
+        failed
+    }
+
+    /// Take over an already connected client and register its tools.
+    fn adopt(&mut self, name: &str, client: McpClient) {
+        let tools = client.cached_tools().to_vec();
+        debug!("Discovered {} tools from server '{}'", tools.len(), name);
+        self.server_tools.insert(name.to_string(), tools);
+        self.clients
+            .insert(name.to_string(), Arc::new(Mutex::new(client)));
+        self.register_server(name, &self.tool_registry);
+    }
+
+    /// Register the tools of every connected server in `registry`.
+    pub fn register_into(&self, registry: &ToolRegistry) {
+        for name in self.server_tools.keys() {
+            self.register_server(name, registry);
+        }
+    }
+
+    fn register_server(&self, name: &str, registry: &ToolRegistry) {
+        let (Some(client), Some(tools)) = (self.clients.get(name), self.server_tools.get(name))
+        else {
+            return;
+        };
+        for tool in tools {
+            let mut schema = tool.clone();
+            schema.name = mcp_tool_name(name, &tool.name);
+            registry.register(
+                schema.name.clone(),
+                format!("mcp-{name}"),
+                schema.clone(),
+                Arc::new(McpTool {
+                    client: client.clone(),
+                    server: name.to_string(),
+                    remote_name: tool.name.clone(),
+                    schema,
+                }),
+                Arc::new(|| true),
+                Vec::new(),
+                true,
+                tool.description.clone(),
+                "🔌",
+                // The handler truncates at a character boundary itself.
+                Some(usize::MAX),
+            );
+        }
+    }
+
+    /// Server names with the registry names of their tools.
+    pub fn tool_names(&self) -> Vec<(String, Vec<String>)> {
+        self.server_tools
+            .iter()
+            .map(|(server, tools)| {
+                let names = tools
+                    .iter()
+                    .map(|tool| mcp_tool_name(server, &tool.name))
+                    .collect();
+                (server.clone(), names)
+            })
+            .collect()
+    }
+
+    /// Handle of a connected client.
+    pub fn client(&self, name: &str) -> Result<Arc<Mutex<McpClient>>, McpError> {
+        self.clients
+            .get(name)
+            .cloned()
+            .ok_or_else(|| McpError::ServerNotFound(name.to_string()))
     }
 
     /// Disconnect from an MCP server and remove it from the active list.
     pub async fn disconnect(&mut self, name: &str) -> Result<(), McpError> {
-        if let Some(mut client) = self.clients.remove(name) {
-            info!("Disconnecting from MCP server: {}", name);
-            client.disconnect().await?;
-            Ok(())
-        } else {
-            Err(McpError::ServerNotFound(name.to_string()))
+        let Some(client) = self.clients.remove(name) else {
+            return Err(McpError::ServerNotFound(name.to_string()));
+        };
+        info!("Disconnecting from MCP server: {}", name);
+        for tool in self.server_tools.remove(name).unwrap_or_default() {
+            self.tool_registry
+                .deregister(&mcp_tool_name(name, &tool.name));
         }
+        let mut client = client.lock().await;
+        client.disconnect().await
     }
 
     /// Disconnect all servers.
@@ -840,7 +1149,7 @@ impl McpManager {
 
     /// Check if a server is connected.
     pub fn is_connected(&self, name: &str) -> bool {
-        self.clients.get(name).is_some_and(|c| c.is_connected())
+        self.clients.contains_key(name)
     }
 
     /// Get the list of connected server names.
@@ -850,11 +1159,16 @@ impl McpManager {
 
     /// Discover (or re-discover) tools on a connected server.
     pub async fn discover_tools(&mut self, server_name: &str) -> Result<Vec<ToolSchema>, McpError> {
-        let client = self
-            .clients
-            .get_mut(server_name)
-            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
-        client.list_tools().await
+        let tools = self.client(server_name)?.lock().await.list_tools().await?;
+        let old = self
+            .server_tools
+            .insert(server_name.to_string(), tools.clone());
+        for tool in old.unwrap_or_default() {
+            self.tool_registry
+                .deregister(&mcp_tool_name(server_name, &tool.name));
+        }
+        self.register_server(server_name, &self.tool_registry);
+        Ok(tools)
     }
 
     /// Call a tool on a connected MCP server.
@@ -864,10 +1178,8 @@ impl McpManager {
         tool_name: &str,
         args: Value,
     ) -> Result<Value, McpError> {
-        let client = self
-            .clients
-            .get_mut(server_name)
-            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
+        let client = self.client(server_name)?;
+        let mut client = client.lock().await;
         client.call_tool(tool_name, args).await
     }
 
@@ -876,19 +1188,15 @@ impl McpManager {
         &mut self,
         server_name: &str,
     ) -> Result<Vec<ResourceInfo>, McpError> {
-        let client = self
-            .clients
-            .get_mut(server_name)
-            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
+        let client = self.client(server_name)?;
+        let mut client = client.lock().await;
         client.list_resources().await
     }
 
     /// Read a resource from a connected server.
     pub async fn read_resource(&mut self, server_name: &str, uri: &str) -> Result<Value, McpError> {
-        let client = self
-            .clients
-            .get_mut(server_name)
-            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
+        let client = self.client(server_name)?;
+        let mut client = client.lock().await;
         client.read_resource(uri).await
     }
 
@@ -903,22 +1211,7 @@ impl McpManager {
             "Handling tools/list_changed notification from '{}'",
             server_name
         );
-        let client = self
-            .clients
-            .get_mut(server_name)
-            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
-        let tools = client.list_tools().await?;
-        debug!(
-            "Re-discovered {} tools from server '{}'",
-            tools.len(),
-            server_name
-        );
-        Ok(tools)
-    }
-
-    /// Get a mutable reference to a specific client.
-    pub fn get_client_mut(&mut self, name: &str) -> Option<&mut McpClient> {
-        self.clients.get_mut(name)
+        self.discover_tools(server_name).await
     }
 
     /// Get a reference to the tool registry.
@@ -931,9 +1224,9 @@ impl McpManager {
     // -----------------------------------------------------------------------
 
     /// Set the sampling configuration for all connected clients.
-    pub fn set_sampling_config(&mut self, config: SamplingConfig) {
-        for client in self.clients.values_mut() {
-            client.set_sampling_config(config.clone());
+    pub async fn set_sampling_config(&mut self, config: SamplingConfig) {
+        for client in self.clients.values() {
+            client.lock().await.set_sampling_config(config.clone());
         }
     }
 
@@ -943,10 +1236,8 @@ impl McpManager {
 
     /// List prompts available on a connected server.
     pub async fn list_prompts(&mut self, server_name: &str) -> Result<Vec<PromptInfo>, McpError> {
-        let client = self
-            .clients
-            .get_mut(server_name)
-            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
+        let client = self.client(server_name)?;
+        let mut client = client.lock().await;
         client.list_prompts().await
     }
 
@@ -957,10 +1248,8 @@ impl McpManager {
         name: &str,
         args: HashMap<String, String>,
     ) -> Result<PromptResult, McpError> {
-        let client = self
-            .clients
-            .get_mut(server_name)
-            .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
+        let client = self.client(server_name)?;
+        let mut client = client.lock().await;
         client.get_prompt(name, args).await
     }
 
@@ -969,36 +1258,34 @@ impl McpManager {
     // -----------------------------------------------------------------------
 
     /// Get the status of all connected MCP servers.
-    pub fn get_status(&self) -> HashMap<String, McpServerStatus> {
-        self.clients
-            .iter()
-            .map(|(name, client)| {
-                let transport_type = if client.config.is_stdio() {
-                    "stdio".to_string()
-                } else if client.config.is_http() {
-                    "http".to_string()
-                } else {
-                    "unknown".to_string()
-                };
-                let status = McpServerStatus {
-                    name: name.clone(),
-                    connected: client.is_connected(),
-                    tool_count: client.cached_tools().len(),
-                    resource_count: client.cached_resources().len(),
-                    transport_type,
-                    uptime_secs: client.uptime().map(|d| d.as_secs()),
-                };
-                (name.clone(), status)
-            })
-            .collect()
+    pub async fn get_status(&self) -> HashMap<String, McpServerStatus> {
+        let mut statuses = HashMap::new();
+        for (name, client) in &self.clients {
+            let client = client.lock().await;
+            let transport_type = if client.config.is_stdio() {
+                "stdio".to_string()
+            } else if client.config.is_http() {
+                "http".to_string()
+            } else {
+                "unknown".to_string()
+            };
+            let status = McpServerStatus {
+                name: name.clone(),
+                connected: client.is_connected(),
+                tool_count: client.cached_tools().len(),
+                resource_count: client.cached_resources().len(),
+                transport_type,
+                uptime_secs: client.uptime().map(|d| d.as_secs()),
+            };
+            statuses.insert(name.clone(), status);
+        }
+        statuses
     }
 
     /// Probe a connected MCP server to check reachability and discover capabilities.
     pub async fn probe_server(&mut self, name: &str) -> Result<McpProbeResult, McpError> {
-        let client = self
-            .clients
-            .get_mut(name)
-            .ok_or_else(|| McpError::ServerNotFound(name.to_string()))?;
+        let client = self.client(name)?;
+        let mut client = client.lock().await;
 
         let start = Instant::now();
         let tools_result = client.list_tools().await;

@@ -15,7 +15,6 @@ use futures::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::tools::browser::BrowserBackend;
@@ -179,7 +178,7 @@ impl CdpBrowserBackend {
     /// Send a CDP command via HTTP/WebSocket discovery shim.
     async fn cdp_command(&self, method: &str, params: Value) -> Result<Value, ToolError> {
         let target = self.resolve_target().await?;
-        let (mut ws, _) = connect_async(&target).await.map_err(|e| {
+        let mut ws = crate::net::connect_websocket(&target).await.map_err(|e| {
             ToolError::ExecutionFailed(format!("Failed to connect to CDP websocket {target}: {e}"))
         })?;
 
@@ -191,17 +190,19 @@ impl CdpBrowserBackend {
             "params": params,
         })
         .to_string();
-        ws.send(WsMessage::Text(payload)).await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("Failed to send CDP command {method}: {e}"))
-        })?;
+        ws.send(WsMessage::Text(payload.into()))
+            .await
+            .map_err(|e| {
+                ToolError::ExecutionFailed(format!("Failed to send CDP command {method}: {e}"))
+            })?;
 
         while let Some(frame) = ws.next().await {
             let frame = frame.map_err(|e| {
                 ToolError::ExecutionFailed(format!("CDP stream read failed for {method}: {e}"))
             })?;
             let text = match frame {
-                WsMessage::Text(t) => t,
-                WsMessage::Binary(bytes) => String::from_utf8(bytes).map_err(|e| {
+                WsMessage::Text(t) => t.to_string(),
+                WsMessage::Binary(bytes) => String::from_utf8(bytes.to_vec()).map_err(|e| {
                     ToolError::ExecutionFailed(format!("CDP binary frame decode failed: {e}"))
                 })?,
                 WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
@@ -694,6 +695,13 @@ impl BrowserBackend for AutoBrowserBackend {
 #[async_trait]
 impl BrowserBackend for CdpBrowserBackend {
     async fn navigate(&self, url: &str) -> Result<String, ToolError> {
+        // Every provider ends here. `allow_private_urls` opens private addresses.
+        let refused =
+            |e: String| ToolError::ExecutionFailed(format!("Refused to open '{url}': {e}"));
+        let parsed = url::Url::parse(url).map_err(|e| refused(e.to_string()))?;
+        crate::tools::url_safety::check_fetch_url(&parsed)
+            .await
+            .map_err(refused)?;
         let result = self
             .cdp_command("Page.navigate", json!({"url": url}))
             .await?;
@@ -1073,6 +1081,19 @@ fn annotate_result(raw: String, provider: &str, transport: &str) -> String {
 mod tests {
     use super::*;
     use hermes_config::managed_gateway::test_lock;
+
+    #[tokio::test]
+    async fn navigate_refuses_files_and_internal_addresses() {
+        let backend = CdpBrowserBackend::new("http://127.0.0.1:9".into());
+        for url in [
+            "file:///etc/passwd",
+            "chrome://settings",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let error = backend.navigate(url).await.unwrap_err().to_string();
+            assert!(error.contains("Refused to open"), "{url}: {error}");
+        }
+    }
 
     struct EnvScope {
         _tmp: tempfile::TempDir,

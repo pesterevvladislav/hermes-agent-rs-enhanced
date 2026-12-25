@@ -31,6 +31,14 @@ fn cron_poll_interval() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Why a run failed: the agent did not start, or it ended on an error.
+fn run_failure(outcome: &Result<AgentResult, CronError>) -> Option<String> {
+    match outcome {
+        Ok(result) => result.error.clone(),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CronError
 // ---------------------------------------------------------------------------
@@ -95,6 +103,11 @@ impl CronScheduler {
             stop_notify: Arc::new(Notify::new()),
             running: Arc::new(Mutex::new(false)),
         }
+    }
+
+    /// How many jobs run now.
+    pub fn running_jobs(&self) -> usize {
+        self.runner.running_jobs()
     }
 
     /// Receive [`CronCompletionEvent`] on every finished run (scheduled or manual).
@@ -181,68 +194,108 @@ impl CronScheduler {
                     }
                 }
 
+                // The disk is the store that the `cronjob` tool and `hermes cron` write.
+                if let Err(e) = Self::sync(&jobs, &persistence).await {
+                    tracing::error!("Failed to read cron jobs: {e}");
+                    continue;
+                }
                 let now = Utc::now();
-                let mut guard = jobs.lock().await;
-                let due_job_ids: Vec<String> = guard
-                    .iter()
-                    .filter(|(_, job)| job.is_due(now))
-                    .map(|(id, _)| id.clone())
+                let due: Vec<CronJob> = jobs
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|job| job.is_due(now))
+                    .cloned()
                     .collect();
 
-                for job_id in due_job_ids {
-                    let job = guard.get(&job_id).cloned();
-                    if let Some(mut job) = job {
-                        drop(&mut guard);
+                for mut job in due {
+                    // Claim the run before it starts, so that no other scheduler repeats it.
+                    job.next_run = job.compute_next_run(now);
+                    if let Err(e) = persistence.save_job(&job).await {
+                        tracing::error!("Failed to persist job '{}': {}", job.id, e);
+                        continue;
+                    }
 
-                        // Run the job
-                        tracing::info!(
-                            "Executing cron job '{}' ({})",
-                            job.name.as_deref().unwrap_or(&job.id),
-                            job.id
-                        );
-                        match runner.run_job(&job).await {
-                            Ok(result) => {
-                                tracing::info!(
-                                    "Cron job '{}' completed successfully (turns: {})",
-                                    job.id,
-                                    result.total_turns
-                                );
-                                Self::emit_completion(
-                                    &completion_tx,
-                                    &job,
-                                    "schedule",
-                                    Ok(&result),
-                                );
-                                job.mark_executed(now);
-                            }
-                            Err(e) => {
-                                tracing::error!("Cron job '{}' failed: {}", job.id, e);
-                                Self::emit_completion(
-                                    &completion_tx,
-                                    &job,
-                                    "schedule",
-                                    Err(e.to_string()),
-                                );
-                                job.mark_failed();
-                            }
+                    tracing::info!(
+                        "Executing cron job '{}' ({})",
+                        job.name.as_deref().unwrap_or(&job.id),
+                        job.id
+                    );
+                    let outcome = runner.run_job(&job).await;
+                    match &outcome {
+                        Ok(result) => {
+                            tracing::info!(
+                                "Cron job '{}' ended (turns: {})",
+                                job.id,
+                                result.total_turns
+                            );
+                            Self::emit_completion(&completion_tx, &job, "schedule", Ok(result));
                         }
-
-                        // Update the job in memory and persist
-                        guard = jobs.lock().await;
-                        guard.insert(job.id.clone(), job.clone());
-                        drop(&mut guard);
-
-                        if let Err(e) = persistence.save_job(&job).await {
-                            tracing::error!("Failed to persist job '{}': {}", job.id, e);
+                        Err(e) => {
+                            tracing::error!("Cron job '{}' failed: {}", job.id, e);
+                            Self::emit_completion(
+                                &completion_tx,
+                                &job,
+                                "schedule",
+                                Err(e.to_string()),
+                            );
                         }
+                    }
 
-                        guard = jobs.lock().await;
+                    // The job can be changed or removed while it ran: mark the stored one.
+                    if let Err(e) = Self::sync(&jobs, &persistence).await {
+                        tracing::error!("Failed to read cron jobs: {e}");
+                    }
+                    let Some(mut stored) = jobs.lock().await.get(&job.id).cloned() else {
+                        continue;
+                    };
+                    match run_failure(&outcome) {
+                        None => {
+                            stored.mark_executed(now);
+                        }
+                        Some(error) => stored.mark_failed(now, error),
+                    }
+                    jobs.lock().await.insert(stored.id.clone(), stored.clone());
+                    if let Err(e) = persistence.save_job(&stored).await {
+                        tracing::error!("Failed to persist job '{}': {}", stored.id, e);
                     }
                 }
             }
 
             tracing::info!("Scheduler loop exited");
         });
+    }
+
+    /// Replace the jobs in memory with the jobs in the store: another process or the
+    /// `cronjob` tool writes the store while this scheduler runs.
+    async fn sync(
+        jobs: &Mutex<HashMap<String, CronJob>>,
+        persistence: &Arc<dyn JobPersistence>,
+    ) -> Result<(), CronError> {
+        let mut guard = jobs.lock().await;
+        let stored = persistence
+            .load_jobs()
+            .await
+            .map_err(|e| CronError::Persistence(e.to_string()))?;
+        *guard = stored
+            .into_iter()
+            .map(|job| (job.id.clone(), job))
+            .collect();
+        Ok(())
+    }
+
+    /// Run the job at the next tick of the running scheduler, whatever its schedule.
+    pub async fn trigger_job(&self, id: &str) -> Result<(), CronError> {
+        let mut job = self
+            .get_job(id)
+            .await
+            .ok_or_else(|| CronError::JobNotFound(id.to_string()))?;
+        if job.status == JobStatus::Completed {
+            return Err(CronError::JobCompleted(id.to_string()));
+        }
+        job.status = JobStatus::Active;
+        job.next_run = Some(Utc::now());
+        self.update_job(id, job).await
     }
 
     /// Stop the scheduler loop.
@@ -309,14 +362,23 @@ impl CronScheduler {
         Ok(id)
     }
 
+    /// Read the store into memory; on a read error the jobs in memory stay.
+    async fn refresh(&self) {
+        if let Err(e) = Self::sync(&self.jobs, &self.persistence).await {
+            tracing::warn!("Failed to read cron jobs: {e}");
+        }
+    }
+
     /// List all registered cron jobs.
     pub async fn list_jobs(&self) -> Vec<CronJob> {
+        self.refresh().await;
         let guard = self.jobs.lock().await;
         guard.values().cloned().collect()
     }
 
     /// Get a specific job by ID.
     pub async fn get_job(&self, id: &str) -> Option<CronJob> {
+        self.refresh().await;
         let guard = self.jobs.lock().await;
         guard.get(id).cloned()
     }
@@ -326,6 +388,7 @@ impl CronScheduler {
         // Validate the updated job
         updated.validate().map_err(CronError::InvalidJob)?;
 
+        self.refresh().await;
         let mut guard = self.jobs.lock().await;
         if !guard.contains_key(id) {
             return Err(CronError::JobNotFound(id.to_string()));
@@ -352,6 +415,7 @@ impl CronScheduler {
 
     /// Pause a cron job.
     pub async fn pause_job(&self, id: &str) -> Result<(), CronError> {
+        self.refresh().await;
         let mut guard = self.jobs.lock().await;
         let job = guard
             .get_mut(id)
@@ -365,15 +429,14 @@ impl CronScheduler {
         }
 
         job.status = JobStatus::Paused;
+        let job = job.clone();
         drop(guard);
 
         // Persist the change
-        if let Some(job) = self.get_job(id).await {
-            self.persistence
-                .save_job(&job)
-                .await
-                .map_err(|e| CronError::Persistence(e.to_string()))?;
-        }
+        self.persistence
+            .save_job(&job)
+            .await
+            .map_err(|e| CronError::Persistence(e.to_string()))?;
 
         tracing::info!("Paused cron job '{}'", id);
         Ok(())
@@ -381,6 +444,7 @@ impl CronScheduler {
 
     /// Resume a paused cron job.
     pub async fn resume_job(&self, id: &str) -> Result<(), CronError> {
+        self.refresh().await;
         let mut guard = self.jobs.lock().await;
         let job = guard
             .get_mut(id)
@@ -395,15 +459,14 @@ impl CronScheduler {
 
         job.status = JobStatus::Active;
         job.next_run = job.compute_next_run(Utc::now());
+        let job = job.clone();
         drop(guard);
 
         // Persist the change
-        if let Some(job) = self.get_job(id).await {
-            self.persistence
-                .save_job(&job)
-                .await
-                .map_err(|e| CronError::Persistence(e.to_string()))?;
-        }
+        self.persistence
+            .save_job(&job)
+            .await
+            .map_err(|e| CronError::Persistence(e.to_string()))?;
 
         tracing::info!("Resumed cron job '{}'", id);
         Ok(())
@@ -411,6 +474,7 @@ impl CronScheduler {
 
     /// Remove a cron job.
     pub async fn remove_job(&self, id: &str) -> Result<(), CronError> {
+        self.refresh().await;
         let mut guard = self.jobs.lock().await;
         if guard.remove(id).is_none() {
             return Err(CronError::JobNotFound(id.to_string()));
@@ -432,49 +496,39 @@ impl CronScheduler {
     /// The job is executed regardless of its schedule or status (except
     /// Completed jobs). The run count is not incremented for manual triggers.
     pub async fn run_job(&self, id: &str) -> Result<AgentResult, CronError> {
-        let job = {
-            let guard = self.jobs.lock().await;
-            guard
-                .get(id)
-                .cloned()
-                .ok_or_else(|| CronError::JobNotFound(id.to_string()))?
-        };
+        let job = self
+            .get_job(id)
+            .await
+            .ok_or_else(|| CronError::JobNotFound(id.to_string()))?;
 
         if job.status == JobStatus::Completed {
             return Err(CronError::JobCompleted(id.to_string()));
         }
 
         tracing::info!("Manually triggering cron job '{}'", id);
-        let run_result = self.runner.run_job(&job).await;
-        match &run_result {
+        let outcome = self.runner.run_job(&job).await;
+        match &outcome {
             Ok(result) => Self::emit_completion(&self.completion_tx, &job, "manual", Ok(result)),
             Err(e) => {
                 Self::emit_completion(&self.completion_tx, &job, "manual", Err(e.to_string()))
             }
         }
-        let result = run_result?;
 
-        // Update last_run but don't increment run_count for manual triggers
-        {
-            let mut guard = self.jobs.lock().await;
-            if let Some(j) = guard.get_mut(id) {
-                j.last_run = Some(Utc::now());
-                if j.status == JobStatus::Failed {
-                    // Reset status to Active on successful manual run
-                    j.status = JobStatus::Active;
-                }
+        // Record the run, failed or not; a manual run does not count against `repeat`.
+        if let Some(mut job) = self.get_job(id).await {
+            job.last_run = Some(Utc::now());
+            job.last_error = run_failure(&outcome);
+            if job.status == JobStatus::Failed && job.last_error.is_none() {
+                job.status = JobStatus::Active;
             }
-        }
-
-        // Persist the updated job
-        if let Some(job) = self.get_job(id).await {
             self.persistence
                 .save_job(&job)
                 .await
                 .map_err(|e| CronError::Persistence(e.to_string()))?;
+            self.jobs.lock().await.insert(job.id.clone(), job);
         }
 
-        Ok(result)
+        outcome
     }
 }
 

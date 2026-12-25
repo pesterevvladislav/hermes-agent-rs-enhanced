@@ -1,14 +1,12 @@
-//! Real clarify backend: returns JSON signal for the agent loop to ask the user.
+//! The `clarify` backend of a program without a user to ask.
 
 use async_trait::async_trait;
-use serde_json::json;
 
 use crate::tools::clarify::ClarifyBackend;
 use hermes_core::ToolError;
 
-/// Clarify backend that returns a JSON signal for the CLI/gateway layer
-/// to present the question to the user. The actual UI interaction is
-/// handled by the caller.
+/// What `register_builtin_tools` installs. A program with a user replaces it with
+/// `register_clarify`; without one the model must not wait for an answer.
 pub struct SignalClarifyBackend;
 
 impl SignalClarifyBackend {
@@ -25,15 +23,9 @@ impl Default for SignalClarifyBackend {
 
 #[async_trait]
 impl ClarifyBackend for SignalClarifyBackend {
-    async fn ask(&self, question: &str, choices: Option<&[String]>) -> Result<String, ToolError> {
-        // Return a structured JSON response that signals the agent loop
-        // to pause and ask the user for input.
-        let result = json!({
-            "type": "clarify_request",
-            "question": question,
-            "choices": choices.unwrap_or(&[]),
-            "awaiting_response": true,
-        });
-        Ok(result.to_string())
+    async fn ask(&self, _question: &str, _choices: Option<&[String]>) -> Result<String, ToolError> {
+        Err(ToolError::ExecutionFailed(
+            "nobody can answer in this run: decide yourself and say what you assumed".to_string(),
+        ))
     }
 }

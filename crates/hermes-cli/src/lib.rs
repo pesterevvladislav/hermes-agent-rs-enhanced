@@ -26,6 +26,7 @@
 //! - CLI argument parsing via clap (9.7)
 //! - Theme/skin engine (9.8)
 
+mod acp_agent;
 pub mod app;
 pub mod auth;
 pub mod banner;
@@ -36,22 +37,34 @@ pub mod commands;
 pub mod copilot_auth;
 pub mod doctor;
 pub mod env_loader;
+mod extra_commands;
 pub mod gateway_cmd;
+pub mod gateway_restart;
+pub mod gateway_runtime;
+mod gateway_slash;
+mod goal;
+pub mod i18n;
 pub mod live_messaging;
 pub mod lumio;
+pub mod markdown;
 pub mod mcp_config;
+pub mod model_catalog;
 pub mod model_switch;
 pub mod pairing_store;
+mod plan;
 pub mod profiles;
 pub mod providers;
 pub mod setup;
 pub mod skills_config;
 pub mod skin_engine;
+pub mod syntax;
+pub mod telegram_onboarding;
 pub mod theme;
 pub mod tools_config;
 pub mod tui;
 pub mod update;
 pub mod webhook_delivery;
+pub mod worktree;
 
 // Re-export primary types
 pub use app::App;
@@ -60,4 +73,4 @@ pub use claw_migrate::{run_migration, MigrateOptions, MigrationResult};
 pub use cli::{Cli, CliCommand};
 pub use commands::CommandResult;
 pub use theme::Theme;
-pub use tui::{Event, InputMode, ToolOutputSection, Tui};
+pub use tui::{Event, ToolOutputSection, Tui};

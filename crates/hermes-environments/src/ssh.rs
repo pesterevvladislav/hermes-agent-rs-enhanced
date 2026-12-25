@@ -74,11 +74,7 @@ impl SshBackend {
     }
 
     fn truncate_output(&self, s: String) -> String {
-        if s.len() > self.max_output_size {
-            s[..self.max_output_size].to_string()
-        } else {
-            s
-        }
+        hermes_core::output::truncate_head_tail(&s, self.max_output_size)
     }
 }
 
@@ -317,6 +313,16 @@ mod tests {
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"2222".to_string()));
         assert!(args.contains(&"example.com".to_string()));
+    }
+
+    #[test]
+    fn long_cyrillic_output_is_cut_between_letters_and_keeps_the_end() {
+        let backend = SshBackend::new("example.com".to_string(), 22, None, None, 120, 200);
+
+        let cut = backend.truncate_output(format!("x{}END", "я".repeat(60_000)));
+
+        assert!(cut.len() <= 200);
+        assert!(cut.starts_with("xя") && cut.ends_with("END"), "{cut}");
     }
 
     #[test]

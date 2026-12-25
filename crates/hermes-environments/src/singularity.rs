@@ -83,11 +83,7 @@ impl SingularityBackend {
     }
 
     fn truncate_output(&self, s: String) -> String {
-        if s.len() > self.max_output_size {
-            s[..self.max_output_size].to_string()
-        } else {
-            s
-        }
+        hermes_core::output::truncate_head_tail(&s, self.max_output_size)
     }
 
     /// Build the common singularity exec arguments.
@@ -155,6 +151,8 @@ impl TerminalBackend for SingularityBackend {
         let result = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
             let mut cmd = TokioCommand::new(&binary);
             cmd.args(&args);
+            // `exec` hands our environment into the container.
+            hermes_core::secret_env::scrub_secret_env(&mut cmd);
 
             if background {
                 cmd.stdin(std::process::Stdio::null());

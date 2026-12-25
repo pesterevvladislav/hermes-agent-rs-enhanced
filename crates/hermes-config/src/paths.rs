@@ -21,6 +21,15 @@ pub fn hermes_home() -> PathBuf {
     }
 }
 
+/// The home that holds `profiles/`: `home` itself, or the home above it when
+/// `home` is one of those profiles.
+pub fn root_home(home: &Path) -> &Path {
+    home.parent()
+        .filter(|parent| parent.ends_with("profiles"))
+        .and_then(Path::parent)
+        .unwrap_or(home)
+}
+
 /// Best-effort user home (`$HOME` / `%USERPROFILE%`), for `~/.hermes`.
 fn user_home_dir() -> PathBuf {
     directories::UserDirs::new()
@@ -108,6 +117,21 @@ pub fn auth_json_path() -> PathBuf {
     hermes_home().join("auth.json")
 }
 
+/// Write a file that holds secrets (`.env`, `config.yaml`, tokens) with mode
+/// `0600`, also when the file already exists.
+pub fn write_secret_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(contents.as_ref())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -115,6 +139,36 @@ pub fn auth_json_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_is_private_when_new_and_when_it_exists() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+
+        write_secret_file(&path, "first and longer").unwrap();
+        assert_eq!(mode(), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_secret_file(&path, "second").unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_yaml_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        crate::save_config_yaml(&path, &crate::GatewayConfig::default()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn hermes_home_respects_env() {

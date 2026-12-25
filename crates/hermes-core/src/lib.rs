@@ -3,11 +3,20 @@
 //! Foundation crate defining all shared types, traits, and error types
 //! used across the hermes-agent-rust workspace.
 
+pub mod approval_chat;
+pub mod checkpoints;
 pub mod errors;
+pub mod output;
+pub mod read_only;
+pub mod secret_env;
+pub mod session_scope;
+pub mod session_topic;
 pub mod tool_call_parser;
+pub mod tool_cancel;
 pub mod tool_schema;
 pub mod traits;
 pub mod types;
+pub mod undone;
 
 #[cfg(test)]
 pub mod test_generators;
@@ -28,8 +37,8 @@ pub use tool_schema::{tool_schema, JsonSchema, ToolSchema};
 
 // Re-export trait definitions
 pub use traits::{
-    AgentService, LlmProvider, MemoryProvider, PlatformAdapter, SkillProvider, TerminalBackend,
-    ToolHandler,
+    AgentService, BackgroundJob, LlmProvider, MemoryProvider, PlatformAdapter, SkillProvider,
+    TerminalBackend, ToolHandler,
 };
 
 // Re-export AgentService supporting types
@@ -41,5 +50,5 @@ pub use tool_call_parser::{
     HermesToolCallParser, ToolCallParser,
 };
 
-// Re-export ParseMode from traits
-pub use traits::ParseMode;
+// Re-export the options of a send from traits
+pub use traits::{ParseMode, SendOptions};

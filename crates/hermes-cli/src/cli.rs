@@ -30,6 +30,7 @@
 //! hermes update / version         # update & version info
 //! hermes completion               # shell completions
 //! hermes uninstall                # uninstall helper
+//! hermes send                     # send a Telegram message (--to telegram:CHAT[:THREAD])
 //! ```
 
 use clap::{Parser, Subcommand};
@@ -69,8 +70,8 @@ pub enum CliCommand {
     Serve {
         /// Action: "start", "stop", or "status" (defaults to "start").
         action: Option<String>,
-        /// Host for API server bind address.
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Host for API server bind address. Any host but loopback needs HERMES_HTTP_API_KEY.
+        #[arg(long, default_value = "127.0.0.1")]
         host: String,
         /// Port for API server bind address.
         #[arg(long, default_value = "3000")]
@@ -142,14 +143,25 @@ pub enum CliCommand {
     /// Examples:
     ///   hermes gateway start            — start the gateway
     ///   hermes gateway status           — check gateway status
+    ///   hermes gateway restart --detach — replace the running gateway when its work is done
     ///   hermes gateway setup            — interactive platform setup
     ///   hermes gateway setup whatsapp   — WhatsApp-specific setup
     Gateway {
-        /// Action: "start", "stop", "status", or "setup".
+        /// Action: "start", "stop", "restart", "status", or "setup".
         action: Option<String>,
         /// Platform name for setup (e.g. "whatsapp", "telegram").
         #[arg(long)]
         platform: Option<String>,
+        /// With "restart": a separate process waits until the gateway has no work, starts the
+        /// new one and goes back to the previous binary when the new one does not start.
+        #[arg(long)]
+        detach: bool,
+        /// With "restart --detach": the binary of the new gateway (default: this one).
+        #[arg(long, value_name = "PATH")]
+        binary: Option<std::path::PathBuf>,
+        /// The separate process that "restart --detach" starts.
+        #[arg(long, hide = true, conflicts_with = "detach")]
+        deploy: bool,
     },
 
     // ── Configuration & Model ───────────────────────────────────────
@@ -190,10 +202,14 @@ pub enum CliCommand {
     /// Examples:
     ///   hermes auth login               — login to default provider
     ///   hermes auth login lumio          — login to Lumio
+    ///   hermes auth login anthropic      — authorize a Claude subscription
+    ///   hermes auth login openai-codex   — authorize Codex with a device code
+    ///   hermes auth login-key anthropic  — use an Anthropic API key
+    ///   hermes auth import openrouter    — import an API key from the local auth.json
     ///   hermes auth logout openai       — logout from OpenAI
     ///   hermes auth status              — show auth status
     Auth {
-        /// Action: "login", "logout", "status".
+        /// Action: login, login-key, import, logout, status.
         action: Option<String>,
         /// Provider: openai/anthropic/lumio/copilot/telegram/weixin.
         provider: Option<String>,
@@ -210,6 +226,8 @@ pub enum CliCommand {
     Tools {
         /// Action: "list", "enable <name>", or "disable <name>".
         action: Option<String>,
+        /// Tool or toolset of `enable` and `disable`.
+        name: Option<String>,
     },
 
     /// MCP server management.
@@ -334,6 +352,9 @@ pub enum CliCommand {
     Backup {
         /// Output path for backup archive.
         output: Option<String>,
+        /// Put keys and tokens (.env, auth.json, auth/) into the archive too.
+        #[arg(long)]
+        secrets: bool,
     },
 
     /// Import configuration from backup.
@@ -360,6 +381,25 @@ pub enum CliCommand {
         #[arg(long)]
         yes: bool,
     },
+
+    /// Send a text message to Telegram.
+    ///
+    /// Examples:
+    ///   hermes-rs send --to telegram:123456789 "hello"
+    ///   hermes-rs send -q --to telegram:-1001234567890:42 "hello topic"
+    ///   echo "report" | hermes-rs send --to telegram:123456789
+    Send {
+        /// Target: `telegram:CHAT_ID[:THREAD_ID]` (THREAD_ID is a forum topic).
+        #[arg(long)]
+        to: String,
+
+        /// Print nothing on success (an error is still printed, exit code 1).
+        #[arg(short = 'q', long)]
+        quiet: bool,
+
+        /// Message text; read from stdin when absent.
+        text: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +421,19 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 
+    /// Start the native terminal UI (also the default).
+    #[arg(long)]
+    pub tui: bool,
+
+    /// Use the terminal's native scrollback for the TUI transcript.
+    #[arg(long, visible_alias = "tui-native")]
+    pub native: bool,
+
+    /// Use the alternate screen with the built-in mouse selection
+    /// (same as HERMES_TUI_INLINE=0).
+    #[arg(long)]
+    pub fullscreen: bool,
+
     /// Enable verbose / debug logging.
     #[arg(short = 'v', long, global = true)]
     pub verbose: bool,
@@ -394,14 +447,105 @@ pub struct Cli {
     pub model: Option<String>,
 
     /// Override the personality / persona.
-    #[arg(short = 'p', long, global = true)]
+    #[arg(long, global = true)]
     pub personality: Option<String>,
+
+    /// Use the profile `<home>/profiles/NAME`: its config, sessions and skills.
+    #[arg(short = 'p', long, global = true, value_name = "NAME")]
+    pub profile: Option<String>,
+
+    /// Override the provider of the model (e.g. "openrouter").
+    #[arg(long = "provider", global = true, value_name = "PROVIDER")]
+    pub provider_override: Option<String>,
+
+    /// Enable only these toolsets (comma-separated).
+    #[arg(short = 't', long, global = true)]
+    pub toolsets: Option<String>,
+
+    /// Preload skills (repeat the flag or separate the names with commas).
+    #[arg(short = 's', long, global = true, value_delimiter = ',')]
+    pub skills: Vec<String>,
+
+    /// Send one prompt, print only the answer and exit (for scripts). A
+    /// dangerous command does not run unless the configuration allows it.
+    #[arg(short = 'z', long, value_name = "PROMPT")]
+    pub oneshot: Option<String>,
+
+    /// Work in a new git worktree of this repository.
+    #[arg(short = 'w', long, global = true)]
+    pub worktree: bool,
+
+    /// Resume a saved chat: an id, a unique id prefix or `latest` (the value
+    /// when none is given). The value is attached with `=`; `main` rewrites
+    /// `--resume ID` to that form (see [`Cli::normalize_args`]).
+    #[arg(long, value_name = "ID", num_args = 0..=1, require_equals = true, default_missing_value = "latest")]
+    pub resume: Option<String>,
+
+    /// Resume the newest saved chat (same as `--resume latest`).
+    #[arg(short = 'c', long = "continue")]
+    pub continue_session: bool,
 }
 
 impl Cli {
     /// Return the effective command, defaulting to `CliCommand::Hermes`.
     pub fn effective_command(&self) -> CliCommand {
-        self.command.clone().unwrap_or(CliCommand::Hermes)
+        match &self.oneshot {
+            // `-z PROMPT` is `chat -q PROMPT`: same log file, same setup.
+            Some(prompt) if self.command.is_none() => CliCommand::Chat {
+                query: Some(prompt.clone()),
+                preload_skill: None,
+                yolo: false,
+            },
+            _ => self.command.clone().unwrap_or(CliCommand::Hermes),
+        }
+    }
+
+    /// The session to resume at start: `--resume [ID]` wins over `--continue`.
+    pub fn resume_spec(&self) -> Option<String> {
+        self.resume
+            .clone()
+            .or_else(|| self.continue_session.then(|| "latest".to_owned()))
+    }
+
+    /// Rewrite `--resume ID` to `--resume=ID`. `--resume` takes an optional
+    /// value, and clap would otherwise let it swallow a subcommand name
+    /// (`--resume serve`); a following flag or subcommand name stays as it is,
+    /// so a bare `--resume` means `latest`. A session id equal to a subcommand
+    /// name needs the `=` form.
+    pub fn normalize_args<I>(args: I) -> Vec<std::ffi::OsString>
+    where
+        I: IntoIterator,
+        I::Item: Into<std::ffi::OsString>,
+    {
+        use clap::CommandFactory;
+
+        let command = Cli::command();
+        let mut args = args.into_iter().map(Into::into).peekable();
+        let mut out = Vec::new();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                out.push(arg);
+                out.extend(args);
+                break;
+            }
+            if arg == "--resume" {
+                let value = args.peek().and_then(|next| next.to_str()).filter(|next| {
+                    !next.starts_with('-')
+                        && !command.get_subcommands().any(|sub| {
+                            sub.get_name() == *next || sub.get_all_aliases().any(|a| a == *next)
+                        })
+                });
+                if let Some(value) = value {
+                    let mut joined = std::ffi::OsString::from("--resume=");
+                    joined.push(value);
+                    args.next();
+                    out.push(joined);
+                    continue;
+                }
+            }
+            out.push(arg);
+        }
+        out
     }
 }
 
@@ -409,6 +553,47 @@ impl Cli {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    fn parse_args(args: &[&str]) -> Cli {
+        let argv = std::iter::once("hermes").chain(args.iter().copied());
+        Cli::try_parse_from(Cli::normalize_args(argv)).unwrap()
+    }
+
+    #[test]
+    fn resume_flag_forms_parse() {
+        let resume = |args: &[&str]| parse_args(args).resume_spec();
+        assert_eq!(resume(&[]), None);
+        assert_eq!(resume(&["--resume"]).as_deref(), Some("latest"));
+        assert_eq!(resume(&["--resume", "latest"]).as_deref(), Some("latest"));
+        assert_eq!(
+            resume(&["--resume", "1a2b3c4d"]).as_deref(),
+            Some("1a2b3c4d")
+        );
+        assert_eq!(resume(&["--resume=1a2b3c4d"]).as_deref(), Some("1a2b3c4d"));
+        assert_eq!(resume(&["--continue"]).as_deref(), Some("latest"));
+        assert_eq!(resume(&["-c"]).as_deref(), Some("latest"));
+        assert_eq!(resume(&["-c", "--tui"]).as_deref(), Some("latest"));
+        assert_eq!(resume(&["--resume", "--tui"]).as_deref(), Some("latest"));
+        // An explicit id wins over `--continue`.
+        assert_eq!(resume(&["-c", "--resume", "abc"]).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn resume_without_value_keeps_the_subcommand() {
+        let cli = parse_args(&["--resume", "serve"]);
+        assert!(
+            matches!(cli.command, Some(CliCommand::Serve { .. })),
+            "`--resume serve` must not eat the subcommand: {cli:?}"
+        );
+        assert_eq!(cli.resume_spec().as_deref(), Some("latest"));
+        let cli = parse_args(&["--resume=abc", "chat"]);
+        assert!(matches!(cli.command, Some(CliCommand::Chat { .. })));
+        assert_eq!(cli.resume_spec().as_deref(), Some("abc"));
+        // The id sits after `--`: it is never rewritten.
+        let args = Cli::normalize_args(["hermes", "chat", "--", "--resume", "x"]);
+        assert_eq!(args.last().and_then(|a| a.to_str()), Some("x"));
+        assert_eq!(args.len(), 5);
+    }
 
     #[test]
     fn cli_parse_default() {
@@ -453,7 +638,7 @@ mod tests {
                 no_cron,
             }) => {
                 assert!(action.is_none());
-                assert_eq!(host, "0.0.0.0");
+                assert_eq!(host, "127.0.0.1");
                 assert_eq!(port, 3000);
                 assert!(!no_gateway);
                 assert!(!no_cron);
@@ -588,5 +773,96 @@ mod tests {
         assert!(Cli::try_parse_from(vec!["hermes", "memory-setup"]).is_err());
         assert!(Cli::try_parse_from(vec!["hermes", "pairing"]).is_err());
         assert!(Cli::try_parse_from(vec!["hermes", "webhook"]).is_err());
+    }
+
+    #[test]
+    fn cli_parse_send_text_to_topic() {
+        let cli = Cli::try_parse_from(vec![
+            "hermes",
+            "send",
+            "--to",
+            "telegram:1234567890:42",
+            "hello topic",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(CliCommand::Send { to, quiet, text }) => {
+                assert_eq!(to, "telegram:1234567890:42");
+                assert!(!quiet);
+                assert_eq!(text.as_deref(), Some("hello topic"));
+            }
+            _ => panic!("Expected Send command"),
+        }
+    }
+
+    #[test]
+    fn cli_parse_send_quiet_flag_in_both_forms() {
+        for flag in ["-q", "--quiet"] {
+            let cli =
+                Cli::try_parse_from(vec!["hermes", "send", flag, "--to", "telegram:123", "hi"])
+                    .unwrap();
+            match cli.command {
+                Some(CliCommand::Send { quiet, .. }) => assert!(quiet, "{flag}"),
+                _ => panic!("Expected Send command"),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_parse_send_text_is_optional_for_stdin() {
+        let cli = Cli::try_parse_from(vec!["hermes", "send", "--to", "telegram:123"]).unwrap();
+        match cli.command {
+            Some(CliCommand::Send { text, .. }) => assert!(text.is_none()),
+            _ => panic!("Expected Send command"),
+        }
+    }
+
+    #[test]
+    fn cli_parse_send_requires_a_target() {
+        assert!(Cli::try_parse_from(vec!["hermes", "send", "hello"]).is_err());
+    }
+
+    /// Names listed on the `Subcommands:` line of the self-guidance block.
+    fn guidance_subcommands() -> Vec<String> {
+        hermes_agent::agent_loop::HERMES_RS_SELF_GUIDANCE
+            .lines()
+            .find_map(|line| line.strip_prefix("Subcommands: "))
+            .expect("the block has a `Subcommands:` line")
+            .split(", ")
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn self_guidance_names_every_clap_subcommand() {
+        use clap::CommandFactory;
+
+        let listed = guidance_subcommands();
+        let command = Cli::command();
+        for sub in command.get_subcommands() {
+            let name = sub.get_name();
+            if name == "help" {
+                continue;
+            }
+            assert!(
+                listed.iter().any(|l| l == name),
+                "HERMES_RS_SELF_GUIDANCE does not name the subcommand `{name}`"
+            );
+        }
+        assert!(listed.iter().any(|l| l == "send"));
+    }
+
+    #[test]
+    fn self_guidance_names_only_real_subcommands() {
+        use clap::CommandFactory;
+
+        let command = Cli::command();
+        let real: Vec<&str> = command.get_subcommands().map(|s| s.get_name()).collect();
+        for name in guidance_subcommands() {
+            assert!(
+                real.contains(&name.as_str()),
+                "HERMES_RS_SELF_GUIDANCE names `{name}`, which is not a subcommand"
+            );
+        }
     }
 }

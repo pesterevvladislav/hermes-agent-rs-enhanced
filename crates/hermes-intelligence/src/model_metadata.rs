@@ -45,48 +45,163 @@ pub struct ModelMetadataEntry {
 // Static default context lengths (thin fallback)
 // ---------------------------------------------------------------------------
 
-/// Known model context lengths — broad family patterns only.
+/// Known model context lengths — family patterns, matched with `contains` on
+/// the lower-cased model name, longest key first (a specific key must be
+/// strictly longer than its catch-all). Same entries as `DEFAULT_CONTEXT_LENGTHS`
+/// of the Python reference (`agent/model_metadata.py`), keys lower-cased.
 /// Provider-specific resolution should use live APIs first.
 static DEFAULT_CONTEXT_LENGTHS: &[(&str, u64)] = &[
-    // Claude 4.6 (1M context)
+    // Anthropic: bare ids only. Haiku 4.5 and older fall to the catch-all.
+    ("claude-fable-5", 1_000_000),
+    ("claude-fable", 1_000_000),
+    ("claude-mythos", 1_000_000),
+    ("claude-opus-5", 1_000_000),
+    ("claude-sonnet-5", 1_000_000),
+    ("claude-haiku-5", 1_000_000),
+    ("claude-opus-4-8", 1_000_000),
+    ("claude-opus-4.8", 1_000_000),
+    ("claude-opus-4-7", 1_000_000),
+    ("claude-opus-4.7", 1_000_000),
     ("claude-opus-4-6", 1_000_000),
     ("claude-sonnet-4-6", 1_000_000),
     ("claude-opus-4.6", 1_000_000),
     ("claude-sonnet-4.6", 1_000_000),
-    // Older Claude
     ("claude", 200_000),
-    // OpenAI
+    // OpenAI direct API. 5.4-nano/-mini are 400k, not 1.05M; the Codex spark
+    // model is listed so that "gpt-5" (400k) does not win.
+    ("gpt-6.3-astra", 1_050_000),
+    ("gpt-6.2-astra", 1_050_000),
+    ("gpt-6.2-sol", 1_050_000),
+    ("gpt-6-astra", 1_050_000),
+    ("gpt-6.1-sol", 1_050_000),
+    ("gpt-6.1-terra", 1_050_000),
+    ("gpt-6-sol", 1_050_000),
+    ("gpt-6-luna", 1_050_000),
+    ("gpt-5.6", 1_050_000),
+    ("gpt-5.6-luna", 1_050_000),
+    ("gpt-5.6-terra", 1_050_000),
+    ("gpt-5.6-sol", 1_050_000),
+    ("gpt-5.5", 1_050_000),
+    ("gpt-5.4-nano", 400_000),
+    ("gpt-5.4-mini", 400_000),
+    ("gpt-5.4", 1_050_000),
+    ("gpt-5.3-codex-spark", 128_000),
+    ("gpt-5.1-chat", 128_000),
+    ("gpt-5", 400_000),
     ("gpt-4.1", 1_047_576),
-    ("gpt-5", 128_000),
     ("gpt-4", 128_000),
     // Google
     ("gemini", 1_048_576),
+    ("gemma-4", 256_000),
+    ("gemma4", 256_000),
     ("gemma-4-31b", 256_000),
     ("gemma-3", 131_072),
     ("gemma", 8_192),
-    // DeepSeek
+    // DeepSeek: the V4 family and the chat/reasoner aliases are 1M.
+    ("deepseek-v4-pro", 1_000_000),
+    ("deepseek-v4.1-flash", 1_000_000),
+    ("deepseek-v4-flash", 1_000_000),
+    ("deepseek-chat", 1_000_000),
+    ("deepseek-reasoner", 1_000_000),
+    ("deepseek-flash", 1_000_000),
     ("deepseek", 128_000),
-    // Meta
+    // Meta, Muse Spark, Thinking Machines
     ("llama", 131_072),
+    ("muse-spark-1.3", 1_048_576),
+    ("muse-spark", 1_048_576),
+    ("inkling", 1_048_576),
     // Qwen
+    ("qwen3.8-max", 1_000_000),
+    ("qwen3.8-flash", 1_000_000),
+    ("qwen3.6-plus", 1_048_576),
+    ("qwen3.7-plus", 1_048_576),
     ("qwen3-coder-plus", 1_000_000),
     ("qwen3-coder", 262_144),
+    ("qwen3-max", 262_144),
     ("qwen", 131_072),
     // MiniMax
+    ("minimax-m4", 1_000_000),
+    ("minimax-m3", 1_000_000),
     ("minimax", 204_800),
     // GLM
+    ("glm-5.3", 1_048_576),
+    ("glm-5.3-flash", 1_048_576),
+    ("glm-5.3:batch", 1_048_576),
+    ("glm-5.3:us", 1_048_576),
+    ("glm-5.3-flash:batch", 1_048_576),
+    ("glm-5.3-flash:us", 1_048_576),
+    ("glm-5.3-flashx", 1_048_576),
+    ("glm-5.2", 1_048_576),
+    ("glm-5.2:free", 256_000),
+    ("glm-5.1", 204_800),
+    ("glm-5-turbo", 202_752),
+    ("glm-5v-turbo", 202_752),
+    ("glm-5", 204_800),
+    ("glm-4.7-flash", 202_752),
+    ("glm-4.7", 204_800),
+    ("glm-4.6v", 131_072),
+    ("glm-4.6", 204_800),
     ("glm", 202_752),
     // xAI Grok
+    ("grok-composer", 200_000),
+    ("grok-build-latest", 500_000),
+    ("grok-build", 256_000),
+    ("grok-code-fast", 256_000),
+    ("grok-2-vision", 8_192),
     ("grok-4-1-fast", 2_000_000),
     ("grok-4-fast", 2_000_000),
-    ("grok-4.20", 2_000_000),
-    ("grok-code-fast", 256_000),
+    ("grok-4.20", 1_000_000),
+    ("grok-4.7", 500_000),
+    ("grok-4.6", 500_000),
+    ("grok-4.5", 500_000),
+    ("grok-4.3", 1_000_000),
     ("grok-4", 256_000),
     ("grok-3", 131_072),
     ("grok-2", 131_072),
     ("grok", 131_072),
     // Kimi
+    ("kimi-k3", 1_048_576),
     ("kimi", 262_144),
+    // Upstage Solar
+    ("solar-open2", 262_144),
+    ("solar-pro3", 131_072),
+    ("solar-pro2", 65_536),
+    ("solar-mini", 32_768),
+    ("solar-", 524_288),
+    // Tencent Hunyuan, Amazon Ergo
+    ("hy4-preview", 1_048_576),
+    ("hy3-preview", 262_144),
+    ("hy3", 262_144),
+    ("ergo-1", 1_048_576),
+    // Stealth models, NVIDIA Nemotron, Poolside Laguna, Arcee, OpenRouter
+    ("x-preview-f", 1_048_576),
+    ("ox-alpha", 1_048_576),
+    ("union-alpha", 262_144),
+    ("nemotron-3.5-lightning", 1_000_000),
+    ("nemotron-3.5-super-vl", 1_000_000),
+    ("nemotron", 131_072),
+    ("laguna-s-2.1", 262_144),
+    ("laguna-xs-2.1", 262_144),
+    ("trinity", 262_144),
+    ("elephant", 262_144),
+    // Hugging Face Inference Providers (org/name ids)
+    ("qwen/qwen3.5-397b-a17b", 131_072),
+    ("qwen/qwen3.5-35b-a3b", 131_072),
+    ("deepseek-ai/deepseek-v3.2", 65_536),
+    ("moonshotai/kimi-k2.5", 262_144),
+    ("moonshotai/kimi-k2.6", 262_144),
+    ("moonshotai/kimi-k2-thinking", 262_144),
+    ("minimaxai/minimax-m2.5", 204_800),
+    ("xiaomimimo/mimo-v2-flash", 262_144),
+    ("mimo-v2.6-pro-ultraspeed", 1_048_576),
+    ("mimo-v2.6-pro", 1_048_576),
+    ("mimo-v2.6-flash", 1_048_576),
+    ("mimo-v2-pro", 1_048_576),
+    ("mimo-v2.5-pro", 1_048_576),
+    ("mimo-v2.5", 1_048_576),
+    ("mimo-v2-omni", 262_144),
+    ("mimo-v2-flash", 262_144),
+    ("zai-org/glm-5", 202_752),
 ];
 
 // ---------------------------------------------------------------------------
@@ -282,7 +397,7 @@ pub fn known_models() -> Vec<ModelInfo> {
         ModelInfo {
             name: "deepseek-chat".into(),
             provider: "deepseek".into(),
-            context_window: 128_000,
+            context_window: 1_000_000,
             max_output_tokens: Some(8_192),
             supports_vision: false,
             supports_tools: true,
@@ -294,7 +409,7 @@ pub fn known_models() -> Vec<ModelInfo> {
         ModelInfo {
             name: "deepseek-reasoner".into(),
             provider: "deepseek".into(),
-            context_window: 128_000,
+            context_window: 1_000_000,
             max_output_tokens: Some(8_192),
             supports_vision: false,
             supports_tools: true,
@@ -372,24 +487,27 @@ pub fn max_output_tokens(model: &str) -> Option<u64> {
 }
 
 /// Get the context window for a model using the hardcoded fallback table.
+/// The longest matching key wins over the known models and the defaults together;
+/// at equal length the known model wins.
 pub fn get_model_context_length(model: &str) -> u64 {
     let model_lower = model.to_lowercase();
 
-    // Check known models first
-    if let Some(info) = get_model_info(model) {
-        return info.context_window;
-    }
+    let known = get_model_info(model);
+    // Hardcoded defaults (fuzzy match, longest key; the first one at equal length)
+    let default = DEFAULT_CONTEXT_LENGTHS
+        .iter()
+        .filter(|(key, _)| model_lower.contains(key))
+        .fold(None::<&(&str, u64)>, |best, entry| match best {
+            Some(b) if b.0.len() >= entry.0.len() => Some(b),
+            _ => Some(entry),
+        });
 
-    // Hardcoded defaults (fuzzy match, longest key first)
-    let mut entries: Vec<_> = DEFAULT_CONTEXT_LENGTHS.to_vec();
-    entries.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-    for (key, length) in entries {
-        if model_lower.contains(key) {
-            return length;
-        }
+    match (known, default) {
+        (Some(info), Some((key, _))) if info.name.len() >= key.len() => info.context_window,
+        (_, Some((_, length))) => *length,
+        (Some(info), None) => info.context_window,
+        (None, None) => DEFAULT_FALLBACK_CONTEXT,
     }
-
-    DEFAULT_FALLBACK_CONTEXT
 }
 
 /// Get the next lower probe tier for context length probing.
@@ -549,6 +667,52 @@ mod tests {
             get_model_context_length("unknown-model"),
             DEFAULT_FALLBACK_CONTEXT
         );
+    }
+
+    #[test]
+    fn the_longest_key_wins_over_known_models_and_defaults_together() {
+        // `o3` of the known models matches in the middle of the word `solar-pro3`.
+        assert_eq!(get_model_context_length("solar-pro3"), 131_072);
+        assert_eq!(get_model_context_length("upstage/solar-pro3"), 131_072);
+        assert_eq!(get_model_context_length("o3"), 200_000);
+        assert_eq!(get_model_context_length("openai/o3"), 200_000);
+        // Equal length: the known model wins, as before.
+        assert_eq!(get_model_context_length("claude-opus-4-6"), 1_000_000);
+    }
+
+    #[test]
+    fn claude_five_and_late_four_models_have_a_one_million_window() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-4-8",
+            "claude-opus-4.7",
+            "claude-haiku-5",
+            "anthropic/claude-opus-5-5",
+        ] {
+            assert_eq!(get_model_context_length(model), 1_000_000, "{model}");
+        }
+    }
+
+    #[test]
+    fn older_haiku_keeps_the_two_hundred_thousand_window() {
+        for model in ["claude-haiku-4-5", "claude-3-5-haiku"] {
+            assert_eq!(get_model_context_length(model), 200_000, "{model}");
+        }
+    }
+
+    #[test]
+    fn gpt_five_family_windows_follow_the_longest_key() {
+        assert_eq!(get_model_context_length("gpt-5.6-sol"), 1_050_000);
+        assert_eq!(get_model_context_length("gpt-5.4-mini"), 400_000);
+        assert_eq!(get_model_context_length("gpt-5"), 400_000);
+    }
+
+    #[test]
+    fn deepseek_aliases_of_the_v4_family_have_a_one_million_window() {
+        assert_eq!(get_model_context_length("deepseek-chat"), 1_000_000);
+        assert_eq!(get_model_context_length("deepseek-reasoner"), 1_000_000);
+        assert_eq!(get_model_context_length("deepseek-coder"), 128_000);
     }
 
     #[test]

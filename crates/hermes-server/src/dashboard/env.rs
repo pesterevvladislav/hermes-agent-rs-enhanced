@@ -169,7 +169,7 @@ fn write_env_file(hermes_home: &std::path::Path, vars: &HashMap<String, String>)
         lines.push(format!("{}=\"{}\"", key, val));
     }
     lines.sort();
-    let _ = std::fs::write(env_path, lines.join("\n") + "\n");
+    let _ = hermes_config::write_secret_file(&env_path, lines.join("\n") + "\n");
 }
 
 /// GET /api/env

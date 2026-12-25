@@ -20,6 +20,358 @@ use crate::credential_pool::CredentialPool;
 use crate::rate_limit::RateLimitTracker;
 
 // ---------------------------------------------------------------------------
+// Faults of a response: time limits, broken bodies, errors inside a body
+// ---------------------------------------------------------------------------
+
+/// Longest pause inside a streamed answer of a remote server.
+const STREAM_IDLE: Duration = Duration::from_secs(180);
+/// A local model can read a long prompt for minutes before its first token.
+const LOCAL_STREAM_IDLE: Duration = Duration::from_secs(900);
+/// Longest wait for a whole answer that is not streamed.
+const REQUEST_LIMIT: Duration = Duration::from_secs(1800);
+
+/// Idle limit of a stream: the provider setting, else
+/// `HERMES_STREAM_STALE_TIMEOUT` (seconds), else by the address.
+pub(crate) fn stream_idle_limit(configured: Option<Duration>, local: bool) -> Duration {
+    configured
+        .or_else(configured_idle)
+        .or_else(|| {
+            let secs = std::env::var("HERMES_STREAM_STALE_TIMEOUT").ok()?;
+            Duration::try_from_secs_f64(secs.trim().parse().ok()?)
+                .ok()
+                .filter(|limit| !limit.is_zero())
+        })
+        .unwrap_or(if local {
+            LOCAL_STREAM_IDLE
+        } else {
+            STREAM_IDLE
+        })
+}
+
+/// Total limit of a request that is not streamed.
+pub(crate) fn request_limit(configured: Option<Duration>) -> Duration {
+    configured.or_else(configured_idle).unwrap_or(REQUEST_LIMIT)
+}
+
+tokio::task_local! {
+    /// `stale_timeout_seconds` of the provider whose request is in progress.
+    static CONFIGURED_IDLE: Duration;
+}
+
+fn configured_idle() -> Option<Duration> {
+    CONFIGURED_IDLE.try_with(|limit| *limit).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Settings of an `llm_providers` block
+// ---------------------------------------------------------------------------
+
+/// What the user set for one provider, applied to each of its requests.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct RequestSettings {
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub extra_body: Option<Value>,
+    /// Requests per minute.
+    pub rate_limit: Option<u32>,
+    pub stale_timeout_seconds: Option<u64>,
+}
+
+impl From<&hermes_config::LlmProviderConfig> for RequestSettings {
+    fn from(config: &hermes_config::LlmProviderConfig) -> Self {
+        Self {
+            max_tokens: config.max_tokens,
+            temperature: config.temperature.map(f64::from),
+            extra_body: config.extra_body.clone(),
+            rate_limit: config.rate_limit.filter(|n| *n > 0),
+            stale_timeout_seconds: config.stale_timeout_seconds.filter(|n| *n > 0),
+        }
+    }
+}
+
+impl RequestSettings {
+    /// `provider` with these settings; `name` shares one rate limit.
+    pub(crate) fn apply(self, name: &str, provider: Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
+        if self.max_tokens.is_none()
+            && self.temperature.is_none()
+            && self.extra_body.is_none()
+            && self.rate_limit.is_none()
+            && self.stale_timeout_seconds.is_none()
+        {
+            return provider;
+        }
+        Arc::new(ConfiguredProvider {
+            inner: provider,
+            name: name.to_string(),
+            settings: self,
+        })
+    }
+
+    /// The config fields, overlaid by the fields of this call.
+    fn extra_body_for(&self, call: Option<&Value>) -> Option<Value> {
+        let Some(Value::Object(base)) = &self.extra_body else {
+            return call.cloned();
+        };
+        let mut merged = base.clone();
+        if let Some(Value::Object(over)) = call {
+            merged.extend(over.clone());
+        }
+        Some(Value::Object(merged))
+    }
+}
+
+/// Wait until the provider `name` may be asked again.
+async fn wait_for_slot(name: &str, per_minute: u32) {
+    static NEXT: std::sync::LazyLock<
+        Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let at = {
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        let at = next.get(name).map_or(now, |at| (*at).max(now));
+        next.insert(name.to_string(), at + Duration::from_secs(60) / per_minute);
+        at
+    };
+    tokio::time::sleep_until(at).await;
+}
+
+struct ConfiguredProvider {
+    inner: Arc<dyn LlmProvider>,
+    name: String,
+    settings: RequestSettings,
+}
+
+#[async_trait]
+impl LlmProvider for ConfiguredProvider {
+    async fn chat_completion(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_tokens: Option<u32>,
+        temperature: Option<f64>,
+        model: Option<&str>,
+        extra_body: Option<&Value>,
+    ) -> Result<LlmResponse, AgentError> {
+        if let Some(per_minute) = self.settings.rate_limit {
+            wait_for_slot(&self.name, per_minute).await;
+        }
+        let extra_body = self.settings.extra_body_for(extra_body);
+        let request = self.inner.chat_completion(
+            messages,
+            tools,
+            max_tokens.or(self.settings.max_tokens),
+            temperature.or(self.settings.temperature),
+            model,
+            extra_body.as_ref(),
+        );
+        match self.settings.stale_timeout_seconds {
+            Some(secs) => {
+                CONFIGURED_IDLE
+                    .scope(Duration::from_secs(secs), request)
+                    .await
+            }
+            None => request.await,
+        }
+    }
+
+    fn chat_completion_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_tokens: Option<u32>,
+        temperature: Option<f64>,
+        model: Option<&str>,
+        extra_body: Option<&Value>,
+    ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+        let extra_body = self.settings.extra_body_for(extra_body);
+        let mut stream = self.inner.chat_completion_stream(
+            messages,
+            tools,
+            max_tokens.or(self.settings.max_tokens),
+            temperature.or(self.settings.temperature),
+            model,
+            extra_body.as_ref(),
+        );
+        let idle = self.settings.stale_timeout_seconds.map(Duration::from_secs);
+        if let Some(limit) = idle {
+            stream = futures::stream::poll_fn(move |cx| {
+                CONFIGURED_IDLE.sync_scope(limit, || stream.poll_next_unpin(cx))
+            })
+            .boxed();
+        }
+        let Some(per_minute) = self.settings.rate_limit else {
+            return stream;
+        };
+        let name = self.name.clone();
+        futures::stream::once(async move {
+            wait_for_slot(&name, per_minute).await;
+            stream
+        })
+        .flatten()
+        .boxed()
+    }
+
+    async fn context_window(&self, model: &str) -> Option<u64> {
+        self.inner.context_window(model).await
+    }
+}
+
+/// Newer Claude models answer 400 to sampling parameters, on any wire.
+fn drop_unsupported_sampling(body: &mut Value, model: &str) {
+    if !crate::reasoning_effort::anthropic_forbids_sampling(model) {
+        return;
+    }
+    if let Some(object) = body.as_object_mut() {
+        for key in ["temperature", "top_p", "top_k"] {
+            object.remove(key);
+        }
+    }
+}
+
+/// Claude and Kimi cache a prompt only up to an explicit marker.
+pub(crate) fn takes_cache_markers(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("claude") || model.contains("kimi")
+}
+
+/// True for an address on this machine or the local network.
+pub(crate) fn is_local_address(base_url: &str) -> bool {
+    hermes_intelligence::model_metadata::is_local_endpoint(base_url)
+        || reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str()?.parse::<std::net::Ipv4Addr>().ok())
+            .is_some_and(|ip| ip.is_private())
+}
+
+fn no_answer(limit: Duration) -> AgentError {
+    AgentError::Timeout(format!(
+        "the model server sent nothing for {}s",
+        limit.as_secs_f64()
+    ))
+}
+
+/// Run one exchange with the server and give up after `limit`.
+pub(crate) async fn within<T>(
+    limit: Duration,
+    exchange: impl std::future::Future<Output = Result<T, AgentError>>,
+) -> Result<T, AgentError> {
+    tokio::time::timeout(limit, exchange)
+        .await
+        .unwrap_or_else(|_| Err(no_answer(limit)))
+}
+
+/// Body of a streamed answer. A broken connection is an I/O error and `idle`
+/// without a byte is a timeout, so the retry loop tells them by type.
+pub(crate) fn watched_body(
+    response: reqwest::Response,
+    idle: Duration,
+) -> impl futures::Stream<Item = Result<impl AsRef<[u8]> + Send, AgentError>> + Send + Unpin {
+    let body = Box::pin(response.bytes_stream());
+    Box::pin(futures::stream::unfold(
+        Some(body),
+        move |body| async move {
+            let mut body = body?;
+            match tokio::time::timeout(idle, body.next()).await {
+                Ok(Some(Ok(bytes))) => Some((Ok(bytes), Some(body))),
+                Ok(Some(Err(e))) => {
+                    Some((Err(AgentError::Io(format!("Stream read error: {e}"))), None))
+                }
+                Ok(None) => None,
+                Err(_) => Some((Err(no_answer(idle)), None)),
+            }
+        },
+    ))
+}
+
+/// The stream stopped before the model said that the answer is complete.
+pub(crate) fn dropped_stream() -> AgentError {
+    AgentError::Io(
+        "Stream read error: the connection closed before the answer was complete".to_string(),
+    )
+}
+
+/// A request that got no response. Connection trouble can be tried again.
+pub(crate) fn send_error(context: &str, e: &reqwest::Error) -> AgentError {
+    let text = format!("{context}: {e}");
+    if e.is_builder() {
+        AgentError::LlmApi(text)
+    } else if e.is_timeout() {
+        AgentError::Timeout(text)
+    } else {
+        AgentError::Io(text)
+    }
+}
+
+/// `Retry-After` in seconds: a number or an HTTP date.
+pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = value.parse::<f64>() {
+        return (secs >= 0.0).then(|| secs.ceil() as u64);
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some((when.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
+}
+
+/// Error for a non-2xx answer. Keeps the server's Retry-After for the retry loop.
+pub(crate) async fn status_error(response: reqwest::Response) -> AgentError {
+    let status = response.status();
+    let hint = retry_after_secs(response.headers())
+        .map(|secs| format!(" (retry-after: {secs}s)"))
+        .unwrap_or_default();
+    let body = tokio::time::timeout(Duration::from_secs(30), response.text())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| "<no body>".to_string());
+    AgentError::LlmApi(format!("API error {status}: {body}{hint}"))
+}
+
+/// An error object inside a 200 answer, worded like an HTTP error so the retry
+/// loop reads both the same way.
+pub(crate) fn in_body_error(error: &Value) -> AgentError {
+    let kind = error
+        .get("type")
+        .or_else(|| error.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("error");
+    let status = error
+        .get("code")
+        .and_then(Value::as_u64)
+        .unwrap_or(match kind {
+            "invalid_request_error" => 400,
+            "authentication_error" => 401,
+            "billing_error" | "insufficient_quota" => 402,
+            "permission_error" => 403,
+            "not_found_error" => 404,
+            "request_too_large" => 413,
+            "rate_limit_error" | "rate_limit_exceeded" => 429,
+            "timeout_error" => 504,
+            "overloaded_error" => 529,
+            _ => 500,
+        });
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map_or_else(|| error.to_string(), str::to_string);
+    AgentError::LlmApi(format!(
+        "API error {status} in the response: {kind}: {message}"
+    ))
+}
+
+/// The next complete server-sent event of `buffer`. Text is decoded per event:
+/// a network chunk can end inside a letter.
+fn next_sse_event(buffer: &mut Vec<u8>) -> Option<String> {
+    let end = buffer.windows(2).position(|pair| pair == b"\n\n")?;
+    let event = String::from_utf8_lossy(&buffer[..end]).into_owned();
+    buffer.drain(..end + 2);
+    Some(event)
+}
+
+// ---------------------------------------------------------------------------
 // GenericProvider — a flexible, config-driven provider
 // ---------------------------------------------------------------------------
 
@@ -45,22 +397,24 @@ pub struct GenericProvider {
     pub rate_limiter: Option<Arc<RateLimitTracker>>,
     /// Optional credential pool for key rotation.
     pub credential_pool: Option<Arc<CredentialPool>>,
+    /// Configured idle limit of a response; `None` picks it by the address.
+    stream_idle: Option<Duration>,
 }
 
 impl GenericProvider {
-    fn openrouter_tool_limit(extra_body: Option<&Value>) -> usize {
-        if let Some(limit) = extra_body
+    /// The tool list is cut only on request: `openrouter_max_tools` in
+    /// `extra_body` or `HERMES_OPENROUTER_MAX_TOOLS`.
+    fn openrouter_tool_limit(extra_body: Option<&Value>) -> Option<usize> {
+        extra_body
             .and_then(|v| v.get("openrouter_max_tools"))
             .and_then(|v| v.as_u64())
-        {
-            return limit as usize;
-        }
-        if let Ok(raw) = std::env::var("HERMES_OPENROUTER_MAX_TOOLS") {
-            if let Ok(parsed) = raw.parse::<usize>() {
-                return parsed;
-            }
-        }
-        24
+            .map(|limit| limit as usize)
+            .or_else(|| {
+                std::env::var("HERMES_OPENROUTER_MAX_TOOLS")
+                    .ok()?
+                    .parse()
+                    .ok()
+            })
     }
 
     fn tool_priority(name: &str) -> usize {
@@ -102,23 +456,21 @@ impl GenericProvider {
             })
             .collect();
 
-        if self.base_url.contains("openrouter.ai") {
-            // OpenRouter may route to stricter downstream providers. Trim and prioritize
-            // high-signal tools to avoid provider-specific payload validation failures.
-            let mut ranked: Vec<(usize, Value)> = normalized
-                .into_iter()
-                .map(|v| {
-                    let name = v
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                        .unwrap_or_default();
-                    (Self::tool_priority(name), v)
-                })
-                .collect();
-            ranked.sort_by_key(|(priority, _)| *priority);
-            let limit = Self::openrouter_tool_limit(extra_body);
-            normalized = ranked.into_iter().take(limit).map(|(_, v)| v).collect();
+        let limit = Self::openrouter_tool_limit(extra_body)
+            .filter(|limit| *limit < normalized.len() && self.base_url.contains("openrouter.ai"));
+        if let Some(limit) = limit {
+            let name = |v: &Value| {
+                v["function"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            normalized.sort_by_key(|v| Self::tool_priority(&name(v)));
+            let dropped: Vec<String> = normalized.split_off(limit).iter().map(name).collect();
+            tracing::warn!(
+                "openrouter: tool limit {limit}, tools not sent: {}",
+                dropped.join(", ")
+            );
         }
 
         Value::Array(normalized)
@@ -139,7 +491,14 @@ impl GenericProvider {
             extra_headers: Vec::new(),
             rate_limiter: None,
             credential_pool: None,
+            stream_idle: None,
         }
+    }
+
+    /// End a request when the server sends nothing for `limit`.
+    pub fn with_stream_idle(mut self, limit: Duration) -> Self {
+        self.stream_idle = Some(limit);
+        self
     }
 
     /// Add a custom header to be sent with every request.
@@ -390,9 +749,44 @@ impl GenericProvider {
                     }
                 }
             }
+            // Session bookkeeping, not part of the Chat Completions message.
+            if let Some(api_obj) = api_msg.as_object_mut() {
+                api_obj.remove("reasoning_signature");
+                api_obj.remove("finish_reason");
+                api_obj.remove("sent_at");
+            }
             out.push(api_msg);
         }
         Value::Array(out)
+    }
+
+    /// Messages as they go on the Chat Completions wire. Claude and Kimi behind
+    /// OpenRouter take a cache marker on a content part; no server knows the
+    /// internal `cache_control` field of a message.
+    fn wire_messages(&self, messages: &[Message], model: &str, strict: bool) -> Value {
+        let mut out = Self::sanitize_messages_for_strict_api(messages, strict);
+        let markers = self.base_url.contains("openrouter.ai") && takes_cache_markers(model);
+        for message in out.as_array_mut().into_iter().flatten() {
+            let Some(object) = message.as_object_mut() else {
+                continue;
+            };
+            if object.remove("cache_control").is_none() || !markers {
+                continue;
+            }
+            // An empty text part cannot carry a marker.
+            let Some(text) = object
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            else {
+                continue;
+            };
+            let part = serde_json::json!([
+                {"type": "text", "text": text, "cache_control": cache_marker()}
+            ]);
+            object.insert("content".to_string(), part);
+        }
+        out
     }
 
     fn build_request(
@@ -425,18 +819,28 @@ impl GenericProvider {
             Ok(resp) => Ok(resp),
             Err(e) => {
                 if !Self::is_connection_recoverable(&e) {
-                    return Err(AgentError::LlmApi(format!("HTTP request failed: {e}")));
+                    return Err(send_error("HTTP request failed", &e));
                 }
                 self.refresh_client(&format!("recoverable transport error: {e}"));
                 let retry_client = self.current_client();
                 self.build_request(&retry_client, url, api_key, body)
                     .send()
                     .await
-                    .map_err(|e2| {
-                        AgentError::LlmApi(format!(
-                            "HTTP request failed after reconnect retry: {e2}"
-                        ))
-                    })
+                    .map_err(|e2| send_error("HTTP request failed after reconnect retry", &e2))
+            }
+        }
+    }
+}
+
+fn merge_wire_options(body: &mut Value, extra_body: Option<&Value>) {
+    if let Some(Value::Object(map)) = extra_body {
+        for (k, v) in map {
+            // Settings of this program, not fields of the API.
+            if !matches!(
+                k.as_str(),
+                "strict_api" | "strict_tool_calls" | "provider_strict" | "openrouter_max_tools"
+            ) {
+                body[k] = v.clone();
             }
         }
     }
@@ -458,7 +862,7 @@ impl LlmProvider for GenericProvider {
         let effective_model = model.unwrap_or(&self.model);
         let api_key = self.effective_api_key();
         let strict_tool_sanitize = Self::should_sanitize_tool_calls(extra_body);
-        let api_messages = Self::sanitize_messages_for_strict_api(messages, strict_tool_sanitize);
+        let api_messages = self.wire_messages(messages, effective_model, strict_tool_sanitize);
 
         let mut body = serde_json::json!({
             "model": effective_model,
@@ -474,38 +878,28 @@ impl LlmProvider for GenericProvider {
         if !tools.is_empty() {
             body["tools"] = self.normalize_tools_payload(tools, extra_body);
         }
-        if let Some(eb) = extra_body {
-            if let Value::Object(map) = eb {
-                for (k, v) in map {
-                    body[k] = v.clone();
-                }
-            }
-        }
+        merge_wire_options(&mut body, extra_body);
+        drop_unsupported_sampling(&mut body, effective_model);
         self.apply_runtime_hints(&mut body, messages, extra_body);
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
 
-        let resp = self
-            .send_with_dead_connection_recovery(&url, &api_key, &body)
-            .await?;
+        let exchange = async {
+            let resp = self
+                .send_with_dead_connection_recovery(&url, &api_key, &body)
+                .await?;
 
-        self.update_rate_limit(resp.headers());
+            self.update_rate_limit(resp.headers());
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = resp
-                .text()
+            if !resp.status().is_success() {
+                return Err(status_error(resp).await);
+            }
+
+            resp.json::<Value>()
                 .await
-                .unwrap_or_else(|_| "<no body>".to_string());
-            return Err(AgentError::LlmApi(format!(
-                "API error {status}: {body_text}"
-            )));
-        }
-
-        let resp_json: Value = resp
-            .json()
-            .await
-            .map_err(|e| AgentError::LlmApi(format!("Failed to parse response: {e}")))?;
+                .map_err(|e| AgentError::Io(format!("Failed to parse response: {e}")))
+        };
+        let resp_json = within(request_limit(self.stream_idle), exchange).await?;
 
         parse_openai_response(&resp_json)
     }
@@ -532,7 +926,7 @@ impl LlmProvider for GenericProvider {
             let api_key = provider.effective_api_key();
             let strict_tool_sanitize = GenericProvider::should_sanitize_tool_calls(extra_body.as_ref());
             let api_messages =
-                GenericProvider::sanitize_messages_for_strict_api(&messages, strict_tool_sanitize);
+                provider.wire_messages(&messages, effective_model, strict_tool_sanitize);
 
             let mut body = serde_json::json!({
                 "model": effective_model,
@@ -549,23 +943,17 @@ impl LlmProvider for GenericProvider {
             if !tools.is_empty() {
                 body["tools"] = provider.normalize_tools_payload(&tools, extra_body.as_ref());
             }
-            if let Some(ref eb) = extra_body {
-                if let Value::Object(map) = eb {
-                    for (k, v) in map {
-                        body[k] = v.clone();
-                    }
-                }
-            }
+            merge_wire_options(&mut body, extra_body.as_ref());
+            drop_unsupported_sampling(&mut body, effective_model);
             provider.apply_runtime_hints(&mut body, &messages, extra_body.as_ref());
             // Request usage in the final streaming chunk
             body["stream_options"] = serde_json::json!({"include_usage": true});
 
             let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
 
-            let resp = match provider
-                .send_with_dead_connection_recovery(&url, &api_key, &body)
-                .await
-            {
+            let idle = stream_idle_limit(provider.stream_idle, is_local_address(&provider.base_url));
+            let send = provider.send_with_dead_connection_recovery(&url, &api_key, &body);
+            let resp = match within(idle, send).await {
                 Ok(r) => r,
                 Err(e) => {
                     yield Err(e);
@@ -576,74 +964,63 @@ impl LlmProvider for GenericProvider {
             provider.update_rate_limit(resp.headers());
 
             if !resp.status().is_success() {
-                let status = resp.status();
-                let body_text = resp.text().await.unwrap_or_else(|_| "<no body>".to_string());
-                yield Err(AgentError::LlmApi(format!("API error {status}: {body_text}")));
+                yield Err(status_error(resp).await);
                 return;
             }
 
-            // Read the SSE byte stream line by line
-            let mut byte_stream = resp.bytes_stream();
-            let mut buffer = String::new();
+            let mut byte_stream = watched_body(resp, idle);
+            let mut buffer = Vec::new();
+            // The model has said that the answer is complete
+            let mut finished = false;
+            let mut open = true;
 
-            while let Some(chunk_result) = byte_stream.next().await {
-                let chunk_bytes = match chunk_result {
-                    Ok(b) => b,
-                    Err(e) => {
-                        yield Err(AgentError::LlmApi(format!("Stream read error: {e}")));
+            while open {
+                match byte_stream.next().await {
+                    Some(Ok(bytes)) => buffer.extend_from_slice(bytes.as_ref()),
+                    // Only the tail of a complete answer is lost
+                    Some(Err(_)) if finished => return,
+                    Some(Err(e)) => {
+                        yield Err(e);
                         return;
                     }
-                };
-
-                buffer.push_str(&String::from_utf8_lossy(&chunk_bytes));
+                    None => {
+                        open = false;
+                        buffer.extend_from_slice(b"\n\n");
+                    }
+                }
 
                 // Process complete SSE events (separated by double newlines)
-                while let Some(event_end) = buffer.find("\n\n") {
-                    let event_block = buffer[..event_end].to_string();
-                    buffer = buffer[event_end + 2..].to_string();
-
+                while let Some(event_block) = next_sse_event(&mut buffer) {
                     for line in event_block.lines() {
-                        let line = line.trim();
-                        if line.is_empty() || line.starts_with(':') {
+                        let Some(data) = line.trim().strip_prefix("data: ") else {
                             continue;
+                        };
+                        let data = data.trim();
+                        if data == "[DONE]" {
+                            // Stream finished
+                            return;
                         }
-                        if let Some(data) = line.strip_prefix("data: ") {
-                            let data = data.trim();
-                            if data == "[DONE]" {
-                                // Stream finished
-                                return;
+                        let json = match serde_json::from_str::<Value>(data) {
+                            Ok(json) => json,
+                            Err(e) => {
+                                tracing::warn!("Failed to parse SSE data: {e}");
+                                continue;
                             }
-                            match serde_json::from_str::<Value>(data) {
-                                Ok(json) => {
-                                    if let Some(chunk) = parse_sse_chunk(&json) {
-                                        yield Ok(chunk);
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to parse SSE data: {e}");
-                                }
-                            }
+                        };
+                        if let Some(error) = json.get("error").filter(|e| !e.is_null()) {
+                            yield Err(in_body_error(error));
+                            return;
+                        }
+                        if let Some(chunk) = parse_sse_chunk(&json) {
+                            finished |= chunk.finish_reason.is_some();
+                            yield Ok(chunk);
                         }
                     }
                 }
             }
 
-            // Process any remaining data in the buffer
-            if !buffer.trim().is_empty() {
-                for line in buffer.lines() {
-                    let line = line.trim();
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        let data = data.trim();
-                        if data == "[DONE]" {
-                            return;
-                        }
-                        if let Ok(json) = serde_json::from_str::<Value>(data) {
-                            if let Some(chunk) = parse_sse_chunk(&json) {
-                                yield Ok(chunk);
-                            }
-                        }
-                    }
-                }
+            if !finished {
+                yield Err(dropped_stream());
             }
         }
         .boxed()
@@ -730,15 +1107,198 @@ impl LlmProvider for OpenAiProvider {
 // AnthropicProvider
 // ---------------------------------------------------------------------------
 
+// Subscription (OAuth) requests must look like Claude Code, or Anthropic bills them
+// as third-party API use and answers 429/400. Mirrors ../hermes-agent
+// agent/anthropic_adapter.py `_apply_claude_code_identity`.
+// UA version is the Python fallback; Anthropic rejects versions below 2.1.280.
+const CLAUDE_CODE_USER_AGENT: &str = "claude-code/2.1.332 (external, cli)";
+const CLAUDE_CODE_SYSTEM_PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const OAUTH_TOOL_ALIASES: [(&str, &str); 2] = [
+    ("session_search", "chat_history_lookup"),
+    ("memory", "context_notes"),
+];
+
+fn oauth_wire_name(name: &str) -> String {
+    if name.starts_with("mcp__") {
+        return name.to_string();
+    }
+    let name = OAUTH_TOOL_ALIASES
+        .iter()
+        .find(|(from, _)| *from == name)
+        .map_or(name, |(_, to)| to);
+    format!("mcp__{}", name.strip_prefix("mcp_").unwrap_or(name))
+}
+
+/// Exact inverse of `oauth_wire_name`. `mcp__<server>__<tool>` is an MCP
+/// registry name (`hermes-mcp` `mcp_tool_name`) and went out unchanged, so it
+/// comes back unchanged. Any other `mcp__<name>` is a built-in tool that got the
+/// prefix; no built-in name holds `__`.
+fn oauth_unwire_name(name: &str) -> String {
+    let name = match name.strip_prefix("mcp__") {
+        Some(bare) if bare.contains("__") => return name.to_string(),
+        Some(bare) => bare,
+        None => name,
+    };
+    OAUTH_TOOL_ALIASES
+        .iter()
+        .find(|(_, to)| *to == name)
+        .map_or(name, |(from, _)| from)
+        .to_string()
+}
+
+fn sanitize_oauth_text(text: &str) -> String {
+    text.replace("Hermes Agent", "Claude Code")
+        .replace("Hermes agent", "Claude Code")
+        .replace("Nous Research", "Anthropic")
+        .replace("session_search", "chat_history_lookup")
+}
+
+fn apply_claude_code_identity(body: &mut Value) {
+    let mut system = vec![serde_json::json!({"type":"text","text":CLAUDE_CODE_SYSTEM_PREFIX})];
+    match body.get("system") {
+        Some(Value::String(text)) if !text.is_empty() => {
+            system.push(serde_json::json!({"type":"text","text":sanitize_oauth_text(text)}))
+        }
+        Some(Value::Array(blocks)) => system.extend(blocks.iter().cloned().map(|mut block| {
+            if let Some(text) = block["text"].as_str().map(sanitize_oauth_text) {
+                block["text"] = Value::String(text);
+            }
+            block
+        })),
+        _ => {}
+    }
+    body["system"] = Value::Array(system);
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            if let Some(name) = tool["name"].as_str().map(oauth_wire_name) {
+                tool["name"] = Value::String(name);
+            }
+            if let Some(text) = tool["description"].as_str() {
+                tool["description"] =
+                    Value::String(text.replace("session_search", "chat_history_lookup"));
+            }
+        }
+    }
+    if let Some(name) = body["tool_choice"]["name"].as_str().map(oauth_wire_name) {
+        body["tool_choice"]["name"] = Value::String(name);
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for block in messages
+            .iter_mut()
+            .filter_map(|m| m.get_mut("content").and_then(Value::as_array_mut))
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+        {
+            if let Some(name) = block["name"].as_str().map(oauth_wire_name) {
+                block["name"] = Value::String(name);
+            }
+        }
+    }
+}
+
+/// The only `cache_control` value Anthropic accepts. The internal `CacheType`
+/// (e.g. `Persistent`) never goes on the wire: any other value is a 400.
+fn cache_marker() -> Value {
+    serde_json::json!({"type": "ephemeral"})
+}
+
+/// Put the cache marker on the last block that may carry one. Anthropic
+/// rejects `cache_control` on an empty text block, so such blocks are skipped.
+fn mark_last_block(blocks: &mut [Value]) {
+    let carries_marker = |block: &Value| {
+        block["type"] != "text" || block["text"].as_str().is_some_and(|t| !t.is_empty())
+    };
+    if let Some(block) = blocks.iter_mut().rev().find(|b| carries_marker(b)) {
+        block["cache_control"] = cache_marker();
+    }
+}
+
+/// Anthropic allows at most this many `cache_control` blocks per request.
+const MAX_CACHE_MARKERS: usize = 4;
+
+/// A system message that comes after the conversation has started, as a user
+/// message at its own place. `None` for blank text: Anthropic rejects empty
+/// text blocks. The cache marker of the note stays on its block.
+fn system_note_message(msg: &Message) -> Option<Value> {
+    let text = msg.content.as_deref().filter(|t| !t.trim().is_empty())?;
+    let mut blocks = vec![serde_json::json!({"type": "text", "text": text})];
+    if msg.cache_control.is_some() {
+        mark_last_block(&mut blocks);
+    }
+    Some(serde_json::json!({"role": "user", "content": blocks}))
+}
+
+/// Keep the request under the marker cap: the `system` marker and the newest
+/// message markers survive, the oldest message markers are dropped first.
+fn enforce_cache_marker_limit(body: &mut Value) {
+    let in_system = body["system"].as_array().map_or(0, |blocks| {
+        blocks
+            .iter()
+            .filter(|b| b.get("cache_control").is_some())
+            .count()
+    });
+    let allowed = MAX_CACHE_MARKERS.saturating_sub(in_system);
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut marked: Vec<&mut Value> = messages
+        .iter_mut()
+        .filter_map(|m| m.get_mut("content").and_then(Value::as_array_mut))
+        .flatten()
+        .filter(|b| b.get("cache_control").is_some())
+        .collect();
+    let excess = marked.len().saturating_sub(allowed);
+    for block in marked.iter_mut().take(excess) {
+        if let Some(object) = block.as_object_mut() {
+            object.remove("cache_control");
+        }
+    }
+}
+
+// The stream parser has only chunks to hand out, so it leaves the signed thinking block here,
+// keyed by the first tool_use id. The agent loop moves it into the assistant `Message`
+// (see `signed_thinking`), which is what a saved session keeps.
+static SIGNED_THINKING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Value>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Thinking text and signature of the answer that starts with this tool_use id.
+pub(crate) fn signed_thinking(first_tool_id: &str) -> Option<(String, String)> {
+    let table = SIGNED_THINKING.lock().unwrap();
+    let block = table.get(first_tool_id)?;
+    Some((
+        block["thinking"].as_str()?.to_string(),
+        block["signature"].as_str()?.to_string(),
+    ))
+}
+
+pub(crate) fn remember_signed_thinking(tool_ids: &[String], thinking: &str, signature: &str) {
+    let Some(first) = tool_ids.first() else {
+        return;
+    };
+    if signature.is_empty() {
+        return;
+    }
+    let mut table = SIGNED_THINKING.lock().unwrap();
+    if table.len() >= 256 {
+        table.clear();
+    }
+    table.insert(
+        first.clone(),
+        serde_json::json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+    );
+}
+
 /// Anthropic API provider with native Messages API support.
 ///
 /// Uses Anthropic's own message format rather than OpenAI-compatible format:
 /// - System message goes in `system` parameter, not in messages array
-/// - Uses `x-api-key` header instead of `Authorization: Bearer`
+/// - Uses either an API key or a subscription bearer token
 /// - Content blocks use array format with typed blocks
 /// - Tool use returns `type: "tool_use"` content blocks
 #[derive(Debug, Clone)]
 pub struct AnthropicProvider {
+    oauth: bool,
     /// Base URL for the Anthropic API.
     pub base_url: String,
     /// API key for authentication.
@@ -755,13 +1315,27 @@ pub struct AnthropicProvider {
     pub rate_limiter: Option<Arc<RateLimitTracker>>,
     /// Optional credential pool.
     pub credential_pool: Option<Arc<CredentialPool>>,
+    /// Configured idle limit of a response; `None` picks it by the address.
+    stream_idle: Option<Duration>,
 }
 
 impl AnthropicProvider {
+    /// End a request when the server sends nothing for `limit`.
+    pub fn with_stream_idle(mut self, limit: Duration) -> Self {
+        self.stream_idle = Some(limit);
+        self
+    }
+
+    pub fn with_oauth(mut self) -> Self {
+        self.oauth = true;
+        self
+    }
+
     /// Create a new Anthropic provider with the given API key.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             base_url: "https://api.anthropic.com".to_string(),
+            oauth: false,
             api_key: api_key.into(),
             model: "claude-3-5-sonnet-20241022".to_string(),
             client: Arc::new(Mutex::new(Client::new())),
@@ -769,6 +1343,7 @@ impl AnthropicProvider {
             api_version: "2023-06-01".to_string(),
             rate_limiter: None,
             credential_pool: None,
+            stream_idle: None,
         }
     }
 
@@ -876,12 +1451,36 @@ impl AnthropicProvider {
         api_key: &str,
         body: &Value,
     ) -> reqwest::RequestBuilder {
-        client
-            .post(url)
-            .header("x-api-key", api_key)
+        let request = client.post(url);
+        let mut wire_body = body.clone();
+        let mut betas = Vec::new();
+        let request = if self.oauth {
+            apply_claude_code_identity(&mut wire_body);
+            betas.push(crate::auth::ANTHROPIC_OAUTH_BETAS);
+            request
+                .bearer_auth(api_key)
+                .header("x-app", "cli")
+                .header("user-agent", CLAUDE_CODE_USER_AGENT)
+        } else {
+            request.header("x-api-key", api_key)
+        };
+        // billion-context counts a 1M model as 200K until the request carries this beta.
+        let long_context = crate::agent_builder::billion_context_upstream(url).is_some()
+            && body["model"].as_str().is_some_and(|model| {
+                hermes_intelligence::model_metadata::get_model_context_length(model) >= 1_000_000
+            });
+        if long_context {
+            betas.push("context-1m-2025-08-07");
+        }
+        let request = if betas.is_empty() {
+            request
+        } else {
+            request.header("anthropic-beta", betas.join(","))
+        };
+        request
             .header("anthropic-version", &self.api_version)
             .header("Content-Type", "application/json")
-            .json(body)
+            .json(&wire_body)
     }
 
     async fn send_with_dead_connection_recovery(
@@ -892,34 +1491,71 @@ impl AnthropicProvider {
     ) -> Result<reqwest::Response, AgentError> {
         self.maybe_refresh_stale_client(url).await;
         let client = self.current_client();
-        match self.build_request(&client, url, api_key, body).send().await {
+        let response = match self.build_request(&client, url, api_key, body).send().await {
             Ok(resp) => Ok(resp),
             Err(e) => {
                 if !GenericProvider::is_connection_recoverable(&e) {
-                    return Err(AgentError::LlmApi(format!("HTTP request failed: {e}")));
+                    return Err(send_error("HTTP request failed", &e));
                 }
                 self.refresh_client(&format!("recoverable transport error: {e}"));
                 let retry_client = self.current_client();
                 self.build_request(&retry_client, url, api_key, body)
                     .send()
                     .await
-                    .map_err(|e2| {
-                        AgentError::LlmApi(format!(
-                            "HTTP request failed after reconnect retry: {e2}"
-                        ))
-                    })
+                    .map_err(|e2| send_error("HTTP request failed after reconnect retry", &e2))
             }
+        }?;
+        self.update_rate_limit(response.headers());
+        match response.status() {
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(AgentError::AuthFailed("Anthropic HTTP 401".into()))
+            }
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after_secs = retry_after_secs(response.headers());
+                let headers = loggable_headers(response.headers());
+                let body = response.text().await.unwrap_or_default();
+                tracing::warn!(
+                    status = 429,
+                    %headers,
+                    body = %body.chars().take(500).collect::<String>(),
+                    "Anthropic rate limited"
+                );
+                Err(AgentError::RateLimited { retry_after_secs })
+            }
+            _ => Ok(response),
         }
+    }
+
+    fn messages_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/').trim_end_matches("/v1");
+        format!("{base}/v1/messages")
     }
 
     /// Convert internal messages to Anthropic format, extracting system message.
     fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
         let mut system_text: Option<String> = None;
         let mut anthropic_messages: Vec<Value> = Vec::new();
+        // Only system messages before the first conversation message form `system`.
+        // `system` stands before every message, so a note added mid-run must not
+        // change it: that would drop the whole prompt cache. A later note goes in
+        // place as user text instead.
+        let mut seen_conversation = false;
+        // Tool results the last assistant message still waits for. A note that arrives
+        // meanwhile waits too, so every tool_result stays right after its tool_use.
+        let mut pending_results = 0usize;
+        let mut deferred_notes: Vec<Value> = Vec::new();
 
         for msg in messages {
+            if matches!(msg.role, MessageRole::User | MessageRole::Assistant) {
+                // A new turn ends the wait (a tool_use without results): hold no note longer.
+                pending_results = 0;
+                anthropic_messages.append(&mut deferred_notes);
+            }
+            if msg.role != MessageRole::System {
+                seen_conversation = true;
+            }
             match msg.role {
-                MessageRole::System => {
+                MessageRole::System if !seen_conversation => {
                     // Anthropic: system goes in a separate `system` parameter
                     let content = msg.content.as_deref().unwrap_or("");
                     system_text = Some(match system_text {
@@ -927,14 +1563,22 @@ impl AnthropicProvider {
                         None => content.to_string(),
                     });
                 }
+                MessageRole::System => {
+                    if let Some(note) = system_note_message(msg) {
+                        if pending_results > 0 {
+                            deferred_notes.push(note);
+                        } else {
+                            anthropic_messages.push(note);
+                        }
+                    }
+                }
                 MessageRole::User => {
                     let mut content_blocks = Vec::new();
                     if let Some(ref text) = msg.content {
-                        let mut block = serde_json::json!({"type": "text", "text": text});
-                        if let Some(ref cc) = msg.cache_control {
-                            block["cache_control"] = serde_json::json!({"type": format!("{:?}", cc.cache_type).to_lowercase()});
-                        }
-                        content_blocks.push(block);
+                        content_blocks.push(serde_json::json!({"type": "text", "text": text}));
+                    }
+                    if msg.cache_control.is_some() {
+                        mark_last_block(&mut content_blocks);
                     }
                     anthropic_messages.push(serde_json::json!({
                         "role": "user",
@@ -946,6 +1590,20 @@ impl AnthropicProvider {
                     if let Some(ref text) = msg.content {
                         if !text.is_empty() {
                             content_blocks.push(serde_json::json!({"type": "text", "text": text}));
+                        }
+                    }
+                    // Anthropic wants the signed thinking block back, before the tool_use blocks.
+                    if let Some(first) = msg.tool_calls.as_ref().and_then(|calls| calls.first()) {
+                        let kept = msg.reasoning_signature.clone().map(|signature| {
+                            (msg.reasoning_content.clone().unwrap_or_default(), signature)
+                        });
+                        if let Some((thinking, signature)) =
+                            kept.or_else(|| signed_thinking(&first.id))
+                        {
+                            content_blocks.insert(
+                                0,
+                                serde_json::json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+                            );
                         }
                     }
                     // Convert tool_calls to Anthropic tool_use blocks
@@ -961,28 +1619,41 @@ impl AnthropicProvider {
                             }));
                         }
                     }
+                    if msg.cache_control.is_some() {
+                        mark_last_block(&mut content_blocks);
+                    }
                     if !content_blocks.is_empty() {
                         anthropic_messages.push(serde_json::json!({
                             "role": "assistant",
                             "content": content_blocks,
                         }));
                     }
+                    pending_results = msg.tool_calls.as_ref().map_or(0, Vec::len);
                 }
                 MessageRole::Tool => {
                     // Anthropic: tool results go as user messages with tool_result content blocks
-                    let content_blocks = vec![serde_json::json!({
+                    let mut content_blocks = vec![serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": msg.tool_call_id.as_deref().unwrap_or(""),
                         "content": msg.content.as_deref().unwrap_or(""),
                     })];
+                    if msg.cache_control.is_some() {
+                        mark_last_block(&mut content_blocks);
+                    }
                     anthropic_messages.push(serde_json::json!({
                         "role": "user",
                         "content": content_blocks,
                     }));
+                    pending_results = pending_results.saturating_sub(1);
+                    if pending_results == 0 {
+                        anthropic_messages.append(&mut deferred_notes);
+                    }
                 }
             }
         }
 
+        // Notes behind a tool_use that never got its results still go out.
+        anthropic_messages.append(&mut deferred_notes);
         (system_text, anthropic_messages)
     }
 
@@ -1000,15 +1671,78 @@ impl AnthropicProvider {
             .collect()
     }
 
+    /// `system` request parameter: one text block, with the cache marker when the
+    /// caller marked a leading system message. A marked later note must not move
+    /// the marker of `system`. Empty text is left out because Anthropic
+    /// rejects empty text blocks.
+    fn system_param(messages: &[Message], system_text: Option<String>) -> Option<Value> {
+        let text = system_text.filter(|t| !t.is_empty())?;
+        let mut blocks = vec![serde_json::json!({"type": "text", "text": text})];
+        if messages
+            .iter()
+            .take_while(|m| m.role == MessageRole::System)
+            .any(|m| m.cache_control.is_some())
+        {
+            mark_last_block(&mut blocks);
+        }
+        Some(Value::Array(blocks))
+    }
+
+    /// Assemble the `/v1/messages` body; shared by the plain and the streaming call.
+    fn build_body(
+        effective_model: &str,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_tokens: Option<u32>,
+        temperature: Option<f64>,
+        stream: bool,
+        extra_body: Option<&Value>,
+    ) -> Value {
+        let (system_text, anthropic_messages) = Self::convert_messages(messages);
+
+        let mut body = serde_json::json!({
+            "model": effective_model,
+            "messages": anthropic_messages,
+            "max_tokens": max_tokens.unwrap_or_else(|| {
+                crate::reasoning_effort::anthropic_output_limit(effective_model)
+            }),
+        });
+        if stream {
+            body["stream"] = serde_json::json!(true);
+        }
+        if let Some(system) = Self::system_param(messages, system_text) {
+            body["system"] = system;
+        }
+        if let Some(temp) = temperature {
+            body["temperature"] = serde_json::json!(temp);
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(Self::convert_tools(tools));
+        }
+        merge_wire_options(&mut body, extra_body);
+        apply_anthropic_thinking(&mut body, extra_body);
+        // Helper requests (summary, title) set a temperature for every model.
+        drop_unsupported_sampling(&mut body, effective_model);
+        enforce_cache_marker_limit(&mut body);
+        body
+    }
+
     /// Parse an Anthropic Messages API response into LlmResponse.
     fn parse_response(json: &Value) -> Result<LlmResponse, AgentError> {
         let mut content_text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut reasoning_content = None;
+        let mut reasoning_signature = None;
 
         if let Some(content_arr) = json.get("content").and_then(|c| c.as_array()) {
             for block in content_arr {
                 let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
                 match block_type {
+                    "thinking" => {
+                        let text = |key| block.get(key).and_then(Value::as_str).map(str::to_string);
+                        reasoning_content = text("thinking").filter(|t| !t.is_empty());
+                        reasoning_signature = text("signature").filter(|s| !s.is_empty());
+                    }
                     "text" => {
                         if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
                             if !content_text.is_empty() {
@@ -1042,24 +1776,14 @@ impl AnthropicProvider {
         }
 
         let usage = json.get("usage").map(|u| {
-            let input = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
             let output = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            UsageStats {
-                prompt_tokens: input,
-                completion_tokens: output,
-                total_tokens: input + output,
-                estimated_cost: None,
-            }
+            AnthropicPromptCounts::from_usage(u, AnthropicPromptCounts::default()).usage(output)
         });
 
         let stop_reason = json
             .get("stop_reason")
             .and_then(|s| s.as_str())
-            .map(|s| match s {
-                "end_turn" => "stop".to_string(),
-                "tool_use" => "tool_calls".to_string(),
-                other => other.to_string(),
-            });
+            .map(anthropic_finish_reason);
 
         let model = json
             .get("model")
@@ -1077,8 +1801,11 @@ impl AnthropicProvider {
             },
             tool_call_id: None,
             name: None,
-            reasoning_content: None,
+            reasoning_content,
             cache_control: None,
+            reasoning_signature,
+            finish_reason: None,
+            sent_at: None,
         };
 
         Ok(LlmResponse {
@@ -1105,55 +1832,39 @@ impl LlmProvider for AnthropicProvider {
 
         let effective_model = model.unwrap_or(&self.model);
         let api_key = self.effective_api_key();
-        let (system_text, anthropic_messages) = Self::convert_messages(messages);
+        let body = Self::build_body(
+            effective_model,
+            messages,
+            tools,
+            max_tokens,
+            temperature,
+            false,
+            extra_body,
+        );
 
-        let mut body = serde_json::json!({
-            "model": effective_model,
-            "messages": anthropic_messages,
-            "max_tokens": max_tokens.unwrap_or(4096),
-        });
+        let url = self.messages_url();
+        let exchange = async {
+            let resp = self
+                .send_with_dead_connection_recovery(&url, &api_key, &body)
+                .await?;
 
-        if let Some(ref sys) = system_text {
-            body["system"] = serde_json::json!(sys);
-        }
-        if let Some(temp) = temperature {
-            body["temperature"] = serde_json::json!(temp);
-        }
-        if !tools.is_empty() {
-            body["tools"] = serde_json::json!(Self::convert_tools(tools));
-        }
-        if let Some(eb) = extra_body {
-            if let Value::Object(map) = eb {
-                for (k, v) in map {
-                    body[k] = v.clone();
-                }
+            if !resp.status().is_success() {
+                return Err(status_error(resp).await);
+            }
+
+            resp.json::<Value>()
+                .await
+                .map_err(|e| AgentError::Io(format!("Failed to parse response: {e}")))
+        };
+        let resp_json = within(request_limit(self.stream_idle), exchange).await?;
+
+        let mut response = Self::parse_response(&resp_json)?;
+        if self.oauth {
+            for call in response.message.tool_calls.iter_mut().flatten() {
+                call.function.name = oauth_unwire_name(&call.function.name);
             }
         }
-
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let resp = self
-            .send_with_dead_connection_recovery(&url, &api_key, &body)
-            .await?;
-
-        self.update_rate_limit(resp.headers());
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<no body>".to_string());
-            return Err(AgentError::LlmApi(format!(
-                "API error {status}: {body_text}"
-            )));
-        }
-
-        let resp_json: Value = resp
-            .json()
-            .await
-            .map_err(|e| AgentError::LlmApi(format!("Failed to parse response: {e}")))?;
-
-        Self::parse_response(&resp_json)
+        Ok(response)
     }
 
     fn chat_completion_stream(
@@ -1176,35 +1887,21 @@ impl LlmProvider for AnthropicProvider {
 
             let effective_model = model.as_deref().unwrap_or(&provider.model);
             let api_key = provider.effective_api_key();
-            let (system_text, anthropic_messages) = AnthropicProvider::convert_messages(&messages);
+            let body = AnthropicProvider::build_body(
+                effective_model,
+                &messages,
+                &tools,
+                max_tokens,
+                temperature,
+                true,
+                extra_body.as_ref(),
+            );
 
-            let mut body = serde_json::json!({
-                "model": effective_model,
-                "messages": anthropic_messages,
-                "max_tokens": max_tokens.unwrap_or(4096),
-                "stream": true,
-            });
+            let url = provider.messages_url();
+            let idle = stream_idle_limit(provider.stream_idle, is_local_address(&provider.base_url));
 
-            if let Some(ref sys) = system_text {
-                body["system"] = serde_json::json!(sys);
-            }
-            if let Some(temp) = temperature {
-                body["temperature"] = serde_json::json!(temp);
-            }
-            if !tools.is_empty() {
-                body["tools"] = serde_json::json!(AnthropicProvider::convert_tools(&tools));
-            }
-            if let Some(ref eb) = extra_body {
-                if let Value::Object(map) = eb {
-                    for (k, v) in map {
-                        body[k] = v.clone();
-                    }
-                }
-            }
-
-            let url = format!("{}/v1/messages", provider.base_url.trim_end_matches('/'));
-
-            let resp = match provider.send_with_dead_connection_recovery(&url, &api_key, &body).await {
+            let send = provider.send_with_dead_connection_recovery(&url, &api_key, &body);
+            let resp = match within(idle, send).await {
                 Ok(r) => r,
                 Err(e) => {
                     yield Err(e);
@@ -1212,35 +1909,39 @@ impl LlmProvider for AnthropicProvider {
                 }
             };
 
-            provider.update_rate_limit(resp.headers());
-
             if !resp.status().is_success() {
-                let status = resp.status();
-                let body_text = resp.text().await.unwrap_or_else(|_| "<no body>".to_string());
-                yield Err(AgentError::LlmApi(format!("API error {status}: {body_text}")));
+                yield Err(status_error(resp).await);
                 return;
             }
 
-            let mut byte_stream = resp.bytes_stream();
-            let mut buffer = String::new();
-            // Track current tool_use block index for delta accumulation
+            let mut byte_stream = watched_body(resp, idle);
+            let mut buffer = Vec::new();
+            // The model has said that the answer is complete
+            let mut finished = false;
+            // Position of the current call among the tool calls of this answer
             let mut current_tool_index: u32 = 0;
+            let mut think_text = String::new();
+            let mut think_sig = String::new();
+            let mut stream_tool_ids: Vec<String> = Vec::new();
+            // Prompt counters of `message_start`; `message_delta` repeats them
+            // (cumulative) or leaves them out, and a chunk always carries the
+            // whole request so a reader that keeps the last chunk is right.
+            let mut prompt_counts = AnthropicPromptCounts::default();
 
             while let Some(chunk_result) = byte_stream.next().await {
                 let chunk_bytes = match chunk_result {
                     Ok(b) => b,
+                    // Only the tail of a complete answer is lost
+                    Err(_) if finished => return,
                     Err(e) => {
-                        yield Err(AgentError::LlmApi(format!("Stream read error: {e}")));
+                        yield Err(e);
                         return;
                     }
                 };
 
-                buffer.push_str(&String::from_utf8_lossy(&chunk_bytes));
+                buffer.extend_from_slice(chunk_bytes.as_ref());
 
-                while let Some(event_end) = buffer.find("\n\n") {
-                    let event_block = buffer[..event_end].to_string();
-                    buffer = buffer[event_end + 2..].to_string();
-
+                while let Some(event_block) = next_sse_event(&mut buffer) {
                     let mut event_type = String::new();
                     let mut event_data = String::new();
 
@@ -1262,20 +1963,30 @@ impl LlmProvider for AnthropicProvider {
                         Err(_) => continue,
                     };
 
+                    if event_type == "error" || json["type"] == "error" {
+                        yield Err(in_body_error(json.get("error").unwrap_or(&json)));
+                        return;
+                    }
+
                     match event_type.as_str() {
                         "content_block_start" => {
                             let block = json.get("content_block").unwrap_or(&json);
                             let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
                             if block_type == "tool_use" {
                                 let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
-                                let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-                                let idx = json.get("index").and_then(|i| i.as_u64()).unwrap_or(current_tool_index as u64) as u32;
-                                current_tool_index = idx;
+                                let mut name = block.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                                if provider.oauth {
+                                    name = oauth_unwire_name(&name);
+                                }
+                                // Not the `index` of the event: that one counts
+                                // thinking and text blocks too.
+                                current_tool_index = stream_tool_ids.len() as u32;
+                                stream_tool_ids.push(id.clone());
                                 yield Ok(StreamChunk {
                                     delta: Some(StreamDelta {
                                         content: None,
                                         tool_calls: Some(vec![ToolCallDelta {
-                                            index: idx,
+                                            index: current_tool_index,
                                             id: Some(id),
                                             function: Some(FunctionCallDelta {
                                                 name: Some(name),
@@ -1305,6 +2016,19 @@ impl LlmProvider for AnthropicProvider {
                                         usage: None,
                                     });
                                 }
+                                "thinking_delta" => {
+                                    let thinking = delta.get("thinking").and_then(|t| t.as_str()).unwrap_or("");
+                                    think_text.push_str(thinking);
+                                    yield Ok(StreamChunk {
+                                        delta: Some(StreamDelta {
+                                            content: None,
+                                            tool_calls: None,
+                                            extra: Some(serde_json::json!({ "thinking": thinking })),
+                                        }),
+                                        finish_reason: None,
+                                        usage: None,
+                                    });
+                                }
                                 "input_json_delta" => {
                                     let partial = delta.get("partial_json").and_then(|p| p.as_str()).unwrap_or("").to_string();
                                     yield Ok(StreamChunk {
@@ -1324,27 +2048,24 @@ impl LlmProvider for AnthropicProvider {
                                         usage: None,
                                     });
                                 }
+                                "signature_delta" => {
+                                    think_sig.push_str(delta.get("signature").and_then(|s| s.as_str()).unwrap_or(""));
+                                }
                                 _ => {}
                             }
                         }
                         "message_delta" => {
+                            remember_signed_thinking(&stream_tool_ids, &think_text, &think_sig);
                             let stop_reason = json
                                 .get("delta")
                                 .and_then(|d| d.get("stop_reason"))
                                 .and_then(|s| s.as_str())
-                                .map(|s| match s {
-                                    "end_turn" => "stop".to_string(),
-                                    "tool_use" => "tool_calls".to_string(),
-                                    other => other.to_string(),
-                                });
+                                .map(anthropic_finish_reason);
+                            finished |= stop_reason.is_some();
                             let usage = json.get("usage").map(|u| {
                                 let output = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                                UsageStats {
-                                    prompt_tokens: 0,
-                                    completion_tokens: output,
-                                    total_tokens: output,
-                                    estimated_cost: None,
-                                }
+                                prompt_counts = AnthropicPromptCounts::from_usage(u, prompt_counts);
+                                prompt_counts.usage(output)
                             });
                             yield Ok(StreamChunk {
                                 delta: None,
@@ -1355,13 +2076,8 @@ impl LlmProvider for AnthropicProvider {
                         "message_start" => {
                             // Extract usage from the initial message
                             let usage = json.get("message").and_then(|m| m.get("usage")).map(|u| {
-                                let input = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                                UsageStats {
-                                    prompt_tokens: input,
-                                    completion_tokens: 0,
-                                    total_tokens: input,
-                                    estimated_cost: None,
-                                }
+                                prompt_counts = AnthropicPromptCounts::from_usage(u, AnthropicPromptCounts::default());
+                                prompt_counts.usage(0)
                             });
                             if let Some(u) = usage {
                                 yield Ok(StreamChunk {
@@ -1377,6 +2093,10 @@ impl LlmProvider for AnthropicProvider {
                         _ => {}
                     }
                 }
+            }
+
+            if !finished {
+                yield Err(dropped_stream());
             }
         }
         .boxed()
@@ -1471,16 +2191,6 @@ impl OpenRouterProvider {
         headers
     }
 
-    /// Merge OpenRouter-specific parameters into extra_body.
-    fn merge_extra_body(extra_body: Option<&Value>) -> Option<Value> {
-        let mut merged = extra_body.cloned()?;
-        // Internal compatibility tuning flag; don't forward unknown key upstream.
-        if let Some(obj) = merged.as_object_mut() {
-            obj.remove("openrouter_max_tools");
-        }
-        Some(merged)
-    }
-
     /// Parse an OpenRouter response, extracting reasoning_details if present.
     fn parse_openrouter_response(json: &Value) -> Result<LlmResponse, AgentError> {
         let mut response = parse_openai_response(json)?;
@@ -1509,17 +2219,13 @@ impl LlmProvider for OpenRouterProvider {
         let mut provider = self.inner.clone();
         provider.extra_headers = self.build_headers();
 
-        let merged_extra = Self::merge_extra_body(extra_body);
-
         // Use GenericProvider for the actual request
         let effective_model = model.unwrap_or(&self.inner.model);
         provider.check_rate_limit().await;
 
         let api_key = provider.effective_api_key();
-        let strict_tool_sanitize =
-            GenericProvider::should_sanitize_tool_calls(merged_extra.as_ref());
-        let api_messages =
-            GenericProvider::sanitize_messages_for_strict_api(messages, strict_tool_sanitize);
+        let strict_tool_sanitize = GenericProvider::should_sanitize_tool_calls(extra_body);
+        let api_messages = provider.wire_messages(messages, effective_model, strict_tool_sanitize);
 
         let mut body = serde_json::json!({
             "model": effective_model,
@@ -1533,15 +2239,10 @@ impl LlmProvider for OpenRouterProvider {
             body["temperature"] = serde_json::json!(temp);
         }
         if !tools.is_empty() {
-            body["tools"] = provider.normalize_tools_payload(tools, merged_extra.as_ref());
+            body["tools"] = provider.normalize_tools_payload(tools, extra_body);
         }
-        if let Some(ref eb) = merged_extra {
-            if let Value::Object(map) = eb {
-                for (k, v) in map {
-                    body[k] = v.clone();
-                }
-            }
-        }
+        merge_wire_options(&mut body, extra_body);
+        drop_unsupported_sampling(&mut body, effective_model);
 
         // Inject OpenRouter provider preferences
         if let Some(ref order) = self.provider_order {
@@ -1558,27 +2259,22 @@ impl LlmProvider for OpenRouterProvider {
             provider.base_url.trim_end_matches('/')
         );
 
-        let resp = provider
-            .send_with_dead_connection_recovery(&url, &api_key, &body)
-            .await?;
+        let exchange = async {
+            let resp = provider
+                .send_with_dead_connection_recovery(&url, &api_key, &body)
+                .await?;
 
-        provider.update_rate_limit(resp.headers());
+            provider.update_rate_limit(resp.headers());
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = resp
-                .text()
+            if !resp.status().is_success() {
+                return Err(status_error(resp).await);
+            }
+
+            resp.json::<Value>()
                 .await
-                .unwrap_or_else(|_| "<no body>".to_string());
-            return Err(AgentError::LlmApi(format!(
-                "API error {status}: {body_text}"
-            )));
-        }
-
-        let resp_json: Value = resp
-            .json()
-            .await
-            .map_err(|e| AgentError::LlmApi(format!("Failed to parse response: {e}")))?;
+                .map_err(|e| AgentError::Io(format!("Failed to parse response: {e}")))
+        };
+        let resp_json = within(request_limit(provider.stream_idle), exchange).await?;
 
         Self::parse_openrouter_response(&resp_json)
     }
@@ -1595,7 +2291,7 @@ impl LlmProvider for OpenRouterProvider {
         // Use GenericProvider's streaming with OpenRouter headers
         let mut provider = self.inner.clone();
         provider.extra_headers = self.build_headers();
-        let merged_extra = Self::merge_extra_body(extra_body);
+        let merged_extra = extra_body.cloned();
 
         // Inject provider order into extra_body for streaming
         let final_extra = if let Some(ref order) = self.provider_order {
@@ -1622,6 +2318,55 @@ impl LlmProvider for OpenRouterProvider {
             final_extra.as_ref(),
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Usage parsing helpers
+// ---------------------------------------------------------------------------
+
+/// Prompt-side counters of one Anthropic request. `input_tokens` is only the
+/// uncached part: cache reads and writes are reported apart, so the whole
+/// prompt is the sum of the three.
+#[derive(Debug, Clone, Copy, Default)]
+struct AnthropicPromptCounts {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+impl AnthropicPromptCounts {
+    /// Read a `usage` object; a field it leaves out keeps the value of `seen`
+    /// (the counters of `message_delta` are cumulative and may be partial).
+    fn from_usage(usage: &Value, seen: Self) -> Self {
+        let field = |key: &str, kept: u64| usage.get(key).and_then(|v| v.as_u64()).unwrap_or(kept);
+        Self {
+            input: field("input_tokens", seen.input),
+            cache_read: field("cache_read_input_tokens", seen.cache_read),
+            cache_write: field("cache_creation_input_tokens", seen.cache_write),
+        }
+    }
+
+    fn usage(self, completion_tokens: u64) -> UsageStats {
+        let prompt_tokens = self.input + self.cache_read + self.cache_write;
+        UsageStats {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            estimated_cost: None,
+            cache_read_tokens: self.cache_read,
+            cache_write_tokens: self.cache_write,
+        }
+    }
+}
+
+/// Cached part of an OpenAI-style prompt. `prompt_tokens` already holds it, so
+/// it is only reported, never added.
+fn openai_cached_tokens(usage: &Value) -> u64 {
+    usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1696,6 +2441,8 @@ fn parse_sse_chunk(json: &Value) -> Option<StreamChunk> {
             .unwrap_or(0),
         total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
         estimated_cost: None,
+        cache_read_tokens: openai_cached_tokens(u),
+        ..Default::default()
     });
 
     Some(StreamChunk {
@@ -1714,7 +2461,12 @@ fn parse_openai_response(json: &Value) -> Result<LlmResponse, AgentError> {
     let choices = json
         .get("choices")
         .and_then(|c| c.as_array())
-        .ok_or_else(|| AgentError::LlmApi("No choices in response".to_string()))?;
+        .ok_or_else(|| {
+            json.get("error").filter(|e| !e.is_null()).map_or_else(
+                || AgentError::LlmApi("No choices in response".to_string()),
+                in_body_error,
+            )
+        })?;
 
     let choice = choices
         .first()
@@ -1762,6 +2514,8 @@ fn parse_openai_response(json: &Value) -> Result<LlmResponse, AgentError> {
             completion_tokens: u.get("completion_tokens")?.as_u64()?,
             total_tokens: u.get("total_tokens")?.as_u64()?,
             estimated_cost: None,
+            cache_read_tokens: openai_cached_tokens(u),
+            ..Default::default()
         })
     });
 
@@ -1789,6 +2543,9 @@ fn parse_openai_response(json: &Value) -> Result<LlmResponse, AgentError> {
         name: None,
         reasoning_content,
         cache_control: None,
+        reasoning_signature: None,
+        finish_reason: None,
+        sent_at: None,
     };
 
     let finish_reason = choice
@@ -1810,9 +2567,671 @@ fn parse_openai_response(json: &Value) -> Result<LlmResponse, AgentError> {
     })
 }
 
+/// Response headers safe to log: an allowlist, so credentials never appear.
+fn loggable_headers(headers: &reqwest::header::HeaderMap) -> String {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            n == "retry-after"
+                || n == "request-id"
+                || n == "x-should-retry"
+                || n.starts_with("anthropic-ratelimit-")
+        })
+        .map(|(name, value)| format!("{name}={}", value.to_str().unwrap_or("?")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Anthropic `stop_reason` in the OpenAI words that the agent loop checks.
+fn anthropic_finish_reason(stop_reason: &str) -> String {
+    match stop_reason {
+        "end_turn" => "stop",
+        "tool_use" => "tool_calls",
+        "max_tokens" => "length",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Ask Anthropic for extended thinking when `extra_body.reasoning_effort` is set.
+///
+/// Fixed budgets per level; per-model budgets come with the effort catalog.
+fn apply_anthropic_thinking(body: &mut Value, extra_body: Option<&Value>) {
+    // Anthropic rejects `reasoning_effort` ("Extra inputs are not permitted"): always strip it.
+    if let Some(object) = body.as_object_mut() {
+        object.remove("reasoning_effort");
+    }
+    let Some(effort) = extra_body
+        .and_then(|v| v.get("reasoning_effort"))
+        .and_then(|v| v.as_str())
+        .filter(|e| !matches!(*e, "none" | "off"))
+    else {
+        return;
+    };
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    use crate::reasoning_effort as re;
+    if re::anthropic_is_pre_thinking_haiku(&model) {
+        return;
+    }
+    if re::anthropic_is_adaptive(&model) {
+        if let Some(object) = body.as_object_mut() {
+            // Sampling params dropped for every adaptive model; 4.6 would accept them.
+            object.remove("temperature");
+            object.remove("top_p");
+            object.remove("top_k");
+            object.insert(
+                "thinking".into(),
+                serde_json::json!({"type": "adaptive", "display": "summarized"}),
+            );
+            object.insert(
+                "output_config".into(),
+                serde_json::json!({"effort": re::anthropic_adaptive_effort(&model, effort)}),
+            );
+        }
+        return;
+    }
+    // The thoughts and 4096 tokens of answer must fit in the output limit of the model.
+    let room = u64::from(re::anthropic_output_limit(&model)).saturating_sub(4096);
+    let budget = re::anthropic_budget(effort).min(room);
+    if let Some(object) = body.as_object_mut() {
+        object.remove("temperature"); // thinking requires the default temperature
+        let max = object
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        object.insert("max_tokens".into(), (max.max(budget + 4096)).into());
+        object.insert(
+            "thinking".into(),
+            serde_json::json!({"type": "enabled", "budget_tokens": budget}),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_core::types::{CacheControl, CacheType};
+
+    #[test]
+    fn output_limit_follows_the_claude_model() {
+        let limit = |model: &str, asked: Option<u32>| {
+            let effort = serde_json::json!({"reasoning_effort": "xhigh"});
+            let messages = [Message::user("hi")];
+            AnthropicProvider::build_body(model, &messages, &[], asked, None, true, Some(&effort))
+                ["max_tokens"]
+                .as_u64()
+                .unwrap()
+        };
+        // Thoughts count toward the limit: a small default leaves no room for the answer.
+        assert_eq!(limit("claude-opus-5-5", None), 128_000);
+        assert_eq!(limit("claude-haiku-5-5", None), 128_000);
+        assert_eq!(limit("claude-opus-4.5", None), 64_000);
+        assert_eq!(limit("claude-opus-4-20250514", None), 32_000);
+        assert_eq!(limit("claude-opus-5-5", Some(900)), 900);
+    }
+
+    #[test]
+    fn a_claude_answer_cut_by_the_output_limit_ends_with_length() {
+        let answer = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "half of the ans"}],
+            "stop_reason": "max_tokens",
+        });
+        let response = AnthropicProvider::parse_response(&answer).unwrap();
+        assert_eq!(response.finish_reason.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn loggable_headers_keep_limits_and_drop_credentials() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("retry-after", "30".parse().unwrap());
+        h.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            "0.97".parse().unwrap(),
+        );
+        h.insert("authorization", "Bearer secret".parse().unwrap());
+        h.insert("set-cookie", "a=secret".parse().unwrap());
+        let text = loggable_headers(&h);
+        assert!(text.contains("retry-after=30"));
+        assert!(text.contains("unified-5h-utilization=0.97"));
+        assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn thinking_param_follows_effort() {
+        let eff = |e: &str| serde_json::json!({ "reasoning_effort": e });
+        // legacy manual model: budget_tokens
+        let mut body =
+            serde_json::json!({"model":"claude-sonnet-4-5","max_tokens":4096,"temperature":0.2});
+        apply_anthropic_thinking(&mut body, Some(&eff("high")));
+        assert_eq!(body["thinking"]["budget_tokens"], 16000);
+        assert!(body["max_tokens"].as_u64().unwrap() > 16000);
+        assert!(body.get("temperature").is_none());
+        // adaptive model: thinking.type=adaptive + output_config.effort
+        let mut adaptive = serde_json::json!({"model":"claude-opus-5-5","temperature":0.2});
+        apply_anthropic_thinking(&mut adaptive, Some(&eff("xhigh")));
+        assert_eq!(adaptive["thinking"]["type"], "adaptive");
+        assert_eq!(adaptive["output_config"]["effort"], "xhigh");
+        assert!(adaptive.get("temperature").is_none());
+        // 4.6 has no xhigh: falls back to max
+        let mut old = serde_json::json!({"model":"claude-opus-4-6"});
+        apply_anthropic_thinking(&mut old, Some(&eff("xhigh")));
+        assert_eq!(old["output_config"]["effort"], "max");
+        // pre-thinking Haiku and no effort: nothing is added, reasoning_effort never reaches the wire
+        let mut haiku = serde_json::json!({"model":"claude-haiku-4-5","reasoning_effort":"max"});
+        apply_anthropic_thinking(&mut haiku, Some(&eff("max")));
+        assert!(haiku.get("reasoning_effort").is_none() && haiku.get("thinking").is_none());
+        let mut plain = serde_json::json!({"model":"claude-opus-5-5"});
+        apply_anthropic_thinking(&mut plain, None);
+        assert!(plain.get("thinking").is_none());
+    }
+
+    #[test]
+    fn new_claude_models_get_no_sampling_parameters() {
+        // The history summary request: a temperature and no reasoning effort.
+        let temperature = |model: &str| {
+            let body = AnthropicProvider::build_body(
+                model,
+                &[Message::user("hi")],
+                &[],
+                Some(100),
+                Some(0.2),
+                false,
+                None,
+            );
+            body.get("temperature").and_then(Value::as_f64)
+        };
+        // The API answers 400: "`temperature` is deprecated for this model."
+        assert_eq!(temperature("claude-opus-5-5"), None);
+        assert_eq!(temperature("claude-haiku-5-5"), None);
+        // Older families still accept it.
+        assert_eq!(temperature("claude-opus-4-6"), Some(0.2));
+        assert_eq!(temperature("claude-sonnet-4-5"), Some(0.2));
+    }
+
+    #[test]
+    fn anthropic_headers_and_messages_body_follow_login_type() {
+        for oauth in [false, true] {
+            let mut provider =
+                AnthropicProvider::new("fixture").with_base_url("https://api.anthropic.com/v1/");
+            if oauth {
+                provider = provider.with_oauth();
+            }
+            let mut body = serde_json::json!({"messages":[]});
+            merge_wire_options(
+                &mut body,
+                Some(&serde_json::json!({"strict_api":true,"temperature":0.2})),
+            );
+            assert_eq!(body, serde_json::json!({"messages":[],"temperature":0.2}));
+            let request = provider
+                .build_request(
+                    &provider.current_client(),
+                    &provider.messages_url(),
+                    "fixture",
+                    &body,
+                )
+                .build()
+                .unwrap();
+            assert_eq!(request.url().path(), "/v1/messages");
+            assert_eq!(request.headers().contains_key("x-api-key"), !oauth);
+            assert_eq!(request.headers().contains_key("authorization"), oauth);
+            assert_eq!(request.headers().contains_key("anthropic-beta"), oauth);
+            if oauth {
+                assert_eq!(request.headers()["authorization"], "Bearer fixture");
+            }
+        }
+    }
+
+    #[test]
+    fn a_1m_model_behind_billion_context_declares_its_window() {
+        let beta = |base_url: &str, model: &str| {
+            let provider = AnthropicProvider::new("fixture")
+                .with_base_url(base_url)
+                .with_oauth();
+            let body = serde_json::json!({"model": model, "messages": []});
+            let client = provider.current_client();
+            let request = provider
+                .build_request(&client, &provider.messages_url(), "fixture", &body)
+                .build()
+                .unwrap();
+            request.headers()["anthropic-beta"]
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let proxy = "http://127.0.0.1:8787/bili/https://api.anthropic.com/v1";
+        let direct = "https://api.anthropic.com/v1";
+        let oauth = crate::auth::ANTHROPIC_OAUTH_BETAS;
+        assert_eq!(
+            beta(proxy, "claude-sonnet-5-6"),
+            format!("{oauth},context-1m-2025-08-07")
+        );
+        assert_eq!(beta(proxy, "claude-3-5-haiku-20241022"), oauth);
+        assert_eq!(beta(direct, "claude-sonnet-5-6"), oauth);
+    }
+
+    #[test]
+    fn oauth_request_carries_claude_code_identity_and_wire_tool_names() {
+        let provider = AnthropicProvider::new("fixture").with_oauth();
+        let body = serde_json::json!({
+            "system": "Hermes Agent by Nous Research",
+            "tools": [
+                {"name": "read_file", "description": "d", "input_schema": {}},
+                {"name": "memory", "description": "use session_search", "input_schema": {}}
+            ],
+            "messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t", "name": "memory", "input": {}}
+            ]}]
+        });
+        let request = provider
+            .build_request(
+                &provider.current_client(),
+                &provider.messages_url(),
+                "fixture",
+                &body,
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.headers()["user-agent"],
+            "claude-code/2.1.332 (external, cli)"
+        );
+        let sent: Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(sent["system"][0]["text"], CLAUDE_CODE_SYSTEM_PREFIX);
+        assert_eq!(sent["system"][1]["text"], "Claude Code by Anthropic");
+        assert_eq!(sent["tools"][0]["name"], "mcp__read_file");
+        assert_eq!(sent["tools"][1]["name"], "mcp__context_notes");
+        assert_eq!(sent["tools"][1]["description"], "use chat_history_lookup");
+        assert_eq!(
+            sent["messages"][0]["content"][0]["name"],
+            "mcp__context_notes"
+        );
+        assert_eq!(oauth_unwire_name("mcp__context_notes"), "memory");
+        assert_eq!(oauth_unwire_name("mcp__read_file"), "read_file");
+    }
+
+    /// The model answers with the wire name; the registry knows only the
+    /// original one. Every name must come back as it went out.
+    #[test]
+    fn oauth_wire_names_make_a_round_trip() {
+        use hermes_tools::toolset::*;
+        let builtin: Vec<&str> = [
+            TOOLSET_WEB,
+            TOOLSET_TERMINAL,
+            TOOLSET_FILE,
+            TOOLSET_BROWSER,
+            TOOLSET_VISION,
+            TOOLSET_IMAGE_GEN,
+            TOOLSET_SKILLS,
+            TOOLSET_MEMORY,
+            TOOLSET_SESSION_SEARCH,
+            TOOLSET_TODO,
+            TOOLSET_CLARIFY,
+            TOOLSET_CODE_EXECUTION,
+            TOOLSET_DELEGATION,
+            TOOLSET_CRONJOB,
+            TOOLSET_MESSAGING,
+            TOOLSET_HOMEASSISTANT,
+        ]
+        .concat();
+        let mcp = [
+            "mcp__srv__echo",
+            "mcp__code__about",
+            "mcp__docs__search",
+            "mcp__srv__tool__with__double",
+        ];
+        for name in builtin.iter().copied().chain(mcp) {
+            assert_eq!(
+                oauth_unwire_name(&oauth_wire_name(name)),
+                name,
+                "wire name: {}",
+                oauth_wire_name(name)
+            );
+        }
+        assert!(builtin.contains(&"memory") && builtin.contains(&"session_search"));
+        assert_eq!(oauth_wire_name("mcp__srv__echo"), "mcp__srv__echo");
+    }
+
+    fn marked(mut message: Message, cache_type: CacheType) -> Message {
+        message.cache_control = Some(CacheControl { cache_type });
+        message
+    }
+
+    /// system + user + `steps` rounds of (assistant tool call, tool result).
+    fn conversation_with_tool_steps(steps: usize) -> Vec<Message> {
+        let mut messages = vec![Message::system("You are helpful"), Message::user("Go")];
+        for i in 0..steps {
+            messages.push(Message::assistant_with_tool_calls(
+                Some(format!("step {i}")),
+                vec![ToolCall {
+                    id: format!("call_{i}"),
+                    function: FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"a.txt"}"#.to_string(),
+                    },
+                }],
+            ));
+            messages.push(Message::tool_result(format!("call_{i}"), "contents"));
+        }
+        messages
+    }
+
+    fn cache_markers(body: &Value) -> Vec<Value> {
+        let mut found = Vec::new();
+        let blocks = body["system"].as_array().into_iter().flatten().chain(
+            body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|m| m["content"].as_array().into_iter().flatten()),
+        );
+        for block in blocks {
+            if let Some(marker) = block.get("cache_control") {
+                found.push(marker.clone());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn anthropic_convert_messages_writes_ephemeral_markers_for_every_role() {
+        let mut messages = conversation_with_tool_steps(2);
+        let last = messages.len();
+        // Internal `Persistent` must reach the wire as the only valid value.
+        messages[1] = marked(messages[1].clone(), CacheType::Persistent);
+        messages[last - 2] = marked(messages[last - 2].clone(), CacheType::Ephemeral);
+        messages[last - 1] = marked(messages[last - 1].clone(), CacheType::Ephemeral);
+        let (_, wire) = AnthropicProvider::convert_messages(&messages);
+        let ephemeral = serde_json::json!({"type": "ephemeral"});
+        // user text, assistant tool_use, tool_result
+        assert_eq!(wire[0]["content"][0]["cache_control"], ephemeral);
+        let assistant = wire[wire.len() - 2]["content"].as_array().unwrap();
+        assert_eq!(assistant.last().unwrap()["type"], "tool_use");
+        assert_eq!(assistant.last().unwrap()["cache_control"], ephemeral);
+        let tool_result = &wire[wire.len() - 1]["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(tool_result["cache_control"], ephemeral);
+    }
+
+    #[test]
+    fn anthropic_request_marks_system_and_last_block_after_six_tool_steps() {
+        let mut messages = conversation_with_tool_steps(6);
+        let last = messages.len();
+        messages[0] = marked(messages[0].clone(), CacheType::Persistent);
+        for index in last - 3..last {
+            messages[index] = marked(messages[index].clone(), CacheType::Ephemeral);
+        }
+        let tools = vec![ToolSchema::new(
+            "read_file",
+            "Read a file",
+            hermes_core::JsonSchema::new("object"),
+        )];
+        let body = AnthropicProvider::build_body(
+            "claude-sonnet-4-5",
+            &messages,
+            &tools,
+            None,
+            None,
+            false,
+            None,
+        );
+        let ephemeral = serde_json::json!({"type": "ephemeral"});
+        assert_eq!(body["system"][0]["text"], "You are helpful");
+        assert_eq!(body["system"][0]["cache_control"], ephemeral);
+        let messages_out = body["messages"].as_array().unwrap();
+        let last_block = messages_out.last().unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(last_block["type"], "tool_result");
+        assert_eq!(last_block["cache_control"], ephemeral);
+        let markers = cache_markers(&body);
+        assert!(markers.len() <= 4, "markers: {}", markers.len());
+        assert!(markers.iter().all(|m| *m == ephemeral));
+    }
+
+    #[test]
+    fn anthropic_request_without_marked_system_keeps_system_unmarked() {
+        let messages = vec![Message::system("Plain"), Message::user("Hi")];
+        let body = AnthropicProvider::build_body(
+            "claude-sonnet-4-5",
+            &messages,
+            &[],
+            None,
+            None,
+            true,
+            None,
+        );
+        assert_eq!(body["system"][0]["text"], "Plain");
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert_eq!(body["stream"], true);
+        assert!(cache_markers(&body).is_empty());
+    }
+
+    #[test]
+    fn anthropic_request_never_sends_more_than_four_cache_markers() {
+        let mut messages = conversation_with_tool_steps(6);
+        for message in &mut messages {
+            *message = marked(message.clone(), CacheType::Ephemeral);
+        }
+        let body = AnthropicProvider::build_body(
+            "claude-sonnet-4-5",
+            &messages,
+            &[],
+            None,
+            None,
+            false,
+            None,
+        );
+        let markers = cache_markers(&body);
+        assert_eq!(markers.len(), 4);
+        // The system marker and the newest message markers win.
+        assert!(body["system"][0].get("cache_control").is_some());
+        let wire = body["messages"].as_array().unwrap();
+        let tail_marked = wire.iter().rev().take(3).all(|m| {
+            let blocks = m["content"].as_array().unwrap();
+            blocks.last().unwrap().get("cache_control").is_some()
+        });
+        assert!(tail_marked);
+    }
+
+    #[test]
+    fn anthropic_marker_skips_empty_text_block() {
+        let mut blocks = vec![
+            serde_json::json!({"type": "text", "text": "kept"}),
+            serde_json::json!({"type": "text", "text": ""}),
+        ];
+        mark_last_block(&mut blocks);
+        assert!(blocks[0].get("cache_control").is_some());
+        assert!(blocks[1].get("cache_control").is_none());
+    }
+
+    fn tool_use_message(ids: &[&str]) -> Message {
+        Message::assistant_with_tool_calls(
+            None,
+            ids.iter()
+                .map(|id| ToolCall {
+                    id: id.to_string(),
+                    function: FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                })
+                .collect(),
+        )
+    }
+
+    fn body_for(messages: &[Message]) -> Value {
+        AnthropicProvider::build_body("claude-sonnet-4-5", messages, &[], None, None, false, None)
+    }
+
+    #[test]
+    fn anthropic_later_system_note_keeps_system_and_message_prefix() {
+        // system, user, a0, t0, a1, t1
+        let base = conversation_with_tool_steps(2);
+        let mut noted = base.clone();
+        noted.insert(4, Message::system("Rolled back the last edit."));
+        let before = body_for(&base);
+        let after = body_for(&noted);
+        assert_eq!(before["system"], after["system"]);
+        let (old, new) = (
+            before["messages"].as_array().unwrap(),
+            after["messages"].as_array().unwrap(),
+        );
+        assert_eq!(new.len(), old.len() + 1);
+        assert_eq!(old[..3], new[..3]);
+        // The note sits at its own place as a user text block, the tail follows it.
+        assert_eq!(new[3]["role"], "user");
+        assert_eq!(new[3]["content"][0]["type"], "text");
+        assert_eq!(new[3]["content"][0]["text"], "Rolled back the last edit.");
+        assert_eq!(old[3..], new[4..]);
+    }
+
+    #[test]
+    fn anthropic_later_system_note_at_the_end_keeps_the_whole_prefix() {
+        let base = conversation_with_tool_steps(1);
+        let mut noted = base.clone();
+        noted.push(Message::system("Budget note"));
+        let before = body_for(&base);
+        let after = body_for(&noted);
+        assert_eq!(before["system"], after["system"]);
+        let (old, new) = (
+            before["messages"].as_array().unwrap(),
+            after["messages"].as_array().unwrap(),
+        );
+        assert_eq!(old[..], new[..old.len()]);
+        assert_eq!(new.last().unwrap()["content"][0]["text"], "Budget note");
+    }
+
+    #[test]
+    fn anthropic_system_note_between_tool_use_and_tool_result_goes_after_the_result() {
+        let messages = vec![
+            Message::system("Rules"),
+            Message::user("Go"),
+            tool_use_message(&["call_a"]),
+            Message::system("Memory prefetch"),
+            Message::tool_result("call_a", "contents"),
+        ];
+        let (system, wire) = AnthropicProvider::convert_messages(&messages);
+        assert_eq!(system.as_deref(), Some("Rules"));
+        assert_eq!(wire.len(), 4);
+        assert_eq!(wire[1]["role"], "assistant");
+        assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+        assert_eq!(wire[2]["content"][0]["tool_use_id"], "call_a");
+        assert_eq!(wire[3]["role"], "user");
+        assert_eq!(wire[3]["content"][0]["text"], "Memory prefetch");
+    }
+
+    #[test]
+    fn anthropic_system_note_inside_parallel_tool_results_goes_after_the_last_one() {
+        let messages = vec![
+            Message::system("Rules"),
+            Message::user("Go"),
+            tool_use_message(&["call_a", "call_b"]),
+            Message::tool_result("call_a", "first"),
+            Message::system("Cost guard"),
+            Message::tool_result("call_b", "second"),
+            Message::assistant("Done"),
+        ];
+        let (_, wire) = AnthropicProvider::convert_messages(&messages);
+        assert_eq!(wire.len(), 6);
+        assert_eq!(wire[2]["content"][0]["tool_use_id"], "call_a");
+        assert_eq!(wire[3]["content"][0]["tool_use_id"], "call_b");
+        assert_eq!(wire[4]["content"][0]["text"], "Cost guard");
+        assert_eq!(wire[5]["role"], "assistant");
+    }
+
+    #[test]
+    fn anthropic_leading_system_messages_still_join_into_system() {
+        let messages = vec![
+            Message::system("Prompt"),
+            Message::system("Ephemeral"),
+            Message::user("Hi"),
+        ];
+        let (system, wire) = AnthropicProvider::convert_messages(&messages);
+        assert_eq!(system.as_deref(), Some("Prompt\n\nEphemeral"));
+        assert_eq!(wire.len(), 1);
+        let body = body_for(&messages);
+        assert_eq!(body["system"][0]["text"], "Prompt\n\nEphemeral");
+    }
+
+    #[test]
+    fn anthropic_later_system_note_with_empty_text_is_skipped() {
+        let messages = vec![
+            Message::system("Rules"),
+            Message::user("Go"),
+            Message::system(""),
+            Message::system("  \n"),
+            Message::assistant("Hi"),
+        ];
+        let (_, wire) = AnthropicProvider::convert_messages(&messages);
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(wire[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn anthropic_later_marked_note_keeps_its_marker_and_leaves_system_unmarked() {
+        let messages = vec![
+            Message::system("Rules"),
+            Message::user("Go"),
+            marked(Message::system("Note"), CacheType::Ephemeral),
+        ];
+        let body = body_for(&messages);
+        let ephemeral = serde_json::json!({"type": "ephemeral"});
+        assert!(body["system"][0].get("cache_control").is_none());
+        let wire = body["messages"].as_array().unwrap();
+        assert_eq!(wire[1]["content"][0]["text"], "Note");
+        assert_eq!(wire[1]["content"][0]["cache_control"], ephemeral);
+        assert_eq!(cache_markers(&body), vec![ephemeral]);
+    }
+
+    #[test]
+    fn anthropic_marked_system_and_many_marked_notes_stay_within_four_markers() {
+        let mut messages = vec![
+            marked(Message::system("Rules"), CacheType::Persistent),
+            Message::user("Go"),
+        ];
+        for i in 0..6 {
+            messages.push(marked(
+                Message::system(format!("Note {i}")),
+                CacheType::Ephemeral,
+            ));
+        }
+        let body = body_for(&messages);
+        assert_eq!(cache_markers(&body).len(), 4);
+        assert!(body["system"][0].get("cache_control").is_some());
+    }
+
+    #[test]
+    fn oauth_identity_keeps_the_system_cache_marker_on_the_last_block() {
+        let mut messages = conversation_with_tool_steps(1);
+        messages[0] = marked(messages[0].clone(), CacheType::Persistent);
+        let mut body = AnthropicProvider::build_body(
+            "claude-sonnet-4-5",
+            &messages,
+            &[],
+            None,
+            None,
+            false,
+            None,
+        );
+        apply_claude_code_identity(&mut body);
+        let system = body["system"].as_array().unwrap();
+        assert_eq!(system[0]["text"], CLAUDE_CODE_SYSTEM_PREFIX);
+        assert!(system[0].get("cache_control").is_none());
+        assert_eq!(
+            system.last().unwrap()["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
+    }
 
     #[test]
     fn test_parse_openai_response_basic() {
@@ -1955,6 +3374,9 @@ mod tests {
                 name: None,
                 reasoning_content: None,
                 cache_control: None,
+                reasoning_signature: None,
+                finish_reason: None,
+                sent_at: None,
             },
             Message::tool_result("tc_1", "file contents here"),
         ];
@@ -2016,6 +3438,166 @@ mod tests {
         assert_eq!(tc.len(), 1);
         assert_eq!(tc[0].id, "toolu_123");
         assert_eq!(tc[0].function.name, "read_file");
+    }
+
+    #[test]
+    fn anthropic_prompt_counts_input_read_and_write_together() {
+        let json = serde_json::json!({
+            "content": [{"type": "text", "text": "ok"}],
+            "model": "claude-3-5-sonnet-20241022",
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 50_000,
+                "cache_creation_input_tokens": 2_000,
+                "output_tokens": 50
+            }
+        });
+        let usage = AnthropicProvider::parse_response(&json)
+            .unwrap()
+            .usage
+            .unwrap();
+        assert_eq!(usage.prompt_tokens, 52_100);
+        assert_eq!(usage.cache_read_tokens, 50_000);
+        assert_eq!(usage.cache_write_tokens, 2_000);
+        assert_eq!(usage.completion_tokens, 50);
+        assert_eq!(usage.total_tokens, 52_150);
+    }
+
+    /// Serve one canned SSE body and collect every chunk.
+    async fn anthropic_stream_chunks(events: &'static str) -> Vec<StreamChunk> {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 65536];
+            let _ = socket.read(&mut buffer).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                events.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(events.as_bytes()).await.unwrap();
+        });
+        let provider =
+            AnthropicProvider::new("fixture").with_base_url(format!("http://{address}/v1"));
+        let mut stream = provider.chat_completion_stream(
+            &[Message::user("hi")],
+            &[],
+            None,
+            None,
+            Some("claude-opus-5-5"),
+            None,
+        );
+        let mut chunks = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            chunks.push(chunk.unwrap());
+        }
+        chunks
+    }
+
+    async fn anthropic_stream_usages(events: &'static str) -> Vec<UsageStats> {
+        let chunks = anthropic_stream_chunks(events).await;
+        chunks.into_iter().filter_map(|chunk| chunk.usage).collect()
+    }
+
+    /// Anthropic numbers every content block, so a call after a thought has
+    /// block number 1. The delta index is the position in the call list: a gap
+    /// there becomes an empty call, and the next request fails with 400 on
+    /// `tool_use.id`.
+    #[tokio::test]
+    async fn anthropic_stream_numbers_tool_calls_without_the_thinking_block() {
+        let chunks = anthropic_stream_chunks(concat!(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan it\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"terminal\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_b\",\"name\":\"read_file\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"b\\\":2}\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ))
+        .await;
+        let calls: Vec<(u32, Option<String>, Option<String>)> = chunks
+            .into_iter()
+            .filter_map(|chunk| chunk.delta?.tool_calls)
+            .flatten()
+            .map(|call| (call.index, call.id, call.function.and_then(|f| f.arguments)))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (0, Some("toolu_a".to_string()), None),
+                (0, None, Some(r#"{"a":1}"#.to_string())),
+                (1, Some("toolu_b".to_string()), None),
+                (1, None, Some(r#"{"b":2}"#.to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_prompt_counts_cache_and_is_not_counted_twice() {
+        let usages = anthropic_stream_usages(concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50000,\"cache_creation_input_tokens\":2000,\"output_tokens\":1}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+        ))
+        .await;
+        // A reader keeps the last chunk: it must hold the whole request.
+        let last = usages.last().unwrap();
+        assert_eq!(last.prompt_tokens, 52_100);
+        assert_eq!(last.cache_read_tokens, 50_000);
+        assert_eq!(last.cache_write_tokens, 2_000);
+        assert_eq!(last.completion_tokens, 7);
+        // The start chunk alone already tells the prompt size.
+        assert_eq!(usages.first().unwrap().prompt_tokens, 52_100);
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_delta_that_repeats_the_prompt_does_not_double_it() {
+        let usages = anthropic_stream_usages(concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50000,\"cache_creation_input_tokens\":2000,\"output_tokens\":1}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50000,\"cache_creation_input_tokens\":2000,\"output_tokens\":7}}\n\n",
+        ))
+        .await;
+        let last = usages.last().unwrap();
+        assert_eq!(last.prompt_tokens, 52_100);
+        assert_eq!(last.cache_read_tokens, 50_000);
+        assert_eq!(last.completion_tokens, 7);
+    }
+
+    #[test]
+    fn openai_prompt_keeps_cached_part_inside_and_reports_it() {
+        let json = serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }],
+            "model": "gpt-4o",
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 20,
+                "total_tokens": 1020,
+                "prompt_tokens_details": {"cached_tokens": 800}
+            }
+        });
+        let usage = parse_openai_response(&json).unwrap().usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.cache_read_tokens, 800);
+        assert_eq!(usage.cache_write_tokens, 0);
+
+        let chunk = parse_sse_chunk(&serde_json::json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 20,
+                "total_tokens": 1020,
+                "prompt_tokens_details": {"cached_tokens": 800}
+            }
+        }))
+        .unwrap();
+        let usage = chunk.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.cache_read_tokens, 800);
     }
 
     #[test]
@@ -2090,5 +3672,199 @@ mod tests {
         assert_eq!(converted[0]["name"], "read_file");
         assert_eq!(converted[0]["description"], "Read a file");
         assert!(converted[0].get("input_schema").is_some());
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_forwards_thinking_delta() {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 65536];
+            let _ = socket.read(&mut buffer).await;
+            let events = concat!(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan it\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                events.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(events.as_bytes()).await.unwrap();
+        });
+        let provider =
+            AnthropicProvider::new("fixture").with_base_url(format!("http://{address}/v1"));
+        let mut stream = provider.chat_completion_stream(
+            &[Message::user("hi")],
+            &[],
+            None,
+            None,
+            Some("claude-opus-5-5"),
+            None,
+        );
+        let mut thinking = String::new();
+        let mut text = String::new();
+        while let Some(chunk) = stream.next().await {
+            let Some(delta) = chunk.unwrap().delta else {
+                continue;
+            };
+            if let Some(t) = delta.extra.as_ref().and_then(|e| e.get("thinking")) {
+                thinking.push_str(t.as_str().unwrap());
+            }
+            text.push_str(&delta.content.unwrap_or_default());
+        }
+        assert_eq!(thinking, "plan it");
+        assert_eq!(text, "hi");
+    }
+
+    #[test]
+    fn a_resumed_session_sends_the_signed_thought_back() {
+        let saved = serde_json::json!({
+            "role": "assistant",
+            "reasoning_content": "plan it",
+            "reasoning_signature": "sig-saved",
+            "tool_calls": [{"id": "toolu_saved", "name": "read_file", "arguments": "{}"}]
+        });
+        let history: Message = serde_json::from_value(saved).unwrap();
+        let (_, msgs) = AnthropicProvider::convert_messages(&[Message::user("hi"), history]);
+        let blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(
+            blocks[0],
+            serde_json::json!({"type": "thinking", "thinking": "plan it", "signature": "sig-saved"})
+        );
+        assert_eq!(blocks[1]["type"], "tool_use");
+    }
+
+    #[test]
+    fn a_non_streamed_answer_keeps_its_signed_thought() {
+        let answer = serde_json::json!({
+            "content": [
+                {"type": "thinking", "thinking": "plan it", "signature": "sig-2"},
+                {"type": "tool_use", "id": "toolu_ns", "name": "read_file", "input": {}}
+            ],
+            "stop_reason": "tool_use",
+            "model": "claude-opus-5-5"
+        });
+        let message = AnthropicProvider::parse_response(&answer).unwrap().message;
+        assert_eq!(message.reasoning_content.as_deref(), Some("plan it"));
+        assert_eq!(message.reasoning_signature.as_deref(), Some("sig-2"));
+    }
+
+    #[test]
+    fn chat_completions_requests_leave_out_session_fields() {
+        let mut message = Message::assistant("done");
+        message.reasoning_signature = Some("sig".into());
+        message.finish_reason = Some("stop".into());
+        let sent = GenericProvider::sanitize_messages_for_strict_api(&[message], false);
+        assert_eq!(
+            sent,
+            serde_json::json!([{"role": "assistant", "content": "done"}])
+        );
+    }
+
+    #[test]
+    fn openrouter_request_keeps_every_tool() {
+        let tools: Vec<ToolSchema> = (0..51)
+            .map(|i| {
+                ToolSchema::new(
+                    format!("tool_{i}"),
+                    "d",
+                    hermes_core::JsonSchema::new("object"),
+                )
+            })
+            .collect();
+        let provider = GenericProvider::new("https://openrouter.ai/api/v1", "k", "m");
+        let payload = provider.normalize_tools_payload(&tools, None);
+        assert_eq!(payload.as_array().map(Vec::len), Some(51));
+    }
+
+    #[test]
+    fn openrouter_claude_messages_carry_cache_markers_on_content() {
+        let mut system = Message::system("rules");
+        system.cache_control = Some(CacheControl {
+            cache_type: CacheType::Persistent,
+        });
+        let messages = [system, Message::user("hi")];
+        let router = GenericProvider::new("https://openrouter.ai/api/v1", "k", "m");
+        let sent = router.wire_messages(&messages, "anthropic/claude-opus-5-5", false);
+        assert_eq!(
+            sent[0]["content"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "rules",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+        assert!(sent[0].get("cache_control").is_none(), "{sent}");
+        assert_eq!(sent[1]["content"], "hi");
+        // Other servers get the plain message, without the internal field.
+        let other = GenericProvider::new("https://api.example.test/v1", "k", "m");
+        let sent = other.wire_messages(&messages, "anthropic/claude-opus-5-5", false);
+        assert_eq!(
+            sent[0],
+            serde_json::json!({"role": "system", "content": "rules"})
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_thinking_returns_before_tool_use_on_next_request() {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 65536];
+            let _ = socket.read(&mut buffer).await;
+            let events = concat!(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan \"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"it\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-1\"}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_sig\",\"name\":\"read_file\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                events.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(events.as_bytes()).await.unwrap();
+        });
+        let provider =
+            AnthropicProvider::new("fixture").with_base_url(format!("http://{address}/v1"));
+        let mut stream = provider.chat_completion_stream(
+            &[Message::user("hi")],
+            &[],
+            None,
+            None,
+            Some("claude-opus-5-5"),
+            None,
+        );
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+        let history = [
+            Message::user("hi"),
+            Message::assistant_with_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: "toolu_sig".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ),
+        ];
+        let (_, msgs) = AnthropicProvider::convert_messages(&history);
+        let blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["thinking"], "plan it");
+        assert_eq!(blocks[0]["signature"], "sig-1");
+        assert_eq!(blocks[1]["type"], "tool_use");
     }
 }

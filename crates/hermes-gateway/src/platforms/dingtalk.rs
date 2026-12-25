@@ -388,8 +388,8 @@ impl DingTalkAdapter {
                         match Self::ws_uri(&endpoint, ticket) {
                             Ok(uri) => {
                                 info!("DingTalk stream connecting…");
-                                match tokio_tungstenite::connect_async(&uri).await {
-                                    Ok((mut ws, _)) => {
+                                match hermes_tools::net::connect_websocket(&uri).await {
+                                    Ok(mut ws) => {
                                         backoff = 0;
                                         while inner.base.is_running() {
                                             tokio::select! {
@@ -418,7 +418,7 @@ impl DingTalkAdapter {
                                                                 break;
                                                             }
                                                             if let Some(line) = ack {
-                                                                let _ = ws.send(WsMessage::Text(line)).await;
+                                                                let _ = ws.send(WsMessage::Text(line.into())).await;
                                                             }
                                                         }
                                                         Some(Ok(WsMessage::Ping(p))) => {

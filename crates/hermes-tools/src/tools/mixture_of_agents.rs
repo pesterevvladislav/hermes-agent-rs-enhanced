@@ -438,7 +438,7 @@ impl ToolHandler for MixtureOfAgentsHandler {
             "model_responses": result.responses.iter().map(|r| json!({
                 "model": r.model,
                 "text_preview": if r.text.len() > 200 {
-                    format!("{}...", &r.text[..200])
+                    format!("{}...", &r.text[..r.text.floor_char_boundary(200)])
                 } else {
                     r.text.clone()
                 },

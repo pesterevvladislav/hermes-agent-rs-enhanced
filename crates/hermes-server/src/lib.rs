@@ -3,7 +3,8 @@
 //!
 //! Environment (see also `security` module):
 //! - `HERMES_HTTP_MAX_BODY_BYTES` — max JSON body size for POST routes (default 2 MiB).
-//! - `HERMES_HTTP_CORS_ORIGINS` — comma-separated browser Origins for CORS; empty → permissive.
+//! - `HERMES_HTTP_CORS_ORIGINS` — comma-separated browser Origins for CORS; empty → loopback
+//!   origins only, or any origin when `HERMES_HTTP_API_KEY` protects the routes.
 //! - `HERMES_SERVE_WEB_STATIC` — set `0`/`false`/`off` to skip serving `apps/dashboard/dist` (API-only).
 //! Policy HTTP routes are intentionally omitted (Hermes Python does not expose them).
 
@@ -16,7 +17,7 @@ pub use security::PolicyGuardConfig;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket};
@@ -31,6 +32,10 @@ use chrono::Utc;
 use futures::StreamExt;
 use hermes_config::GatewayConfig;
 use hermes_core::{AgentError, Message, MessageRole, StreamChunk};
+use hermes_intelligence::{RedactionPattern, Redactor};
+use hermes_tools::approval::{
+    set_approval_backend, ApprovalBackend, ApprovalChoice, ApprovalRequest,
+};
 use hermes_tools::ToolRegistry;
 use hermes_transport::{
     CreateSessionRequest, ListSessionsResponse, ProtocolMessage, RenameSessionRequest,
@@ -77,7 +82,11 @@ impl HttpServerState {
         ));
         let skill_provider: Arc<dyn hermes_core::SkillProvider> =
             Arc::new(hermes_skills::SkillManager::new(skill_store));
+        tool_registry.disable(&config.tools_config.disabled);
         hermes_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+        hermes_tools::configure(&config);
+        hermes_mcp::register_configured_tools(&config, &tool_registry).await;
+        hermes_cron::register_cronjob_tool(&tool_registry, &hermes_home);
 
         let session_persistence = Arc::new(
             hermes_agent::session_persistence::SessionPersistence::new(&hermes_home),
@@ -93,9 +102,10 @@ impl HttpServerState {
             ));
 
         // Initialize cron scheduler backed by `$hermes_home/cron`
-        let cron_dir = hermes_home.join("cron");
-        let cron_scheduler = Arc::new(hermes_cron::cli_support::cron_scheduler_for_data_dir(
-            cron_dir,
+        let cron_scheduler = Arc::new(hermes_cron::cron_scheduler_for_config(
+            hermes_home.join("cron"),
+            &config,
+            &tool_registry,
         ));
 
         // Initialize skill store
@@ -128,18 +138,23 @@ impl HttpServerState {
         ));
         let skill_provider: Arc<dyn hermes_core::SkillProvider> =
             Arc::new(hermes_skills::SkillManager::new(skill_store));
+        tool_registry.disable(&config.tools_config.disabled);
         hermes_tools::register_builtin_tools(&tool_registry, terminal_backend, skill_provider);
+        hermes_tools::configure(&config);
+        hermes_mcp::register_configured_tools(&config, &tool_registry).await;
 
         let hermes_home = hermes_config::hermes_home();
+        hermes_cron::register_cronjob_tool(&tool_registry, &hermes_home);
         let session_persistence = Arc::new(
             hermes_agent::session_persistence::SessionPersistence::new(&hermes_home),
         );
         let _ = session_persistence.ensure_db();
 
         // Initialize cron scheduler backed by $HERMES_HOME/cron
-        let cron_dir = hermes_home.join("cron");
-        let cron_scheduler = Arc::new(hermes_cron::cli_support::cron_scheduler_for_data_dir(
-            cron_dir,
+        let cron_scheduler = Arc::new(hermes_cron::cron_scheduler_for_config(
+            hermes_home.join("cron"),
+            &config,
+            &tool_registry,
         ));
 
         // Initialize skill store
@@ -212,32 +227,28 @@ fn max_request_body_bytes() -> usize {
 }
 
 /// CORS: comma-separated allowlist in `HERMES_HTTP_CORS_ORIGINS` (e.g. `https://app.example.com`).
-/// Empty / invalid → permissive (local dev / same-origin split defaults).
+/// Empty → loopback origins only; with an API key, any origin (the key guards the routes).
 fn http_cors_layer() -> CorsLayer {
-    let raw = std::env::var("HERMES_HTTP_CORS_ORIGINS").unwrap_or_default();
-    let origins: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if origins.is_empty() {
-        tracing::debug!("HERMES_HTTP_CORS_ORIGINS unset — using permissive CORS");
+    let origins = security::cors_origins_from_env();
+    let any = origins.iter().any(|o| o == "*");
+    if any || (origins.is_empty() && security::api_key_from_env().is_some()) {
         return CorsLayer::permissive();
     }
-    let mut header_values: Vec<HeaderValue> = Vec::new();
-    for o in origins {
-        match o.parse::<HeaderValue>() {
-            Ok(v) => header_values.push(v),
-            Err(_) => tracing::warn!(origin = %o, "invalid CORS origin, skipped"),
+    let allow = if origins.is_empty() {
+        AllowOrigin::predicate(|origin, _| origin.to_str().is_ok_and(security::is_loopback_origin))
+    } else {
+        let mut header_values: Vec<HeaderValue> = Vec::new();
+        for o in &origins {
+            match o.parse::<HeaderValue>() {
+                Ok(v) => header_values.push(v),
+                Err(_) => tracing::warn!(origin = %o, "invalid CORS origin, skipped"),
+            }
         }
-    }
-    if header_values.is_empty() {
-        tracing::warn!("HERMES_HTTP_CORS_ORIGINS had no valid origins — permissive CORS");
-        return CorsLayer::permissive();
-    }
-    tracing::info!(count = header_values.len(), "CORS allowlist enabled");
+        tracing::info!(count = header_values.len(), "CORS allowlist enabled");
+        AllowOrigin::list(header_values)
+    };
     CorsLayer::new()
-        .allow_origin(AllowOrigin::list(header_values))
+        .allow_origin(allow)
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -348,7 +359,7 @@ pub fn router(state: HttpServerState) -> Router {
         async move { security::request_guard(sec, rl, req, next).await }
     }))
     .layer(tower_http::limit::RequestBodyLimitLayer::new(body_limit))
-    .layer(tower_http::trace::TraceLayer::new_for_http())
+    .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span))
     .layer(http_cors_layer())
 }
 
@@ -357,10 +368,33 @@ pub async fn run_server(addr: SocketAddr, config: GatewayConfig) -> Result<(), A
     run_server_with_state(addr, state).await
 }
 
+/// A network bind gives every host that reaches it a shell through the agent,
+/// so it needs `HERMES_HTTP_API_KEY`.
+pub fn check_bind(addr: SocketAddr) -> Result<(), AgentError> {
+    if addr.ip().is_loopback() || security::api_key_from_env().is_some() {
+        return Ok(());
+    }
+    Err(AgentError::Config(format!(
+        "refusing to listen on {addr} without a key: set HERMES_HTTP_API_KEY, or use 127.0.0.1"
+    )))
+}
+
+/// A server has no screen to ask on, so a command that needs confirmation does not run.
+struct NobodyToAsk;
+
+#[async_trait::async_trait]
+impl ApprovalBackend for NobodyToAsk {
+    async fn confirm(&self, _request: &ApprovalRequest) -> ApprovalChoice {
+        ApprovalChoice::Unavailable
+    }
+}
+
 pub async fn run_server_with_state(
     addr: SocketAddr,
     state: HttpServerState,
 ) -> Result<(), AgentError> {
+    check_bind(addr)?;
+    set_approval_backend(Some(Arc::new(NobodyToAsk)));
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -853,19 +887,96 @@ async fn handle_ws_stream(mut socket: WebSocket, state: HttpServerState, session
     }
 }
 
+/// Masks secrets in WebSocket output. Emails, phones, card-like numbers and IP
+/// addresses stay: they are ordinary text of an answer.
+static WS_REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
+    let mut redactor = Redactor::new();
+    redactor.patterns.retain(|p| {
+        !matches!(
+            p.name.as_str(),
+            "email" | "phone" | "credit_card" | "ipv4" | "url_password"
+        )
+    });
+    for (name, regex, replacement) in [
+        (
+            "vendor_token",
+            r"(ghp_|xoxb-)[A-Za-z0-9_-]+",
+            "[REDACTED_TOKEN]",
+        ),
+        // Narrower than the built-in one, which can span words and lines.
+        ("url_password", r"://[^:/\s]+:[^@/\s]+@", "://[REDACTED]@"),
+    ] {
+        redactor.add_pattern(RedactionPattern {
+            name: name.into(),
+            regex: regex::Regex::new(regex).expect("valid redaction regex"),
+            replacement: replacement.into(),
+        });
+    }
+    redactor
+});
+
 fn redact_sensitive(input: &str) -> String {
-    let mut out = input.to_string();
-    let patterns = [
-        ("sk-", "sk-***"),
-        ("ghp_", "ghp_***"),
-        ("xoxb-", "xoxb-***"),
-    ];
-    for (needle, replacement) in patterns {
-        if out.contains(needle) {
-            out = out.replace(needle, replacement);
+    WS_REDACTOR.redact(input)
+}
+
+/// The span of a request, without the query: `?token=` is a secret.
+fn request_span(req: &axum::http::Request<Body>) -> tracing::Span {
+    tracing::debug_span!(
+        "request",
+        method = %req.method(),
+        path = req.uri().path(),
+        version = ?req.version(),
+    )
+}
+
+#[cfg(test)]
+mod leak_tests {
+    use super::*;
+
+    #[test]
+    fn websocket_masking_drops_the_whole_key() {
+        let key = "a1B2c3D4e5F6g7H8i9J0k1L2";
+        for prefix in ["sk-", "ghp_", "xoxb-"] {
+            let out = redact_sensitive(&format!("key {prefix}{key} end"));
+            assert!(!out.contains(key), "{out}");
+        }
+        let plain = "task-list at http://localhost:8080, ask a@example.invalid";
+        assert_eq!(redact_sensitive(plain), plain);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
-    out
+
+    #[test]
+    fn request_span_has_no_query() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+            .with_writer(move || writer.clone())
+            .finish();
+        let req = axum::http::Request::builder()
+            .uri("/v1/ws/a?token=hidden-value")
+            .body(Body::empty())
+            .unwrap();
+        tracing::subscriber::with_default(subscriber, || drop(request_span(&req)));
+
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("/v1/ws/a"), "{text}");
+        assert!(!text.contains("hidden-value"), "{text}");
+    }
 }
 
 #[derive(Debug)]

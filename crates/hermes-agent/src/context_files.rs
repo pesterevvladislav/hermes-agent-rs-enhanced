@@ -17,8 +17,14 @@ const MAX_CONTEXT_FILE_CHARS: usize = 20_000;
 const TRUNCATE_HEAD_RATIO: f64 = 0.7;
 const TRUNCATE_TAIL_RATIO: f64 = 0.2;
 
-/// Context file names to look for in the working directory.
-const WORKSPACE_CONTEXT_FILES: &[&str] = &["AGENTS.md", "agents.md", ".hermes.md", "HERMES.md"];
+/// Context file names to look for from the working directory up to the git root.
+const WORKSPACE_CONTEXT_FILES: &[&str] = &[
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "agents.md",
+    ".hermes.md",
+    "HERMES.md",
+];
 
 /// Threat patterns for prompt injection detection in context files.
 const THREAT_PATTERNS: &[(&str, &str)] = &[
@@ -152,29 +158,12 @@ pub fn load_workspace_context(working_dir: &Path) -> Option<String> {
 
     let mut current = working_dir.to_path_buf();
     loop {
-        for &name in WORKSPACE_CONTEXT_FILES {
-            let candidate = current.join(name);
-            if candidate.is_file() {
-                match std::fs::read_to_string(&candidate) {
-                    Ok(content) => {
-                        let trimmed = content.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let scanned = scan_context_content(trimmed, name);
-                        let final_content = if scanned.len() > MAX_CONTEXT_FILE_CHARS {
-                            truncate_context(&scanned, MAX_CONTEXT_FILE_CHARS, name)
-                        } else {
-                            scanned
-                        };
-                        debug!("Loaded workspace context from {}", candidate.display());
-                        return Some(final_content);
-                    }
-                    Err(e) => {
-                        debug!("Could not read {}: {}", candidate.display(), e);
-                    }
-                }
-            }
+        let root = git_root.as_deref().unwrap_or(&current);
+        let found = WORKSPACE_CONTEXT_FILES
+            .iter()
+            .find_map(|name| read_context_file(&current.join(name), name, root));
+        if found.is_some() {
+            return found;
         }
 
         // Stop at git root or filesystem root
@@ -192,7 +181,72 @@ pub fn load_workspace_context(working_dir: &Path) -> Option<String> {
         }
     }
 
-    None
+    // As in the Python agent: the rules of other tools count only without the files
+    // above, and only in the working directory itself.
+    let root = git_root.as_deref().unwrap_or(working_dir);
+    ["CLAUDE.md", "claude.md"]
+        .iter()
+        .find_map(|name| read_context_file(&working_dir.join(name), name, root))
+        .or_else(|| cursor_rules(working_dir, root))
+}
+
+/// Whether `path`, with every link followed, stays inside `root`. A cloned repository
+/// must not put a file of the user into the system prompt through a link.
+pub(crate) fn stays_inside(path: &Path, root: &Path) -> bool {
+    let inside = matches!(
+        (path.canonicalize(), root.canonicalize()),
+        (Ok(path), Ok(root)) if path.starts_with(&root)
+    );
+    if !inside {
+        warn!("Skipped {}: it points outside the project", path.display());
+    }
+    inside
+}
+
+/// One context file, scanned and cut to size. `None` for a missing or an empty file.
+fn read_context_file(path: &Path, name: &str, root: &Path) -> Option<String> {
+    if !path.is_file() || !stays_inside(path, root) {
+        return None;
+    }
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) => {
+            warn!("Could not read {}: {}", path.display(), e);
+            return None;
+        }
+    };
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scanned = scan_context_content(trimmed, name);
+    debug!("Loaded workspace context from {}", path.display());
+    Some(if scanned.len() > MAX_CONTEXT_FILE_CHARS {
+        truncate_context(&scanned, MAX_CONTEXT_FILE_CHARS, name)
+    } else {
+        scanned
+    })
+}
+
+/// `.cursorrules` and every `.cursor/rules/*.mdc`, together.
+fn cursor_rules(dir: &Path, root: &Path) -> Option<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join(".cursor/rules"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "mdc"))
+        .collect();
+    files.sort();
+    files.insert(0, dir.join(".cursorrules"));
+    let parts: Vec<String> = files
+        .iter()
+        .filter_map(|path| {
+            let name = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
+            read_context_file(path, &name, root).map(|content| format!("## {name}\n\n{content}"))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// Find the git repository root by walking up from `start`.
@@ -216,8 +270,8 @@ fn truncate_context(content: &str, max_chars: usize, filename: &str) -> String {
     let head_len = (max_chars as f64 * TRUNCATE_HEAD_RATIO) as usize;
     let tail_len = (max_chars as f64 * TRUNCATE_TAIL_RATIO) as usize;
 
-    let head = &content[..head_len.min(content.len())];
-    let tail_start = content.len().saturating_sub(tail_len);
+    let head = &content[..content.floor_char_boundary(head_len)];
+    let tail_start = content.ceil_char_boundary(content.len().saturating_sub(tail_len));
     let tail = &content[tail_start..];
 
     format!(
@@ -310,6 +364,55 @@ mod tests {
         let result = load_workspace_context(tmp.path());
         assert!(result.is_some());
         assert!(result.unwrap().contains("Agent instructions here"));
+    }
+
+    #[test]
+    fn rule_files_of_other_tools_load_and_agents_override_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(tmp.path().join(name), text).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".cursor/rules")).unwrap();
+        write(".cursor/rules/style.mdc", "Cursor style");
+        write(".cursorrules", "Cursor root");
+        let cursor = load_workspace_context(tmp.path()).unwrap_or_default();
+        assert!(
+            cursor.contains("Cursor root") && cursor.contains("Cursor style"),
+            "{cursor}"
+        );
+
+        write("CLAUDE.md", "Claude rules");
+        assert_eq!(load_workspace_context(tmp.path()).unwrap(), "Claude rules");
+
+        write("AGENTS.md", "Agents rules");
+        write("AGENTS.override.md", "Own rules");
+        assert_eq!(load_workspace_context(tmp.path()).unwrap(), "Own rules");
+    }
+
+    #[test]
+    fn a_long_file_in_another_alphabet_is_cut_between_letters() {
+        let text = format!("a{}", "ж".repeat(30_000));
+        let cut = truncate_context(&text, 20_000, "x.md");
+        assert!(cut.contains("[...truncated x.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_repository_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "outside text").unwrap();
+        symlink(&outside, repo.join("AGENTS.md")).unwrap();
+        assert!(load_workspace_context(&repo).is_none());
+
+        // A link that stays inside the repository still loads.
+        std::fs::write(repo.join("rules.md"), "inside text").unwrap();
+        std::fs::remove_file(repo.join("AGENTS.md")).unwrap();
+        symlink("rules.md", repo.join("AGENTS.md")).unwrap();
+        assert!(load_workspace_context(&repo)
+            .unwrap()
+            .contains("inside text"));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Mutex;
 
-use crate::tools::todo::TodoBackend;
+use crate::tools::todo::{TodoBackend, TodoSnapshotItem};
 use hermes_core::ToolError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,28 +16,74 @@ struct TodoItem {
     status: String,
     priority: String,
     created_at: String,
+    /// id of the parent todo, for the tree panel
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
 }
 
-/// File-based todo backend storing tasks as JSON.
+/// File-based todo backend storing tasks as JSON, one list per session.
 pub struct FileTodoBackend {
     file_path: std::path::PathBuf,
-    items: Mutex<Vec<TodoItem>>,
+    /// One change at a time: each is a read and a write of the file.
+    lock: Mutex<()>,
+}
+
+/// The list of one session, next to the list without a session.
+pub fn session_file(file_path: &std::path::Path, session: &str) -> std::path::PathBuf {
+    let name: String = session
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    file_path
+        .with_file_name("todos")
+        .join(format!("{name}.json"))
 }
 
 impl FileTodoBackend {
     pub fn new(file_path: std::path::PathBuf) -> Self {
-        let items = if file_path.exists() {
-            std::fs::read_to_string(&file_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         Self {
             file_path,
-            items: Mutex::new(items),
+            lock: Mutex::new(()),
         }
+    }
+
+    /// The list of the session of the running call.
+    fn path(&self) -> std::path::PathBuf {
+        match hermes_core::session_scope::current_session() {
+            Some(session) => session_file(&self.file_path, &session),
+            None => self.file_path.clone(),
+        }
+    }
+
+    /// A damaged file is an error: an empty list would be saved over it.
+    fn load(&self) -> Result<Vec<TodoItem>, ToolError> {
+        let path = self.path();
+        let damaged = |e: String| {
+            ToolError::ExecutionFailed(format!(
+                "The todo list {} cannot be read: {e}",
+                path.display()
+            ))
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| damaged(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(damaged(e.to_string())),
+        }
+    }
+
+    /// The list, locked until the guard goes.
+    fn items(&self) -> Result<(std::sync::MutexGuard<'_, ()>, Vec<TodoItem>), ToolError> {
+        let guard = self
+            .lock
+            .lock()
+            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+        Ok((guard, self.load()?))
     }
 
     pub fn default_path() -> Self {
@@ -49,13 +95,17 @@ impl FileTodoBackend {
     }
 
     fn save(&self, items: &[TodoItem]) -> Result<(), ToolError> {
-        if let Some(parent) = self.file_path.parent() {
+        let path = self.path();
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ToolError::ExecutionFailed(format!("Failed to create dir: {}", e)))?;
         }
         let json = serde_json::to_string_pretty(items)
             .map_err(|e| ToolError::ExecutionFailed(format!("Failed to serialize todos: {}", e)))?;
-        std::fs::write(&self.file_path, json)
+        // Written aside and renamed: a crash leaves the old list whole.
+        let aside = path.with_extension("tmp");
+        std::fs::write(&aside, json)
+            .and_then(|()| std::fs::rename(&aside, &path))
             .map_err(|e| ToolError::ExecutionFailed(format!("Failed to write todos: {}", e)))?;
         Ok(())
     }
@@ -68,11 +118,17 @@ impl TodoBackend for FileTodoBackend {
         title: &str,
         description: Option<&str>,
         priority: Option<&str>,
+        parent: Option<&str>,
     ) -> Result<String, ToolError> {
-        let mut items = self
-            .items
-            .lock()
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+        let (_guard, mut items) = self.items()?;
+        if let Some(p) = parent {
+            if !items.iter().any(|i| i.id == p) {
+                return Err(ToolError::InvalidParams(format!(
+                    "Parent todo '{}' not found",
+                    p
+                )));
+            }
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let item = TodoItem {
             id: id.clone(),
@@ -81,6 +137,7 @@ impl TodoBackend for FileTodoBackend {
             status: "pending".to_string(),
             priority: priority.unwrap_or("medium").to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            parent: parent.map(String::from),
         };
         items.push(item.clone());
         self.save(&items)?;
@@ -94,11 +151,22 @@ impl TodoBackend for FileTodoBackend {
         description: Option<&str>,
         status: Option<&str>,
         priority: Option<&str>,
+        parent: Option<&str>,
     ) -> Result<String, ToolError> {
-        let mut items = self
-            .items
-            .lock()
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+        let (_guard, mut items) = self.items()?;
+        if let Some(p) = parent {
+            if p == id {
+                return Err(ToolError::InvalidParams(
+                    "A todo cannot be its own parent".into(),
+                ));
+            }
+            if !items.iter().any(|i| i.id == p) {
+                return Err(ToolError::InvalidParams(format!(
+                    "Parent todo '{}' not found",
+                    p
+                )));
+            }
+        }
         let item = items
             .iter_mut()
             .find(|i| i.id == id)
@@ -116,16 +184,54 @@ impl TodoBackend for FileTodoBackend {
         if let Some(p) = priority {
             item.priority = p.to_string();
         }
+        if let Some(p) = parent {
+            item.parent = Some(p.to_string());
+        }
 
         self.save(&items)?;
         Ok(json!({"status": "ok", "id": id, "action": "updated"}).to_string())
     }
 
+    async fn delete(&self, id: &str) -> Result<String, ToolError> {
+        let (_guard, mut items) = self.items()?;
+        if !items.iter().any(|i| i.id == id) {
+            return Err(ToolError::NotFound(format!("Todo '{}' not found", id)));
+        }
+        // Collect the subtree, then drop it in one pass.
+        let mut gone = vec![id.to_string()];
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for i in items.iter() {
+                if i.parent.as_ref().is_some_and(|p| gone.contains(p)) && !gone.contains(&i.id) {
+                    gone.push(i.id.clone());
+                    grew = true;
+                }
+            }
+        }
+        items.retain(|i| !gone.contains(&i.id));
+        self.save(&items)?;
+        Ok(
+            json!({"status": "ok", "id": id, "action": "deleted", "removed": gone.len()})
+                .to_string(),
+        )
+    }
+
+    async fn move_to(&self, id: &str, position: usize) -> Result<String, ToolError> {
+        let (_guard, mut items) = self.items()?;
+        let from = items
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or_else(|| ToolError::NotFound(format!("Todo '{}' not found", id)))?;
+        let item = items.remove(from);
+        let to = position.min(items.len());
+        items.insert(to, item);
+        self.save(&items)?;
+        Ok(json!({"status": "ok", "id": id, "action": "moved", "position": to}).to_string())
+    }
+
     async fn list(&self, status: Option<&str>) -> Result<String, ToolError> {
-        let items = self
-            .items
-            .lock()
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+        let (_guard, items) = self.items()?;
         let filtered: Vec<&TodoItem> = match status {
             Some(s) => items.iter().filter(|i| i.status == s).collect(),
             None => items.iter().collect(),
@@ -144,5 +250,170 @@ impl TodoBackend for FileTodoBackend {
             })
             .collect();
         Ok(json!({"todos": result, "total": result.len()}).to_string())
+    }
+
+    async fn snapshot(&self) -> Result<Vec<TodoSnapshotItem>, ToolError> {
+        let (_guard, items) = self.items()?;
+        Ok(items
+            .iter()
+            .map(|i| TodoSnapshotItem {
+                id: i.id.clone(),
+                text: i.title.clone(),
+                status: i.status.clone(),
+                parent: i.parent.clone(),
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend(dir: &tempfile::TempDir) -> FileTodoBackend {
+        FileTodoBackend::new(dir.path().join("todos.json"))
+    }
+
+    fn created_id(response: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(response).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn saved_items(dir: &tempfile::TempDir) -> Vec<TodoItem> {
+        let raw = std::fs::read_to_string(dir.path().join("todos.json")).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_with_parent_carries_parent_in_snapshot_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+
+        let root_id = created_id(&b.create("Root", None, None, None).await.unwrap());
+        let child_id = created_id(&b.create("Child", None, None, Some(&root_id)).await.unwrap());
+
+        let snap = b.snapshot().await.unwrap();
+        let child = snap.iter().find(|i| i.id == child_id).unwrap();
+        assert_eq!(child.parent.as_deref(), Some(root_id.as_str()));
+
+        let saved = saved_items(&dir);
+        assert_eq!(saved[0].parent, None);
+        assert_eq!(saved[1].parent.as_deref(), Some(root_id.as_str()));
+        // A root item writes no parent key at all.
+        let raw = std::fs::read_to_string(dir.path().join("todos.json")).unwrap();
+        let values: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert!(values[0].get("parent").is_none());
+        assert_eq!(values[1]["parent"], root_id);
+    }
+
+    #[tokio::test]
+    async fn old_file_without_parent_reads_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("todos.json");
+        std::fs::write(
+            &path,
+            r#"[{"id":"a","title":"Old","description":null,"status":"pending","priority":"medium","created_at":"2020-01-01T00:00:00Z"}]"#,
+        )
+        .unwrap();
+
+        let b = FileTodoBackend::new(path);
+        let snap = b.snapshot().await.unwrap();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].parent, None);
+
+        // The old item still updates and saves without a parent key.
+        b.update("a", None, None, Some("completed"), None, None)
+            .await
+            .unwrap();
+        let raw = std::fs::read_to_string(dir.path().join("todos.json")).unwrap();
+        assert!(!raw.contains("\"parent\""));
+    }
+
+    #[tokio::test]
+    async fn each_session_keeps_its_own_list_and_a_damaged_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+        let in_session = |id: &str| {
+            hermes_core::session_scope::SESSION.scope(id.to_string(), async { b.snapshot().await })
+        };
+        hermes_core::session_scope::SESSION
+            .scope("a".to_string(), b.create("Root", None, None, None))
+            .await
+            .unwrap();
+
+        assert_eq!(in_session("a").await.unwrap().len(), 1);
+        assert!(in_session("b").await.unwrap().is_empty());
+
+        let damaged = session_file(&dir.path().join("todos.json"), "a");
+        std::fs::write(&damaged, "[{").unwrap();
+        assert!(in_session("a").await.is_err());
+        assert!(hermes_core::session_scope::SESSION
+            .scope("a".to_string(), b.create("New", None, None, None))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "[{");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_unknown_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+
+        let err = b
+            .create("Child", None, None, Some("missing"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidParams(_)));
+        assert!(b.snapshot().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_rejects_unknown_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+        let id = created_id(&b.create("Root", None, None, None).await.unwrap());
+
+        let err = b
+            .update(&id, None, None, None, None, Some("missing"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidParams(_)));
+        assert_eq!(b.snapshot().await.unwrap()[0].parent, None);
+    }
+
+    #[tokio::test]
+    async fn update_rejects_self_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+        let id = created_id(&b.create("Root", None, None, None).await.unwrap());
+
+        let err = b
+            .update(&id, None, None, None, None, Some(&id))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidParams(_)));
+        assert_eq!(b.snapshot().await.unwrap()[0].parent, None);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_subtree_and_move_reorders() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+        let a = created_id(&b.create("A", None, None, None).await.unwrap());
+        let child = created_id(&b.create("A1", None, None, Some(&a)).await.unwrap());
+        let c = created_id(&b.create("C", None, None, None).await.unwrap());
+
+        b.move_to(&c, 0).await.unwrap();
+        let order: Vec<_> = saved_items(&dir).into_iter().map(|i| i.id).collect();
+        assert_eq!(order, [c.clone(), a.clone(), child]);
+
+        let out = b.delete(&a).await.unwrap();
+        assert!(out.contains("\"removed\":2"));
+        let left: Vec<_> = saved_items(&dir).into_iter().map(|i| i.id).collect();
+        assert_eq!(left, [c]);
+        assert!(b.delete("nope").await.is_err());
+        assert!(b.move_to("nope", 0).await.is_err());
     }
 }

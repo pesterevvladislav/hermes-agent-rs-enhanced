@@ -64,7 +64,7 @@ pub struct IdleReset {
 // ---------------------------------------------------------------------------
 
 /// Policy for when a session context is reset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionResetPolicy {
     /// Reset daily at the given hour (0-23).
@@ -74,6 +74,7 @@ pub enum SessionResetPolicy {
     /// Both daily and idle reset policies.
     Both { daily: DailyReset, idle: IdleReset },
     /// Never reset the session automatically.
+    #[default]
     None,
 }
 
@@ -99,20 +100,12 @@ impl SessionResetPolicy {
     }
 }
 
-impl Default for SessionResetPolicy {
-    fn default() -> Self {
-        SessionResetPolicy::Idle {
-            timeout_minutes: 30,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SessionConfig
 // ---------------------------------------------------------------------------
 
 /// Session management configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionConfig {
     /// Policy for when to reset the session context.
     #[serde(default)]
@@ -122,9 +115,17 @@ pub struct SessionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_messages: Option<usize>,
 
-    /// Whether to enable context compression.
-    #[serde(default)]
+    /// Whether to enable context compression. On when the key is absent, so
+    /// configs written before the agent loop read this flag keep compressing.
+    #[serde(default = "default_compression_enabled")]
     pub compression_enabled: bool,
+
+    /// Absolute cap on the compression trigger, in tokens: compression fires
+    /// at the lower of half of the model window and this count. `0` means no
+    /// cap, only half of the window. A very small value asks for a summary on
+    /// nearly every request.
+    #[serde(default = "default_compression_threshold_tokens")]
+    pub compression_threshold_tokens: u64,
 
     /// Per-platform overrides for the reset policy.
     #[serde(default)]
@@ -133,6 +134,27 @@ pub struct SessionConfig {
     /// Per-session-type overrides for the reset policy.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub session_type_overrides: HashMap<SessionType, SessionResetPolicy>,
+}
+
+fn default_compression_enabled() -> bool {
+    true
+}
+
+fn default_compression_threshold_tokens() -> u64 {
+    100_000
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            reset_policy: SessionResetPolicy::default(),
+            max_context_messages: None,
+            compression_enabled: default_compression_enabled(),
+            compression_threshold_tokens: default_compression_threshold_tokens(),
+            platform_overrides: HashMap::new(),
+            session_type_overrides: HashMap::new(),
+        }
+    }
 }
 
 impl SessionConfig {
@@ -170,14 +192,20 @@ mod tests {
     }
 
     #[test]
-    fn session_reset_policy_default() {
-        let policy = SessionResetPolicy::default();
-        match policy {
-            SessionResetPolicy::Idle { timeout_minutes } => {
-                assert_eq!(timeout_minutes, 30);
+    fn a_chat_is_never_reset_unless_the_config_asks_for_it() {
+        assert_eq!(SessionResetPolicy::default(), SessionResetPolicy::None);
+        let config: SessionConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.reset_policy, SessionResetPolicy::None);
+
+        let config: SessionConfig =
+            serde_json::from_str(r#"{"reset_policy":{"type":"idle","timeout_minutes":30}}"#)
+                .unwrap();
+        assert_eq!(
+            config.reset_policy,
+            SessionResetPolicy::Idle {
+                timeout_minutes: 30
             }
-            _ => panic!("expected Idle default"),
-        }
+        );
     }
 
     #[test]
@@ -196,6 +224,41 @@ mod tests {
             SessionResetPolicy::Daily { at_hour } => assert_eq!(at_hour, 3),
             _ => panic!("expected Daily policy"),
         }
+    }
+
+    #[test]
+    fn session_config_compression_defaults_on_and_honours_explicit_off() {
+        assert!(SessionConfig::default().compression_enabled);
+        let absent: SessionConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(
+            absent.compression_enabled,
+            "absent key keeps compression on"
+        );
+        let off: SessionConfig =
+            serde_json::from_value(serde_json::json!({"compression_enabled": false})).unwrap();
+        assert!(!off.compression_enabled, "explicit false turns it off");
+    }
+
+    #[test]
+    fn session_config_compression_threshold_tokens_default_and_explicit_values() {
+        assert_eq!(
+            SessionConfig::default().compression_threshold_tokens,
+            100_000
+        );
+        let absent: SessionConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.compression_threshold_tokens, 100_000);
+        let custom: SessionConfig =
+            serde_json::from_value(serde_json::json!({"compression_threshold_tokens": 60000}))
+                .unwrap();
+        assert_eq!(custom.compression_threshold_tokens, 60_000);
+        let uncapped: SessionConfig =
+            serde_json::from_value(serde_json::json!({"compression_threshold_tokens": 0})).unwrap();
+        assert_eq!(
+            uncapped.compression_threshold_tokens, 0,
+            "0 is kept: it means no cap"
+        );
+        let back = SessionConfig::from_value(custom.to_value()).unwrap();
+        assert_eq!(back.compression_threshold_tokens, 60_000);
     }
 
     #[test]

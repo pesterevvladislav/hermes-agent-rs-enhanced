@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use hermes_config::{extra_string, platform_token_or_extra, GatewayConfig, PlatformConfig};
-use hermes_core::ToolHandler;
+use hermes_core::{AgentError, ToolHandler};
 use hermes_gateway::gateway::GatewayConfig as RuntimeGatewayConfig;
 use hermes_gateway::platforms::api_server::{ApiServerAdapter, ApiServerConfig};
 use hermes_gateway::platforms::bluebubbles::{BlueBubblesAdapter, BlueBubblesConfig};
@@ -16,7 +16,9 @@ use hermes_gateway::platforms::qqbot::{QqBotAdapter, QqBotConfig};
 use hermes_gateway::platforms::signal::{SignalAdapter, SignalConfig};
 use hermes_gateway::platforms::slack::{SlackAdapter, SlackConfig};
 use hermes_gateway::platforms::sms::{SmsAdapter, SmsConfig};
-use hermes_gateway::platforms::telegram::{TelegramAdapter, TelegramConfig};
+use hermes_gateway::platforms::telegram::{
+    FloodWait, FloodWaitNotice, TelegramAdapter, TelegramConfig,
+};
 use hermes_gateway::platforms::webhook::{WebhookAdapter, WebhookConfig};
 use hermes_gateway::platforms::wecom::{WeComAdapter, WeComConfig};
 use hermes_gateway::platforms::weixin::{WeChatAdapter, WeixinConfig};
@@ -45,7 +47,178 @@ fn extra_u16(platform_cfg: &PlatformConfig, key: &str, default: u16) -> u16 {
         .unwrap_or(default)
 }
 
-fn register_live_send_message_tool(registry: &ToolRegistry, gateway: Arc<Gateway>) {
+/// Telegram adapter settings of a `telegram` platform block.
+///
+/// `None` when the block has no bot token. Shared by the live gateway
+/// (`register_outbound_adapters`) and `hermes-rs send`.
+fn telegram_config_from_platform(platform_cfg: &PlatformConfig) -> Option<TelegramConfig> {
+    let token = platform_token_or_extra(platform_cfg)?;
+    let polling = platform_cfg
+        .extra
+        .get("polling")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    // The model writes Markdown: render it unless the operator asked for HTML or turned
+    // rendering off.
+    let parse_html = extra_bool(platform_cfg, "parse_html", false);
+    let parse_markdown = extra_bool(platform_cfg, "parse_markdown", !parse_html);
+    let poll_timeout = platform_cfg
+        .extra
+        .get("poll_timeout")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30);
+    Some(TelegramConfig {
+        token,
+        webhook_url: platform_cfg.webhook_url.clone(),
+        polling,
+        proxy: Default::default(),
+        parse_markdown,
+        parse_html,
+        poll_timeout,
+        bot_username: None,
+    })
+}
+
+/// Telegram adapter for `hermes-rs send`.
+///
+/// The token comes from `TELEGRAM_BOT_TOKEN` (environment or `.env`, which the config
+/// loader already put into the environment), else from the `telegram` block of the
+/// loaded config; the other settings come from that block. The `enabled` flag is not
+/// required: sending needs only the token. Only `send` prefers the environment: the
+/// gateway keeps the config token, because two processes polling one bot break each other.
+pub fn telegram_adapter_for_send(config: &GatewayConfig) -> Result<TelegramAdapter, AgentError> {
+    let from_env = std::env::var("TELEGRAM_BOT_TOKEN").ok();
+    let adapter = telegram_adapter_for_send_with_token(config, from_env.as_deref())?;
+    // The wait of a rate limit can outlast a `timeout` around the command: tell it on stderr.
+    Ok(adapter.with_flood_wait_notice(flood_wait_notice(std::io::stderr())))
+}
+
+/// Same as [`telegram_adapter_for_send`] with the `TELEGRAM_BOT_TOKEN` value passed in,
+/// so tests do not touch the process environment.
+fn telegram_adapter_for_send_with_token(
+    config: &GatewayConfig,
+    env_token: Option<&str>,
+) -> Result<TelegramAdapter, AgentError> {
+    let env_token = env_token.map(str::trim).filter(|t| !t.is_empty());
+    let block = config.platforms.get("telegram");
+    let telegram_cfg = match env_token {
+        Some(token) => {
+            let mut block = block.cloned().unwrap_or_default();
+            block.token = Some(token.to_string());
+            telegram_config_from_platform(&block)
+        }
+        None => block.and_then(telegram_config_from_platform),
+    }
+    .ok_or_else(|| {
+        AgentError::Config(
+            "no Telegram bot token: set TELEGRAM_BOT_TOKEN (environment or .env) or \
+             platforms.telegram.token in config.yaml; run `hermes-rs auth login telegram`"
+                .into(),
+        )
+    })?;
+    TelegramAdapter::new(telegram_cfg)
+        .map_err(|e| AgentError::Gateway(format!("telegram adapter init failed: {e}")))
+}
+
+/// The line that `hermes-rs send` writes before it waits out a Telegram rate limit.
+fn flood_wait_line(wait: &FloodWait<'_>) -> String {
+    format!(
+        "Telegram rate limit on {}: waiting {} s (wait {} of {})",
+        wait.method, wait.retry_after_secs, wait.attempt, wait.max_attempts
+    )
+}
+
+/// A notice that writes [`flood_wait_line`] to `out` (stderr for `hermes-rs send`): the wait can
+/// be longer than a `timeout` around the command, and without the line `rc=124` says nothing.
+fn flood_wait_notice<W: std::io::Write + Send + 'static>(out: W) -> FloodWaitNotice {
+    let out = std::sync::Mutex::new(out);
+    Arc::new(move |wait: &FloodWait<'_>| {
+        if let Ok(mut out) = out.lock() {
+            // A closed stderr is no reason to fail the send.
+            let _ = writeln!(out, "{}", flood_wait_line(wait));
+        }
+    })
+}
+
+/// Parse the `--to` value of `hermes-rs send`: `telegram:CHAT_ID[:THREAD_ID]`.
+///
+/// Returns the chat id in the form the Telegram adapter takes (`CHAT_ID` or
+/// `CHAT_ID:THREAD_ID`). Any other platform is an error naming that platform.
+pub fn parse_send_target(to: &str) -> Result<String, AgentError> {
+    let to = to.trim();
+    let (platform, chat_id) = to.split_once(':').unwrap_or((to, ""));
+    if platform != "telegram" {
+        return Err(AgentError::Config(format!(
+            "send supports only telegram targets, not platform '{platform}'"
+        )));
+    }
+    let (chat, thread) = match chat_id.split_once(':') {
+        Some((chat, thread)) => (chat, Some(thread)),
+        None => (chat_id, None),
+    };
+    if chat.is_empty() {
+        return Err(AgentError::Config(format!(
+            "invalid --to '{to}': expected telegram:CHAT_ID[:THREAD_ID]"
+        )));
+    }
+    if let Some(thread) = thread {
+        // The adapter drops a thread id it cannot parse and would post into the main chat.
+        if thread.parse::<i64>().is_err() {
+            return Err(AgentError::Config(format!(
+                "invalid --to '{to}': THREAD_ID '{thread}' is not a number"
+            )));
+        }
+    }
+    Ok(chat_id.to_string())
+}
+
+/// Text of `hermes-rs send`: the argument, else everything from `stdin`.
+///
+/// An empty or blank text is an error (Telegram rejects it anyway).
+pub fn resolve_send_text(
+    arg: Option<String>,
+    stdin: &mut impl std::io::Read,
+) -> Result<String, AgentError> {
+    let text = match arg {
+        Some(text) => text,
+        None => {
+            let mut buf = String::new();
+            stdin
+                .read_to_string(&mut buf)
+                .map_err(|e| AgentError::Io(format!("reading text from stdin: {e}")))?;
+            buf
+        }
+    };
+    if text.trim().is_empty() {
+        return Err(AgentError::Config(
+            "no text to send: pass TEXT or pipe it on stdin".into(),
+        ));
+    }
+    Ok(text)
+}
+
+/// Send `text` to `to` (`telegram:CHAT_ID[:THREAD_ID]`) through `adapter`.
+///
+/// Returns the ids of the sent messages (long text is split by the adapter).
+pub async fn send_telegram_text(
+    adapter: &TelegramAdapter,
+    to: &str,
+    text: &str,
+) -> Result<Vec<i64>, AgentError> {
+    let chat_id = parse_send_target(to)?;
+    let ids = adapter
+        .send_text(&chat_id, text, None, None)
+        .await
+        .map_err(|e| AgentError::Gateway(format!("telegram send failed: {e}")))?;
+    if ids.is_empty() {
+        return Err(AgentError::Gateway(
+            "telegram send failed: the Bot API returned no message".into(),
+        ));
+    }
+    Ok(ids)
+}
+
+pub(crate) fn register_live_send_message_tool(registry: &ToolRegistry, gateway: Arc<Gateway>) {
     let handler = SendMessageHandler::new(Arc::new(
         hermes_gateway::tool_backends::GatewayMessagingBackend::new(gateway),
     ));
@@ -80,37 +253,7 @@ async fn register_outbound_adapters(config: &GatewayConfig, gateway: &Arc<Gatewa
 
     if let Some(platform_cfg) = config.platforms.get("telegram") {
         if platform_cfg.enabled && !fatal_platforms.contains("telegram") {
-            if let Some(token) = platform_token_or_extra(platform_cfg) {
-                let polling = platform_cfg
-                    .extra
-                    .get("polling")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let parse_markdown = platform_cfg
-                    .extra
-                    .get("parse_markdown")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let parse_html = platform_cfg
-                    .extra
-                    .get("parse_html")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let poll_timeout = platform_cfg
-                    .extra
-                    .get("poll_timeout")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(30);
-                let telegram_cfg = TelegramConfig {
-                    token,
-                    webhook_url: platform_cfg.webhook_url.clone(),
-                    polling,
-                    proxy: Default::default(),
-                    parse_markdown,
-                    parse_html,
-                    poll_timeout,
-                    bot_username: None,
-                };
+            if let Some(telegram_cfg) = telegram_config_from_platform(platform_cfg) {
                 match TelegramAdapter::new(telegram_cfg) {
                     Ok(adapter) => {
                         gateway
@@ -669,5 +812,414 @@ mod tests {
             "expected real delivery status, got: {out}"
         );
         assert_eq!(sends.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- `hermes-rs send` ----
+
+    fn telegram_adapter_on(server: &wiremock::MockServer) -> TelegramAdapter {
+        TelegramAdapter::new(TelegramConfig {
+            token: "123456:test-token".into(),
+            webhook_url: None,
+            polling: false,
+            proxy: Default::default(),
+            parse_markdown: false,
+            parse_html: false,
+            poll_timeout: 30,
+            bot_username: None,
+        })
+        .expect("adapter")
+        .with_api_base(server.uri())
+    }
+
+    fn sent_ok_response() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(json!({"ok": true, "result": {"message_id": 77}}))
+    }
+
+    #[test]
+    fn parse_send_target_accepts_chat_and_topic() {
+        assert_eq!(
+            parse_send_target("telegram:1234567890:42").unwrap(),
+            "1234567890:42"
+        );
+        assert_eq!(parse_send_target("telegram:-100123").unwrap(), "-100123");
+        assert_eq!(
+            parse_send_target("telegram:-100123:15").unwrap(),
+            "-100123:15"
+        );
+        assert_eq!(
+            parse_send_target("telegram:@my_channel").unwrap(),
+            "@my_channel"
+        );
+    }
+
+    #[test]
+    fn parse_send_target_rejects_other_platforms_naming_them() {
+        let err = parse_send_target("discord:123").unwrap_err().to_string();
+        assert!(err.contains("discord"), "{err}");
+        assert!(err.contains("only telegram"), "{err}");
+        let err = parse_send_target("slack").unwrap_err().to_string();
+        assert!(err.contains("slack"), "{err}");
+    }
+
+    #[test]
+    fn parse_send_target_rejects_missing_chat_and_bad_topic() {
+        assert!(parse_send_target("telegram").is_err());
+        assert!(parse_send_target("telegram:").is_err());
+        assert!(parse_send_target("telegram::15").is_err());
+        let err = parse_send_target("telegram:123:abc")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("THREAD_ID"), "{err}");
+    }
+
+    #[test]
+    fn resolve_send_text_prefers_argument_then_stdin() {
+        let mut stdin = std::io::Cursor::new(b"from stdin\n".to_vec());
+        assert_eq!(
+            resolve_send_text(Some("from arg".into()), &mut stdin).unwrap(),
+            "from arg"
+        );
+        assert_eq!(resolve_send_text(None, &mut stdin).unwrap(), "from stdin\n");
+    }
+
+    #[test]
+    fn resolve_send_text_rejects_empty_text() {
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(resolve_send_text(None, &mut empty).is_err());
+        let mut stdin = std::io::Cursor::new(b"unused".to_vec());
+        assert!(resolve_send_text(Some("  \n".into()), &mut stdin).is_err());
+    }
+
+    #[test]
+    fn telegram_adapter_for_send_needs_a_token() {
+        let mut config = GatewayConfig::default();
+        let err = telegram_adapter_for_send_with_token(&config, None)
+            .err()
+            .expect("no block");
+        assert!(err.to_string().contains("auth login telegram"), "{err}");
+
+        // `enabled` stays false: sending needs only the token.
+        config.platforms.insert(
+            "telegram".into(),
+            PlatformConfig {
+                token: Some("123456:test-token".into()),
+                ..PlatformConfig::default()
+            },
+        );
+        assert!(telegram_adapter_for_send_with_token(&config, None).is_ok());
+    }
+
+    fn config_with_telegram_token(token: &str) -> GatewayConfig {
+        let mut config = GatewayConfig::default();
+        config.platforms.insert(
+            "telegram".into(),
+            PlatformConfig {
+                token: Some(token.into()),
+                ..PlatformConfig::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn send_token_from_environment_wins_over_config_token() {
+        let mut config = config_with_telegram_token("111111:config-token");
+        config
+            .platforms
+            .get_mut("telegram")
+            .unwrap()
+            .extra
+            .insert("parse_markdown".into(), json!(true));
+        let adapter =
+            telegram_adapter_for_send_with_token(&config, Some(" 222222:env-token \n")).unwrap();
+        // Trimmed env token wins; the other fields still come from the config block.
+        assert_eq!(adapter.config().token, "222222:env-token");
+        assert!(adapter.config().parse_markdown);
+    }
+
+    #[test]
+    fn send_token_from_environment_is_enough_without_telegram_block() {
+        let config = GatewayConfig::default();
+        let adapter = telegram_adapter_for_send_with_token(&config, Some("222222:env-token"))
+            .expect("env token alone");
+        assert_eq!(adapter.config().token, "222222:env-token");
+        // Markdown rendering is on by default (it was off before).
+        assert!(adapter.config().parse_markdown);
+    }
+
+    #[test]
+    fn send_blank_environment_token_falls_back_to_config_token() {
+        let config = config_with_telegram_token("111111:config-token");
+        for blank in [None, Some(""), Some("  \t\n")] {
+            let adapter = telegram_adapter_for_send_with_token(&config, blank).unwrap();
+            assert_eq!(adapter.config().token, "111111:config-token", "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn send_without_any_token_names_both_places() {
+        let err = telegram_adapter_for_send_with_token(&GatewayConfig::default(), Some("  "))
+            .err()
+            .expect("no token anywhere");
+        let err = err.to_string();
+        assert!(err.contains("TELEGRAM_BOT_TOKEN"), "{err}");
+        assert!(err.contains("platforms.telegram.token"), "{err}");
+        assert!(err.contains("auth login telegram"), "{err}");
+    }
+
+    #[test]
+    fn telegram_config_from_platform_keeps_gateway_defaults_and_extras() {
+        let mut platform = PlatformConfig {
+            token: Some(" 123456:tok ".into()),
+            webhook_url: Some("https://example.invalid/hook".into()),
+            ..PlatformConfig::default()
+        };
+        let cfg = telegram_config_from_platform(&platform).expect("token present");
+        assert_eq!(cfg.token, "123456:tok");
+        assert_eq!(
+            cfg.webhook_url.as_deref(),
+            Some("https://example.invalid/hook")
+        );
+        assert!(cfg.polling);
+        // Markdown rendering is on by default (it was off before); HTML stays off.
+        assert!(cfg.parse_markdown);
+        assert!(!cfg.parse_html);
+        assert_eq!(cfg.poll_timeout, 30);
+
+        platform.extra.insert("polling".into(), json!(false));
+        platform.extra.insert("parse_markdown".into(), json!(true));
+        platform.extra.insert("parse_html".into(), json!(true));
+        platform.extra.insert("poll_timeout".into(), json!(5));
+        let cfg = telegram_config_from_platform(&platform).expect("token present");
+        assert!(!cfg.polling);
+        assert!(cfg.parse_markdown);
+        assert!(cfg.parse_html);
+        assert_eq!(cfg.poll_timeout, 5);
+
+        platform.token = None;
+        assert!(telegram_config_from_platform(&platform).is_none());
+    }
+
+    #[test]
+    fn telegram_config_from_platform_markdown_follows_html_and_explicit_switch() {
+        let mut platform = PlatformConfig {
+            token: Some("123456:tok".into()),
+            ..PlatformConfig::default()
+        };
+        // HTML alone keeps the HTML mode: Markdown is not turned on beside it.
+        platform.extra.insert("parse_html".into(), json!(true));
+        let cfg = telegram_config_from_platform(&platform).unwrap();
+        assert!(cfg.parse_html);
+        assert!(!cfg.parse_markdown);
+
+        // An explicit `parse_markdown: false` turns the rendering off.
+        platform.extra.clear();
+        platform.extra.insert("parse_markdown".into(), json!(false));
+        let cfg = telegram_config_from_platform(&platform).unwrap();
+        assert!(!cfg.parse_markdown);
+        assert!(!cfg.parse_html);
+    }
+
+    #[tokio::test]
+    async fn send_telegram_text_posts_into_the_topic() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(sent_ok_response())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ids = send_telegram_text(
+            &telegram_adapter_on(&server),
+            "telegram:1234567890:42",
+            "hello topic",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ids, vec![77]);
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["chat_id"], "1234567890");
+        assert_eq!(body["message_thread_id"], 42);
+        assert_eq!(body["text"], "hello topic");
+        assert!(body.get("parse_mode").is_none());
+    }
+
+    #[tokio::test]
+    async fn hermes_send_renders_the_markdown_of_a_config_without_switches() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(sent_ok_response())
+            .expect(1)
+            .mount(&server)
+            .await;
+        // The adapter that `hermes-rs send` builds: no `parse_markdown` key in the block.
+        let adapter = telegram_adapter_for_send_with_token(
+            &config_with_telegram_token("111111:config-token"),
+            None,
+        )
+        .unwrap()
+        .with_api_base(server.uri());
+
+        send_telegram_text(&adapter, "telegram:1234567890", "**done** `ok`")
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["text"], "<b>done</b> <code>ok</code>");
+        assert_eq!(body["parse_mode"], "HTML");
+    }
+
+    #[tokio::test]
+    async fn send_telegram_text_splits_long_text() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(sent_ok_response())
+            .mount(&server)
+            .await;
+
+        let text = "x".repeat(5000);
+        send_telegram_text(&telegram_adapter_on(&server), "telegram:42", &text)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "5000 chars exceed the 4096 limit");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(body.get("message_thread_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_telegram_text_reports_api_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(
+                    json!({"ok": false, "description": "Bad Request: chat not found"}),
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        let err = send_telegram_text(&telegram_adapter_on(&server), "telegram:42", "hi")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("telegram send failed"), "{err}");
+        assert!(err.contains("chat not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn send_telegram_text_other_platform_sends_nothing() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+
+        let err = send_telegram_text(&telegram_adapter_on(&server), "discord:42", "hi")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("discord"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A `Write` that keeps what it got, for the test that reads "stderr".
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn send_reports_the_rate_limit_wait_on_stderr() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 1",
+                "parameters": { "retry_after": 1 },
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(sent_ok_response())
+            .mount(&server)
+            .await;
+        let stderr = SharedBuf::default();
+        let adapter = telegram_adapter_for_send_with_token(
+            &config_with_telegram_token("111111:config-token"),
+            None,
+        )
+        .unwrap()
+        .with_flood_wait_notice(flood_wait_notice(stderr.clone()))
+        .with_api_base(server.uri());
+
+        let ids = send_telegram_text(&adapter, "telegram:1234567890", "hello")
+            .await
+            .unwrap();
+
+        assert_eq!(ids, vec![77], "the message goes after the wait");
+        let written = String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap();
+        assert!(written.contains("waiting 1 s"), "stderr: {written:?}");
+        assert!(written.contains("sendMessage"), "stderr: {written:?}");
+        assert_eq!(written.lines().count(), 1, "stderr: {written:?}");
+    }
+
+    #[tokio::test]
+    async fn send_without_a_rate_limit_writes_nothing_on_stderr() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(sent_ok_response())
+            .mount(&server)
+            .await;
+        let stderr = SharedBuf::default();
+        let adapter =
+            telegram_adapter_on(&server).with_flood_wait_notice(flood_wait_notice(stderr.clone()));
+
+        send_telegram_text(&adapter, "telegram:1234567890", "hello")
+            .await
+            .unwrap();
+
+        assert!(stderr.0.lock().unwrap().is_empty());
     }
 }

@@ -215,6 +215,25 @@ pub trait MessagingBackend: Send + Sync {
         )))
     }
 
+    /// Send several files; the caption goes with the first one. A backend with albums
+    /// overrides this.
+    async fn send_files(
+        &self,
+        platform: &str,
+        recipient: &str,
+        file_paths: &[String],
+        caption: Option<&str>,
+    ) -> Result<String, ToolError> {
+        let mut caption = caption;
+        let mut last = String::new();
+        for path in file_paths {
+            last = self
+                .send_file(platform, recipient, path, caption.take())
+                .await?;
+        }
+        Ok(last)
+    }
+
     /// List available/registered platforms.
     async fn available_platforms(&self) -> Vec<String> {
         vec![]
@@ -257,14 +276,24 @@ fn split_message(text: &str, max_len: usize) -> Vec<String> {
             break;
         }
 
-        // Find a safe split point
-        let search = &remaining[..max_len.min(remaining.len())];
+        // Find a safe split point, never inside a multi-byte letter
+        let limit = remaining.floor_char_boundary(max_len.min(remaining.len()));
+        let search = &remaining[..limit];
         let split_at = search
             .rfind("\n\n")
             .map(|p| p + 1)
             .or_else(|| search.rfind('\n').map(|p| p + 1))
             .or_else(|| search.rfind(' ').map(|p| p + 1))
-            .unwrap_or(max_len.min(remaining.len()));
+            .unwrap_or(limit);
+        // One letter is wider than the limit: take it whole so the loop advances.
+        let split_at = if split_at == 0 {
+            remaining
+                .chars()
+                .next()
+                .map_or(remaining.len(), char::len_utf8)
+        } else {
+            split_at
+        };
 
         let (chunk, rest) = remaining.split_at(split_at);
         chunks.push(chunk.to_string());
@@ -330,7 +359,9 @@ impl SendMessageHandler {
         message: &str,
     ) -> Result<DeliveryResult, ToolError> {
         let max_len = platform_max_length(&channel.platform);
-        let chunks = if self.config.auto_split {
+        // The Telegram adapter splits by itself: it counts UTF-16 units, not bytes, and keeps
+        // code blocks whole.
+        let chunks = if self.config.auto_split && channel.platform != "telegram" {
             split_message(message, max_len)
         } else {
             vec![message.to_string()]
@@ -339,7 +370,7 @@ impl SendMessageHandler {
         let mut delivered = 0;
         let mut last_error: Option<String> = None;
 
-        for (i, chunk) in chunks.iter().enumerate() {
+        'parts: for (i, chunk) in chunks.iter().enumerate() {
             let mut attempts = 0;
             loop {
                 attempts += 1;
@@ -354,7 +385,10 @@ impl SendMessageHandler {
                     }
                     Err(e) => {
                         last_error = Some(e.to_string());
-                        if attempts > self.config.max_retries {
+                        // A timeout does not say whether the chat has the text: a second send
+                        // could show it twice.
+                        let maybe_sent = matches!(e, ToolError::Timeout(_));
+                        if maybe_sent || attempts > self.config.max_retries {
                             tracing::warn!(
                                 platform = %channel.platform,
                                 chat_id = %channel.chat_id,
@@ -363,7 +397,8 @@ impl SendMessageHandler {
                                 error = %e,
                                 "Message delivery failed after retries"
                             );
-                            break;
+                            // The next parts would leave a hole in the text.
+                            break 'parts;
                         }
                         tracing::debug!(
                             platform = %channel.platform,
@@ -473,12 +508,35 @@ impl ToolHandler for SendMessageHandler {
             ));
         };
 
-        // Handle file attachment
+        let mut channel = channel;
+        if channel.platform == "telegram" {
+            use hermes_core::session_topic::{current_session_topic, send_address};
+            channel.chat_id = send_address(&channel.chat_id, current_session_topic().as_deref())
+                .map_err(ToolError::InvalidParams)?;
+        }
+
+        // Handle file attachments
+        let mut file_paths: Vec<String> = params
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(file_path) = params.get("file").and_then(|v| v.as_str()) {
+            file_paths.insert(0, file_path.to_string());
+        }
+        let guard = crate::credential_guard::CredentialGuard::new();
+        for path in &file_paths {
+            guard.check_read_access(std::path::Path::new(path))?;
+        }
+        if !file_paths.is_empty() {
             let caption = params.get("caption").and_then(|v| v.as_str());
             let file_result = self
                 .backend
-                .send_file(&channel.platform, &channel.chat_id, file_path, caption)
+                .send_files(&channel.platform, &channel.chat_id, &file_paths, caption)
                 .await;
 
             return match file_result {
@@ -487,7 +545,7 @@ impl ToolHandler for SendMessageHandler {
                     "platform": channel.platform,
                     "recipient": channel.chat_id,
                     "type": "file",
-                    "file": file_path,
+                    "files": file_paths,
                     "result": result,
                 })
                 .to_string()),
@@ -550,15 +608,19 @@ impl ToolHandler for SendMessageHandler {
             json!({
                 "type": "string",
                 "description": "Recipient identifier (chat ID, user ID, email, phone number). \
-                                Can also use 'platform:id' format (e.g. 'telegram:12345')."
+                                Can also use 'platform:id' format (e.g. 'telegram:<chat_id>'). \
+                                Use only an address from the system prompt, the conversation or the user. \
+                                Never use an example."
             }),
         );
         props.insert(
             "channel".into(),
             json!({
                 "type": "string",
-                "description": "Channel reference in 'platform:id' format (e.g. 'telegram:12345', \
-                                'discord:channel_id'). Alternative to separate platform+recipient."
+                "description": "Channel reference in 'platform:id' format (e.g. 'telegram:<chat_id>', \
+                                'discord:channel_id'). Alternative to separate platform+recipient. \
+                                Use only an address from the system prompt, the conversation or the user. \
+                                Never use an example."
             }),
         );
         props.insert(
@@ -574,6 +636,14 @@ impl ToolHandler for SendMessageHandler {
             json!({
                 "type": "string",
                 "description": "Path to a file to send as attachment (image, audio, document)."
+            }),
+        );
+        props.insert(
+            "files".into(),
+            json!({
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Paths to several files. On Telegram pictures arrive as one album."
             }),
         );
         props.insert(
@@ -680,6 +750,18 @@ mod tests {
         let text = "line one\nline two is longer than limit";
         let chunks = split_message(text, 15);
         assert!(chunks.len() >= 2);
+    }
+
+    #[test]
+    fn split_does_not_cut_inside_a_letter() {
+        let emoji = format!("{}🙂{}", "a".repeat(4095), "b".repeat(50));
+        let cyrillic = "ж".repeat(6000);
+        for text in [emoji, cyrillic] {
+            let chunks = split_message(&text, 4095);
+            assert_eq!(chunks.concat(), text);
+            assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= 4095));
+        }
+        assert_eq!(split_message("🙂🙂", 3).concat(), "🙂🙂");
     }
 
     #[test]
@@ -827,6 +909,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_protected_file_is_not_attached() {
+        let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
+        for key in ["file", "files"] {
+            let path = "/tmp/project/.ssh/id_rsa";
+            let mut params = json!({"platform": "telegram", "recipient": "12345", "message": "m"});
+            params[key] = if key == "file" {
+                json!(path)
+            } else {
+                json!(["/tmp/image.png", path])
+            };
+            let error = handler.execute(params).await.unwrap_err().to_string();
+            assert!(error.contains("Access denied"), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn handler_send_file() {
         let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
         let result = handler
@@ -945,12 +1043,111 @@ mod tests {
         assert!(v["chunks_sent"].as_u64().unwrap() >= 2);
     }
 
+    /// Backend that records every send; the n-th send fails with the n-th script entry.
+    #[derive(Default)]
+    struct ScriptedBackend {
+        script: std::sync::Mutex<std::collections::VecDeque<Option<ToolError>>>,
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl MessagingBackend for ScriptedBackend {
+        async fn send(&self, _: &str, _: &str, message: &str) -> Result<String, ToolError> {
+            self.sent.lock().unwrap().push(message.to_string());
+            match self.script.lock().unwrap().pop_front().flatten() {
+                Some(error) => Err(error),
+                None => Ok("{}".into()),
+            }
+        }
+    }
+
+    async fn send_scripted(
+        platform: &str,
+        message: &str,
+        script: Vec<Option<ToolError>>,
+    ) -> (Value, Vec<String>) {
+        let backend = Arc::new(ScriptedBackend {
+            script: std::sync::Mutex::new(script.into()),
+            ..Default::default()
+        });
+        let handler = SendMessageHandler::with_config(
+            backend.clone(),
+            SendMessageConfig {
+                max_retries: 1,
+                retry_delay: Duration::from_millis(1),
+                ..Default::default()
+            },
+        );
+        let result = handler
+            .execute(json!({ "platform": platform, "recipient": "42", "message": message }))
+            .await
+            .unwrap();
+        let sent = backend.sent.lock().unwrap().clone();
+        (serde_json::from_str(&result).unwrap(), sent)
+    }
+
+    /// The Telegram adapter counts UTF-16 units and keeps code blocks whole: a cut by bytes
+    /// here would halve a Russian text before the adapter sees it.
+    #[tokio::test]
+    async fn a_long_telegram_text_goes_to_the_adapter_whole() {
+        let text = "ж".repeat(6000);
+        let (result, sent) = send_scripted("telegram", &text, vec![]).await;
+        assert_eq!(result["status"], "delivered");
+        assert_eq!(sent, vec![text]);
+    }
+
+    /// The chat may hold a message whose answer was lost: a second send would show it twice.
+    #[tokio::test]
+    async fn a_send_with_a_lost_answer_is_not_repeated() {
+        let lost = ToolError::Timeout("no answer".into());
+        let (result, sent) = send_scripted("telegram", "hi", vec![Some(lost)]).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+    }
+
+    /// An agent that names the root of its own chat reaches the topic of its session.
+    #[tokio::test]
+    async fn a_send_to_the_chat_root_goes_to_the_topic_of_the_session() {
+        let topic = Some("telegram:42:7".to_string());
+        let send = send_scripted("telegram", "hi", vec![]);
+        let (result, sent) = hermes_core::session_topic::scope_session_topic(topic, send).await;
+        assert_eq!(result["status"], "delivered");
+        assert_eq!(result["recipient"], "42:7");
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// A text with a hole in the middle is worse than a text that ends early.
+    #[tokio::test]
+    async fn no_part_is_sent_after_a_failed_part() {
+        let refused = || Some(ToolError::ExecutionFailed("refused".into()));
+        let script = vec![None, refused(), refused()];
+        let (result, sent) = send_scripted("sms", &"x".repeat(4000), script).await;
+        assert_eq!(result["status"], "partiallydelivered");
+        assert_eq!(result["chunks_sent"], 1);
+        assert_eq!(sent.len(), 3, "part 1, then part 2 two times");
+    }
+
     #[tokio::test]
     async fn handler_schema() {
         let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
         let schema = handler.schema();
         assert_eq!(schema.name, "send_message");
         assert!(schema.description.contains("platform"));
+    }
+
+    #[tokio::test]
+    async fn schema_descriptions_give_no_real_looking_address_to_copy() {
+        let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
+        let schema = serde_json::to_string(&handler.schema()).unwrap();
+        // A local model took `telegram:12345` for the user's address and reported a send.
+        assert!(!schema.contains("telegram:12345"), "{schema}");
+        assert!(schema.contains("telegram:<chat_id>"), "{schema}");
+        assert!(
+            schema.contains(
+                "Use only an address from the system prompt, the conversation or the user. Never use an example."
+            ),
+            "{schema}"
+        );
     }
 
     #[tokio::test]

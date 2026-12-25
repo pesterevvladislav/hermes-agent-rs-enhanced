@@ -18,7 +18,7 @@ use crate::registry::ToolRegistry;
 /// Web search and extraction tools.
 pub const TOOLSET_WEB: &[&str] = &["web_search", "web_extract"];
 /// Terminal command execution tools.
-pub const TOOLSET_TERMINAL: &[&str] = &["terminal", "process"];
+pub const TOOLSET_TERMINAL: &[&str] = &["terminal", "process_registry"];
 /// File system tools.
 pub const TOOLSET_FILE: &[&str] = &["read_file", "write_file", "patch", "search_files"];
 /// Browser automation tools.
@@ -208,6 +208,14 @@ impl ToolsetManager {
         ));
 
         // Platform composite toolsets
+        // Anyone can send a webhook: nothing that writes or runs code.
+        self.register(Toolset::with_includes(
+            "hermes-webhook",
+            vec!["web", "vision", "clarify"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ));
         self.register(Toolset::with_includes(
             "hermes-cli",
             vec![

@@ -169,7 +169,13 @@ impl SubdirectoryHintTracker {
 
         for &filename in HINT_FILENAMES {
             let hint_path = directory.join(filename);
-            if !hint_path.is_file() {
+            // A link may point elsewhere in the project, not out of it.
+            let root = if directory.starts_with(&self.working_dir) {
+                self.working_dir.as_path()
+            } else {
+                directory
+            };
+            if !hint_path.is_file() || !crate::context_files::stays_inside(&hint_path, root) {
                 continue;
             }
 

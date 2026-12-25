@@ -1,10 +1,15 @@
 //! Telemetry bootstrap and in-process metrics registry.
 
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::Registry;
 
@@ -19,6 +24,10 @@ pub struct TelemetryConfig {
     /// OTLP HTTP traces URL base (`http://host:4318`) or full path (`.../v1/traces`).
     /// Active when crate is built with `--features otlp`.
     pub otlp_endpoint: Option<String>,
+    /// Append log lines to this file instead of stdout. Interactive terminal
+    /// UIs need it: stdout lines would be drawn over the screen.
+    #[serde(default)]
+    pub log_file: Option<PathBuf>,
 }
 
 impl Default for TelemetryConfig {
@@ -28,6 +37,7 @@ impl Default for TelemetryConfig {
             json: false,
             service_name: "hermes".to_string(),
             otlp_endpoint: None,
+            log_file: None,
         }
     }
 }
@@ -36,6 +46,15 @@ impl Default for TelemetryConfig {
 ///
 /// Honors `RUST_LOG` / `HERMES_LOG_JSON` / `HERMES_OTLP_ENDPOINT` like the CLI and HTTP binaries.
 pub fn init_telemetry_from_env(service_name: impl Into<String>, default_level: impl AsRef<str>) {
+    init_telemetry_from_env_to(service_name, default_level, None);
+}
+
+/// [`init_telemetry_from_env`] with an optional log file in place of stdout.
+pub fn init_telemetry_from_env_to(
+    service_name: impl Into<String>,
+    default_level: impl AsRef<str>,
+    log_file: Option<PathBuf>,
+) {
     let level = tracing_subscriber::EnvFilter::try_from_default_env()
         .map(|f| f.to_string())
         .unwrap_or_else(|_| default_level.as_ref().to_string());
@@ -44,8 +63,98 @@ pub fn init_telemetry_from_env(service_name: impl Into<String>, default_level: i
         json: std::env::var("HERMES_LOG_JSON").ok().as_deref() == Some("1"),
         service_name: service_name.into(),
         otlp_endpoint: std::env::var("HERMES_OTLP_ENDPOINT").ok(),
+        log_file,
     };
     init_telemetry(&cfg);
+}
+
+/// Size limit of one log file. The Python Hermes has the same limits.
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Number of old copies: `hermes.log.1` is the newest, `hermes.log.3` the oldest.
+const LOG_COPIES: u32 = 3;
+
+/// A log file with a size limit that several hermes processes can share.
+///
+/// Each line opens the file again, so no process keeps writing to a file that
+/// another process has renamed.
+struct RotatingLog {
+    path: PathBuf,
+}
+
+impl RotatingLog {
+    fn open(&self) -> std::io::Result<File> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // `read`: Windows cannot lock a file that is open only for append.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)
+    }
+
+    fn copy_path(&self, number: u32) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(".{number}"));
+        name.into()
+    }
+
+    /// An empty file takes a line of any length.
+    fn is_full_for(&self, line_len: usize) -> bool {
+        std::fs::metadata(&self.path)
+            .is_ok_and(|meta| meta.len() > 0 && meta.len() + line_len as u64 > LOG_MAX_BYTES)
+    }
+
+    /// The file for a line of this length, after a rotation if the line does not fit.
+    fn file_for(&self, line_len: usize) -> std::io::Result<File> {
+        let file = self.open()?;
+        if !self.is_full_for(line_len) {
+            return Ok(file);
+        }
+        // The lock is on the log itself. Two processes can rotate at once only if
+        // 5 MB arrive while one of them waits here; a separate lock file would close that gap.
+        file.lock()?;
+        // Another process may have rotated the log during the wait.
+        if self.is_full_for(line_len) {
+            for number in (1..LOG_COPIES).rev() {
+                // A copy that does not exist yet is not an error.
+                let _ = std::fs::rename(self.copy_path(number), self.copy_path(number + 1));
+            }
+            std::fs::rename(&self.path, self.copy_path(1))?;
+        }
+        self.open()
+    }
+}
+
+impl Write for &RotatingLog {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.file_for(line.len())?.write_all(line)?;
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writer for the fmt layer: the configured log file, else stdout.
+fn log_writer(config: &TelemetryConfig) -> (BoxMakeWriter, bool) {
+    let Some(path) = &config.log_file else {
+        return (BoxMakeWriter::new(std::io::stdout), true);
+    };
+    let log = RotatingLog { path: path.clone() };
+    match log.open() {
+        Ok(_) => (BoxMakeWriter::new(Arc::new(log)), false),
+        Err(error) => {
+            // Printed before any screen is drawn, so it stays readable.
+            eprintln!(
+                "hermes-telemetry: cannot open {}: {error}; logging is off",
+                path.display()
+            );
+            (BoxMakeWriter::new(std::io::sink), false)
+        }
+    }
 }
 
 pub fn init_telemetry(config: &TelemetryConfig) {
@@ -81,7 +190,11 @@ pub fn init_telemetry(config: &TelemetryConfig) {
         Registry::default()
     };
 
-    let fmt_base = tracing_subscriber::fmt::layer().with_target(false);
+    let (writer, ansi) = log_writer(config);
+    let fmt_base = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_ansi(ansi)
+        .with_writer(writer);
     let _ = if config.json {
         reg.with(filter).with(fmt_base.json()).try_init()
     } else {
@@ -237,7 +350,51 @@ pub fn prometheus_text() -> String {
 
 #[cfg(test)]
 mod tests {
+    use tracing_subscriber::fmt::MakeWriter;
+
     use super::*;
+
+    #[test]
+    fn log_file_is_cut_at_5_mb_and_keeps_3_old_copies() {
+        const MB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = TelemetryConfig {
+            log_file: Some(dir.path().join("logs").join("hermes.log")),
+            ..TelemetryConfig::default()
+        };
+        // Two open hermes windows write to the same log in turn.
+        let windows = [log_writer(&config).0, log_writer(&config).0];
+        for n in 0..24 {
+            let line = format!("{n:02}{}\n", "x".repeat(MB - 3));
+            windows[n % 2]
+                .make_writer()
+                .write_all(line.as_bytes())
+                .expect("write a log line");
+        }
+
+        let mut files: Vec<(String, usize, String)> = std::fs::read_dir(dir.path().join("logs"))
+            .expect("log folder")
+            .map(|entry| {
+                let entry = entry.expect("log file");
+                let text = std::fs::read_to_string(entry.path()).expect("log text");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, text.len() / MB, text[..2].to_string())
+            })
+            .collect();
+        files.sort();
+
+        // Name, size in MB, number of the first line. Lines 0-4 are gone.
+        let expected = [
+            ("hermes.log", 4, "20"),
+            ("hermes.log.1", 5, "15"),
+            ("hermes.log.2", 5, "10"),
+            ("hermes.log.3", 5, "05"),
+        ];
+        assert_eq!(
+            files,
+            expected.map(|(name, size, first)| (name.to_string(), size, first.to_string()))
+        );
+    }
 
     #[test]
     fn prometheus_text_includes_counters() {

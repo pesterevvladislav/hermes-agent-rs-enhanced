@@ -93,7 +93,7 @@ impl LlmProvider for QwenProvider {
 
 /// Moonshot AI (Kimi) provider.
 ///
-/// Default base URL: `https://api.moonshot.cn/v1`
+/// Default base URL: `https://api.moonshot.ai/v1`
 /// Default model: `moonshot-v1-8k`
 #[derive(Debug, Clone)]
 pub struct KimiProvider {
@@ -103,7 +103,7 @@ pub struct KimiProvider {
 impl KimiProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            inner: GenericProvider::new("https://api.moonshot.cn/v1", api_key, "moonshot-v1-8k"),
+            inner: GenericProvider::new("https://api.moonshot.ai/v1", api_key, "moonshot-v1-8k"),
         }
     }
 
@@ -162,7 +162,8 @@ impl LlmProvider for KimiProvider {
 
 /// MiniMax provider.
 ///
-/// Default base URL: `https://api.minimax.chat/v1`
+/// Default base URL: `https://api.minimax.io/v1` (the reference speaks the
+/// Anthropic protocol on the same host; this port stays OpenAI-compatible)
 /// Default model: `abab6.5s-chat`
 #[derive(Debug, Clone)]
 pub struct MiniMaxProvider {
@@ -172,7 +173,7 @@ pub struct MiniMaxProvider {
 impl MiniMaxProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            inner: GenericProvider::new("https://api.minimax.chat/v1", api_key, "abab6.5s-chat"),
+            inner: GenericProvider::new("https://api.minimax.io/v1", api_key, "abab6.5s-chat"),
         }
     }
 
@@ -393,7 +394,7 @@ mod tests {
     #[test]
     fn kimi_provider_defaults() {
         let p = KimiProvider::new("test-key");
-        assert_eq!(p.inner.base_url, "https://api.moonshot.cn/v1");
+        assert_eq!(p.inner.base_url, "https://api.moonshot.ai/v1");
         assert_eq!(p.inner.model, "moonshot-v1-8k");
     }
 
@@ -406,7 +407,7 @@ mod tests {
     #[test]
     fn minimax_provider_defaults() {
         let p = MiniMaxProvider::new("test-key");
-        assert_eq!(p.inner.base_url, "https://api.minimax.chat/v1");
+        assert_eq!(p.inner.base_url, "https://api.minimax.io/v1");
         assert_eq!(p.inner.model, "abab6.5s-chat");
     }
 

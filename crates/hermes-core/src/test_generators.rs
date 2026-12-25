@@ -97,6 +97,9 @@ pub fn arb_message() -> impl Strategy<Value = Message> {
                     name,
                     reasoning_content,
                     cache_control,
+                    reasoning_signature: None,
+                    sent_at: None,
+                    finish_reason: None,
                 }
             },
         )
@@ -124,6 +127,8 @@ pub fn arb_usage_stats() -> impl Strategy<Value = UsageStats> {
                 completion_tokens,
                 total_tokens: prompt_tokens + completion_tokens,
                 estimated_cost,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             },
         )
 }

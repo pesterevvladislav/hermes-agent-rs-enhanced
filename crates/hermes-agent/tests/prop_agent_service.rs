@@ -43,22 +43,25 @@ impl LlmProvider for EchoProvider {
     }
 }
 
-fn make_service() -> LocalAgentService {
+fn make_service() -> (tempfile::TempDir, LocalAgentService) {
     let tmp = tempdir().expect("tempdir");
-    let home = tmp.keep();
+    let home = tmp.path().to_path_buf();
     let session = Arc::new(SessionPersistence::new(&home));
     let _ = session.ensure_db();
 
-    let mut cfg = hermes_config::GatewayConfig::default();
-    cfg.home_dir = Some(home.to_string_lossy().to_string());
-    cfg.model = Some("mock:model".to_string());
+    let cfg = hermes_config::GatewayConfig {
+        home_dir: Some(home.to_string_lossy().to_string()),
+        model: Some("mock:model".to_string()),
+        ..hermes_config::GatewayConfig::default()
+    };
     let factory: ProviderFactory = Arc::new(|_, _| Arc::new(EchoProvider));
-    LocalAgentService::new_with_provider_factory(
+    let service = LocalAgentService::new_with_provider_factory(
         Arc::new(cfg),
         Arc::new(ToolRegistry::new()),
         session,
         factory,
-    )
+    );
+    (tmp, service)
 }
 
 proptest! {
@@ -70,7 +73,7 @@ proptest! {
     ) {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let (reply, messages) = rt.block_on(async {
-            let service = make_service();
+            let (_home, service) = make_service();
             let reply = service
                 .send_message(&sid, &text, AgentOverrides::default())
                 .await

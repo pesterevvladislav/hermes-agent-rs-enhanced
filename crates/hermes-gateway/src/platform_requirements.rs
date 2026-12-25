@@ -3,15 +3,13 @@
 //! See `.kiro/specs/unified-runtime-architecture/gateway-requirements-single-source-rfc.md`.
 
 use hermes_config::GatewayConfig;
+// Each import is gated by the platform checks that use it, so a single-feature build
+// has no unused import.
 #[cfg(any(
-    feature = "telegram",
     feature = "weixin",
-    feature = "discord",
-    feature = "slack",
     feature = "matrix",
     feature = "mattermost",
     feature = "signal",
-    feature = "whatsapp",
     feature = "dingtalk",
     feature = "feishu",
     feature = "wecom",
@@ -23,7 +21,19 @@ use hermes_config::GatewayConfig;
     feature = "homeassistant",
     feature = "webhook"
 ))]
-use hermes_config::{extra_string, platform_token_or_extra};
+use hermes_config::extra_string;
+#[cfg(any(
+    feature = "telegram",
+    feature = "weixin",
+    feature = "discord",
+    feature = "slack",
+    feature = "matrix",
+    feature = "mattermost",
+    feature = "whatsapp",
+    feature = "wecom-callback",
+    feature = "homeassistant"
+))]
+use hermes_config::platform_token_or_extra;
 
 /// Call site / UX context for requirement evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

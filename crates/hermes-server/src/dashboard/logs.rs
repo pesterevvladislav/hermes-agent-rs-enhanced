@@ -4,9 +4,10 @@ use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 use super::types::LogsResponse;
-use crate::HttpServerState;
+use crate::{HttpError, HttpServerState};
 
 #[derive(Debug, Deserialize)]
 pub struct LogParams {
@@ -31,9 +32,13 @@ fn default_lines() -> usize {
 pub async fn get_logs(
     State(state): State<HttpServerState>,
     Query(params): Query<LogParams>,
-) -> Json<LogsResponse> {
-    let log_dir = state.hermes_home.join("logs");
-    let log_file = log_dir.join(format!("{}.log", params.file));
+) -> Result<Json<LogsResponse>, HttpError> {
+    let Some(log_file) = log_path(&state.hermes_home, &params.file) else {
+        return Err(HttpError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            message: "file must be a log name, without `/` or `..`".to_string(),
+        });
+    };
 
     let lines = if log_file.exists() {
         read_tail(
@@ -46,15 +51,23 @@ pub async fn get_logs(
         vec![]
     };
 
-    Json(LogsResponse {
+    Ok(Json(LogsResponse {
         file: params.file,
         lines,
-    })
+    }))
+}
+
+/// `$home/logs/<name>.log`, or `None` for a name that leaves that directory.
+fn log_path(home: &Path, name: &str) -> Option<PathBuf> {
+    if name.contains('/') || name.contains("..") {
+        return None;
+    }
+    Some(home.join("logs").join(format!("{name}.log")))
 }
 
 /// Read the last N lines from a file, optionally filtering by level/component.
 fn read_tail(
-    path: &std::path::Path,
+    path: &Path,
     max_lines: usize,
     level: Option<&str>,
     component: Option<&str>,
@@ -90,4 +103,21 @@ fn read_tail(
     // Return last N lines
     let start = filtered.len().saturating_sub(max_lines);
     filtered[start..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_name_cannot_leave_the_log_directory() {
+        let home = Path::new("home");
+        for name in ["../../x", "/etc/x", "a/b", ".."] {
+            assert_eq!(log_path(home, name), None, "{name}");
+        }
+        assert_eq!(
+            log_path(home, "agent"),
+            Some(home.join("logs").join("agent.log"))
+        );
+    }
 }

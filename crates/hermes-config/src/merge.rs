@@ -69,13 +69,31 @@ pub fn merge_configs(yaml_config: &GatewayConfig, json_config: &GatewayConfig) -
         }
     };
 
-    // Validate session reset policies
-    let mut merged = merged;
+    validate_session_policies(merged)
+}
+
+/// Merge the raw values of config files over the defaults and deserialize once.
+///
+/// `layers` run from the lowest priority to the highest. Only the keys a file holds
+/// take part, so a default of a later file never overwrites an explicit value of an
+/// earlier one (which a merge of whole structs does). Fails when the merged value does
+/// not deserialize, e.g. one key under two names (a field and its serde alias); the
+/// caller then merges the typed configs with [`merge_configs`].
+pub fn merge_raw_layers(layers: &[Value]) -> Result<GatewayConfig, serde_json::Error> {
+    let mut base = serde_json::to_value(GatewayConfig::default()).unwrap_or(Value::Null);
+    for layer in layers {
+        deep_merge(&mut base, layer);
+    }
+    serde_json::from_value(base).map(validate_session_policies)
+}
+
+/// Validate session reset policies (e.g. DailyReset at_hour clamping).
+fn validate_session_policies(mut merged: GatewayConfig) -> GatewayConfig {
     merged.session.reset_policy = merged.session.reset_policy.validate();
-    for (_platform, policy) in merged.session.platform_overrides.iter_mut() {
+    for policy in merged.session.platform_overrides.values_mut() {
         *policy = policy.validate();
     }
-    for (_stype, policy) in merged.session.session_type_overrides.iter_mut() {
+    for policy in merged.session.session_type_overrides.values_mut() {
         *policy = policy.validate();
     }
 
@@ -136,6 +154,27 @@ mod tests {
     }
 
     #[test]
+    fn merge_raw_layers_keeps_explicit_values_of_earlier_layers() {
+        let layers = [
+            serde_json::json!({"max_turns": 12, "display": {"tool_icons": false}}),
+            serde_json::json!({"max_turns": 7}),
+        ];
+        let merged = merge_raw_layers(&layers).unwrap();
+        assert_eq!(merged.max_turns, 7);
+        assert!(!merged.display.tool_icons);
+        assert!(merged.display.show_reasoning);
+    }
+
+    #[test]
+    fn merge_raw_layers_fails_on_one_key_under_two_names() {
+        let layers = [
+            serde_json::json!({"llm_providers": {"p": {"default_model": "a"}}}),
+            serde_json::json!({"llm_providers": {"p": {"model": "b"}}}),
+        ];
+        assert!(merge_raw_layers(&layers).is_err());
+    }
+
+    #[test]
     fn merge_configs_combines() {
         let mut json_cfg = GatewayConfig::default();
         json_cfg.model = Some("gpt-3.5-turbo".into());
@@ -147,7 +186,7 @@ mod tests {
         let merged = merge_configs(&yaml_cfg, &json_cfg);
         // yaml wins for model
         assert_eq!(merged.model.as_deref(), Some("gpt-4o"));
-        // yaml's default max_turns (30) overrides json's 10 since yaml is primary
-        assert_eq!(merged.max_turns, 30);
+        // yaml sets no turn limit of its own, so json's 10 stays
+        assert_eq!(merged.max_turns, 10);
     }
 }

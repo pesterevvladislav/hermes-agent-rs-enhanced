@@ -231,6 +231,13 @@ impl AuxiliaryClient {
                         continue;
                     }
                     // Non-retryable: short-circuit.
+                    tracing::warn!(
+                        %model,
+                        error = %err,
+                        "auxiliary {}: request to {} failed",
+                        task.as_key(),
+                        label
+                    );
                     return Err(AuxiliaryError::Llm {
                         provider: label,
                         source: err,
@@ -394,6 +401,9 @@ mod tests {
                         name: None,
                         reasoning_content: None,
                         cache_control: None,
+                        reasoning_signature: None,
+                        sent_at: None,
+                        finish_reason: None,
                     },
                     finish_reason: Some("stop".into()),
                     model: model.unwrap_or("test").to_string(),
@@ -402,6 +412,8 @@ mod tests {
                         completion_tokens: 1,
                         total_tokens: 2,
                         estimated_cost: None,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
                     }),
                 }),
                 Outcome::Err(msg) => Err(AgentError::LlmApi(format!("{}: {}", self.label, msg))),
@@ -430,6 +442,9 @@ mod tests {
             name: None,
             reasoning_content: None,
             cache_control: None,
+            reasoning_signature: None,
+            sent_at: None,
+            finish_reason: None,
         }
     }
 

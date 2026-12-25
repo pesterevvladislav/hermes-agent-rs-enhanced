@@ -55,6 +55,9 @@ fn strip_budget_tool_message_matches_python_fixture() {
         name: None,
         reasoning_content: None,
         cache_control: None,
+        reasoning_signature: None,
+        sent_at: None,
+        finish_reason: None,
     }];
     python_alignment::strip_budget_warnings_from_messages(&mut messages);
     let v: serde_json::Value = serde_json::from_str(messages[0].content.as_ref().unwrap()).unwrap();

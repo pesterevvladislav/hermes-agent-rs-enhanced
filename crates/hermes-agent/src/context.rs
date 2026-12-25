@@ -15,8 +15,6 @@ use hermes_core::{BudgetConfig, Message, MessageRole};
 /// Number of recent messages to preserve during compression.
 const DEFAULT_RECENT_MESSAGES: usize = 4;
 const MEMORY_ENTRY_DELIMITER: &str = "\n§\n";
-const MEMORY_CHAR_LIMIT: usize = 2200;
-const USER_CHAR_LIMIT: usize = 1375;
 
 // ---------------------------------------------------------------------------
 // ContextCompressor
@@ -78,10 +76,21 @@ impl ContextCompressor {
         // 2. The "recent" block: the last N messages (also kept as-is).
         //    recent_start must be at least system_end so the middle block is
         //    never overlapping with the system block.
-        let recent_start = messages
+        let mut recent_start = messages
             .len()
             .saturating_sub(self.recent_messages_count)
             .max(system_end);
+
+        // 2b. Never start the kept block on a tool result: walk back to the
+        //     assistant message that issued the call, so the call and all of
+        //     its results stay together (a result without its call is an
+        //     HTTP 400 on Anthropic).
+        while recent_start > system_end
+            && recent_start < messages.len()
+            && messages[recent_start].role == MessageRole::Tool
+        {
+            recent_start -= 1;
+        }
 
         // 3. The "middle" block: everything between system_end and recent_start.
         //    If the middle block is empty or only has one message, there is
@@ -361,12 +370,14 @@ Prioritize evidence, explicit reasoning, and clear uncertainty bounds.\n\
 Break complex problems into assumptions, observations, and conclusions.\n\
 When data is missing, state what is unknown and propose the next highest-value check.";
 
-/// Load the SOUL.md personality file from `~/.hermes/SOUL.md`.
+/// Load the SOUL.md personality file from `<hermes home>/SOUL.md`.
+///
+/// The home is `$HERMES_HOME`, else `~/.hermes` (see [`resolve_hermes_home`]), so
+/// the hermes-rs launcher reads its own SOUL.md instead of the Python Hermes one.
 ///
 /// Returns `None` if the file doesn't exist or can't be read.
 pub fn load_soul_md() -> Option<String> {
-    let home = dirs::home_dir()?;
-    let soul_path = home.join(".hermes").join("SOUL.md");
+    let soul_path = resolve_hermes_home(None).join("SOUL.md");
     load_soul_md_from(&soul_path)
 }
 
@@ -490,11 +501,16 @@ fn render_memory_block(target: &str, entries: &[String]) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
-    let (label, limit) = if target == "user" {
-        ("USER PROFILE (who the user is)", USER_CHAR_LIMIT)
+    let label = if target == "user" {
+        "USER PROFILE (who the user is)"
     } else {
-        ("MEMORY (your personal notes)", MEMORY_CHAR_LIMIT)
+        "MEMORY (your personal notes)"
     };
+    let limit = hermes_tools::backends::memory::char_limit(target);
+    // A store that config.yaml turned off stays out of the prompt.
+    if limit == 0 {
+        return None;
+    }
     let content = entries.join(MEMORY_ENTRY_DELIMITER);
     let current = content.chars().count();
     let pct = current
@@ -624,10 +640,9 @@ impl SystemPromptBuilder {
     /// Add current date/time and optional metadata.
     pub fn with_timestamp(mut self, model: Option<&str>, provider: Option<&str>) -> Self {
         let now = chrono::Local::now();
-        let mut line = format!(
-            "Conversation started: {}",
-            now.format("%A, %B %d, %Y %I:%M %p")
-        );
+        // Date only: a clock with minutes would change the system prompt, and the
+        // cached request prefix with it, on every rebuild (Python `_timestamp_line`).
+        let mut line = format!("Conversation started: {}", now.format("%A, %B %d, %Y"));
         if let Some(m) = model {
             line.push_str(&format!("\nModel: {m}"));
         }
@@ -670,6 +685,46 @@ impl SystemPromptBuilder {
 impl Default for SystemPromptBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Test helper: point `HERMES_HOME` at a tempdir for the life of the guard.
+///
+/// The environment is process-global, so the guard also holds a lock that is
+/// shared by every test of this crate that reads or writes `HERMES_HOME`.
+#[cfg(test)]
+pub(crate) mod hermes_home_test_support {
+    use std::path::Path;
+    use std::sync::{Mutex, MutexGuard};
+
+    static HERMES_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct HermesHomeGuard {
+        previous: Option<std::ffi::OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl HermesHomeGuard {
+        pub(crate) fn set(home: &Path) -> Self {
+            let lock = HERMES_HOME_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = std::env::var_os("HERMES_HOME");
+            std::env::set_var("HERMES_HOME", home);
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for HermesHomeGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("HERMES_HOME", value),
+                None => std::env::remove_var("HERMES_HOME"),
+            }
+        }
     }
 }
 
@@ -765,6 +820,106 @@ mod tests {
         // Last 2 messages preserved.
         assert_eq!(result[result.len() - 2].role, MessageRole::User);
         assert_eq!(result[result.len() - 1].role, MessageRole::Assistant);
+    }
+
+    /// Collect the tool call ids announced by assistant messages and the ids
+    /// of tool results, to check pairing after compression.
+    fn tool_pairing(messages: &[Message]) -> (Vec<String>, Vec<String>) {
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for m in messages {
+            if let Some(tcs) = &m.tool_calls {
+                calls.extend(tcs.iter().map(|tc| tc.id.clone()));
+            }
+            if m.role == MessageRole::Tool {
+                results.push(m.tool_call_id.clone().unwrap_or_default());
+            }
+        }
+        (calls, results)
+    }
+
+    fn assistant_calling(id: &str) -> Message {
+        Message::assistant_with_tool_calls(
+            None,
+            vec![hermes_core::ToolCall {
+                id: id.to_string(),
+                function: hermes_core::FunctionCall {
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        )
+    }
+
+    #[test]
+    fn test_compressor_keeps_tool_call_with_its_result_at_boundary() {
+        // The recent window of 2 starts exactly on the tool result: the
+        // assistant message that issued the call must stay with it, otherwise
+        // the request carries a tool_result without a tool_use (HTTP 400).
+        let compressor = ContextCompressor::new(2);
+        let msgs = vec![
+            Message::system("System prompt"),
+            Message::user("Question 1"),
+            Message::assistant("Answer 1"),
+            Message::user("Question 2"),
+            assistant_calling("call_1"),
+            Message::tool_result("call_1", "file body"),
+            Message::assistant("Answer 2"),
+        ];
+
+        let result = compressor.compress(&msgs);
+
+        let first_kept = result
+            .iter()
+            .position(|m| m.role != MessageRole::System)
+            .expect("a non-system message is kept");
+        assert_ne!(
+            result[first_kept].role,
+            MessageRole::Tool,
+            "kept history must not start with a tool result"
+        );
+        let (calls, results) = tool_pairing(&result);
+        assert_eq!(calls, vec!["call_1".to_string()]);
+        assert_eq!(results, vec!["call_1".to_string()]);
+    }
+
+    #[test]
+    fn test_compressor_keeps_all_results_of_parallel_tool_calls() {
+        // Two parallel calls: the window would start on the second result.
+        let compressor = ContextCompressor::new(2);
+        let assistant = Message::assistant_with_tool_calls(
+            None,
+            ["call_a", "call_b"]
+                .iter()
+                .map(|id| hermes_core::ToolCall {
+                    id: (*id).to_string(),
+                    function: hermes_core::FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                })
+                .collect(),
+        );
+        let msgs = vec![
+            Message::system("System prompt"),
+            Message::user("Question 1"),
+            Message::assistant("Answer 1"),
+            Message::user("Question 2"),
+            assistant,
+            Message::tool_result("call_a", "a"),
+            Message::tool_result("call_b", "b"),
+        ];
+
+        let result = compressor.compress(&msgs);
+
+        let (calls, results) = tool_pairing(&result);
+        assert_eq!(calls, vec!["call_a".to_string(), "call_b".to_string()]);
+        assert_eq!(results, vec!["call_a".to_string(), "call_b".to_string()]);
+        let first_kept = result
+            .iter()
+            .position(|m| m.role != MessageRole::System)
+            .expect("a non-system message is kept");
+        assert_ne!(result[first_kept].role, MessageRole::Tool);
     }
 
     #[test]
@@ -868,6 +1023,24 @@ mod tests {
     }
 
     #[test]
+    fn test_load_soul_md_reads_hermes_home_env() {
+        // The Rust port runs with its own HERMES_HOME; SOUL.md must come from there,
+        // not from the Python Hermes home in the user's home directory.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("SOUL.md"),
+            "You are the hermes-rs test soul.",
+        )
+        .unwrap();
+        let _guard = hermes_home_test_support::HermesHomeGuard::set(tmp.path());
+
+        assert_eq!(
+            load_soul_md().as_deref(),
+            Some("You are the hermes-rs test soul.")
+        );
+    }
+
+    #[test]
     fn test_resolve_personality_builtin() {
         let coder = resolve_personality("coder", None).unwrap_or_default();
         assert!(coder.contains("`coder` persona"));
@@ -924,6 +1097,24 @@ mod tests {
         assert!(prompt.contains("Be concise."));
         assert!(prompt.contains("User likes Rust"));
         assert!(prompt.contains("gpt-4o"));
+    }
+
+    #[test]
+    fn timestamp_line_holds_the_date_without_a_clock() {
+        let mut builder = SystemPromptBuilder::new()
+            .with_personality(Some("You are Hermes."))
+            .with_timestamp(Some("gpt-4o"), Some("anthropic"));
+        let prompt = builder.build().to_string();
+        let line = prompt
+            .lines()
+            .find_map(|l| l.strip_prefix("Conversation started: "))
+            .expect("timestamp line");
+        // Parsing as a bare date fails when hours or minutes follow it.
+        assert!(
+            chrono::NaiveDate::parse_from_str(line, "%A, %B %d, %Y").is_ok(),
+            "timestamp line carries more than the date: {line}"
+        );
+        assert!(prompt.contains("\nModel: gpt-4o\nProvider: anthropic"));
     }
 
     #[test]

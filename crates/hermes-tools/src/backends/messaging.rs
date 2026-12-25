@@ -2,9 +2,8 @@
 //!
 //! Two implementations:
 //!
-//! 1. **`SignalMessagingBackend`** — lightweight stub that returns a JSON envelope
-//!    with `status: pending`. Used when no gateway is running (e.g. CLI-only mode).
-//!    The gateway picks up these envelopes from the delivery queue.
+//! 1. **`SignalMessagingBackend`** — the default of a program without a platform
+//!    connection: every send fails, so the model never takes it for sent.
 //!
 //! 2. **`GatewayMessagingBackend`** — holds an `Arc<DeliveryRouter>` and dispatches
 //!    directly to platform adapters. Used when the gateway is running in-process.
@@ -13,18 +12,14 @@
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::tools::messaging::{DeliveryResult, DeliveryStatus, MessagingBackend, ResolvedChannel};
+use crate::tools::messaging::MessagingBackend;
 use hermes_core::ToolError;
 
 // ---------------------------------------------------------------------------
 // SignalMessagingBackend (queued / offline mode)
 // ---------------------------------------------------------------------------
 
-/// Messaging backend that enqueues a delivery request as JSON.
-///
-/// The gateway's delivery loop picks these up and routes them to the
-/// appropriate platform adapter. This is the default backend when the
-/// gateway is not running in-process.
+/// Messaging backend of a program with no platform connection.
 pub struct SignalMessagingBackend;
 
 impl SignalMessagingBackend {
@@ -44,56 +39,27 @@ impl MessagingBackend for SignalMessagingBackend {
     async fn send(
         &self,
         platform: &str,
-        recipient: &str,
-        message: &str,
+        _recipient: &str,
+        _message: &str,
     ) -> Result<String, ToolError> {
-        Ok(json!({
-            "type": "messaging_request",
-            "platform": platform,
-            "recipient": recipient,
-            "message": message,
-            "status": "pending",
-            "note": "Message queued for delivery. The gateway will route it to the platform adapter."
-        })
-        .to_string())
-    }
-
-    async fn send_tracked(
-        &self,
-        channel: &ResolvedChannel,
-        message: &str,
-        _split_long: bool,
-        _max_chunk_size: usize,
-    ) -> Result<DeliveryResult, ToolError> {
-        // In signal mode, we just queue — actual delivery happens later
-        self.send(&channel.platform, &channel.chat_id, message)
-            .await?;
-        Ok(DeliveryResult {
-            platform: channel.platform.clone(),
-            chat_id: channel.chat_id.clone(),
-            status: DeliveryStatus::Queued,
-            chunks_sent: 1,
-            error: None,
-        })
+        Err(not_connected(platform))
     }
 
     async fn send_file(
         &self,
         platform: &str,
-        recipient: &str,
-        file_path: &str,
-        caption: Option<&str>,
+        _recipient: &str,
+        _file_path: &str,
+        _caption: Option<&str>,
     ) -> Result<String, ToolError> {
-        Ok(json!({
-            "type": "file_delivery_request",
-            "platform": platform,
-            "recipient": recipient,
-            "file_path": file_path,
-            "caption": caption,
-            "status": "pending",
-        })
-        .to_string())
+        Err(not_connected(platform))
     }
+}
+
+fn not_connected(platform: &str) -> ToolError {
+    ToolError::ExecutionFailed(format!(
+        "no {platform} connection in this program. Nothing was sent."
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -233,22 +199,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn signal_backend_returns_pending() {
+    async fn without_a_connection_nothing_is_reported_as_sent() {
         let backend = SignalMessagingBackend::new();
-        let result = backend.send("telegram", "12345", "hello").await.unwrap();
-        assert!(result.contains("pending"));
-        assert!(result.contains("telegram"));
-    }
-
-    #[tokio::test]
-    async fn signal_backend_file_returns_pending() {
-        let backend = SignalMessagingBackend::new();
-        let result = backend
+        let text = backend.send("telegram", "12345", "hello").await;
+        let file = backend
             .send_file("telegram", "12345", "/tmp/file.png", Some("caption"))
-            .await
-            .unwrap();
-        assert!(result.contains("pending"));
-        assert!(result.contains("file.png"));
+            .await;
+        for result in [text, file] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Nothing was sent"), "{error}");
+        }
     }
 
     #[tokio::test]

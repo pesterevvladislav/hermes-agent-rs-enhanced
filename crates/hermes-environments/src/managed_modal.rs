@@ -263,11 +263,7 @@ impl ManagedModalBackend {
     }
 
     fn truncate_output(&self, s: String) -> String {
-        if s.len() > self.max_output_size {
-            s[..self.max_output_size].to_string()
-        } else {
-            s
-        }
+        hermes_core::output::truncate_head_tail(&s, self.max_output_size)
     }
 }
 

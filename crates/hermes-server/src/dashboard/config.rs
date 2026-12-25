@@ -43,7 +43,7 @@ pub async fn update_config(
         status: axum::http::StatusCode::BAD_REQUEST,
         message: format!("invalid config: {}", e),
     })?;
-    std::fs::write(&config_path, yaml).map_err(|e| HttpError {
+    hermes_config::write_secret_file(&config_path, yaml).map_err(|e| HttpError {
         status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("failed to write config: {}", e),
     })?;
@@ -71,7 +71,7 @@ pub async fn update_config_raw(
     })?;
 
     let config_path = state.hermes_home.join("config.yaml");
-    std::fs::write(&config_path, &body.yaml_text).map_err(|e| HttpError {
+    hermes_config::write_secret_file(&config_path, &body.yaml_text).map_err(|e| HttpError {
         status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("failed to write config: {}", e),
     })?;

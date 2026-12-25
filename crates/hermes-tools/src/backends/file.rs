@@ -1,5 +1,7 @@
 //! Real file tool backends: patch (fuzzy match) and search (regex/glob).
 
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -11,17 +13,20 @@ use hermes_core::ToolError;
 // LocalPatchBackend
 // ---------------------------------------------------------------------------
 
+/// Byte range of one match in a file.
+type Span = (usize, usize);
+
 /// Real file patch backend using fuzzy string matching.
 ///
-/// Implements an 8-strategy matching chain (ported from Python `fuzzy_match.py`):
-/// 1. Exact match
-/// 2. Line-trimmed (strip leading/trailing whitespace per line)
-/// 3. Whitespace normalized (collapse multiple spaces/tabs)
-/// 4. Indentation flexible (ignore indentation differences)
-/// 5. Escape normalized (convert \\n literals to newlines)
-/// 6. Trimmed boundary (trim first/last line only)
-/// 7. Block anchor (match first+last lines, similarity for middle)
-/// 8. Context-aware (50% line similarity threshold)
+/// Strategies from the exact one to the loosest, after the reference
+/// `tools/builtin/files/fuzzy.py`. The first one that matches wins, and it must
+/// match once unless `replace_all` is set (exact matches only):
+/// 1. exact text
+/// 2. lines equal after trimming
+/// 3. runs of whitespace equal
+/// 4. `\n`, `\t`, `\r` written as two characters
+/// 5. first and last line equal, the middle similar
+/// 6. every line similar (two lines or more)
 pub struct LocalPatchBackend;
 
 impl LocalPatchBackend {
@@ -29,322 +34,215 @@ impl LocalPatchBackend {
         Self
     }
 
-    /// Find the best fuzzy match for `needle` in `haystack`.
-    /// Returns (start_index, end_index) of the best match, or None.
-    fn fuzzy_find(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        // Strategy 1: Exact match
-        if let Some(pos) = haystack.find(needle) {
-            return Some((pos, pos + needle.len()));
+    /// All matches of `needle` by the first strategy that finds any.
+    fn find_matches(content: &str, needle: &str) -> Vec<Span> {
+        let exact = exact_spans(content, needle);
+        // Blank text is a part of any normalized file: only the exact match counts.
+        if !exact.is_empty() || needle.trim().is_empty() {
+            return exact;
         }
-
-        // Strategy 2: Line-trimmed match
-        if let Some(result) = Self::strategy_line_trimmed(haystack, needle) {
-            return Some(result);
-        }
-
-        // Strategy 3: Whitespace normalized
-        if let Some(result) = Self::strategy_whitespace_normalized(haystack, needle) {
-            return Some(result);
-        }
-
-        // Strategy 4: Indentation flexible
-        if let Some(result) = Self::strategy_indentation_flexible(haystack, needle) {
-            return Some(result);
-        }
-
-        // Strategy 5: Escape normalized
-        if let Some(result) = Self::strategy_escape_normalized(haystack, needle) {
-            return Some(result);
-        }
-
-        // Strategy 6: Trimmed boundary
-        if let Some(result) = Self::strategy_trimmed_boundary(haystack, needle) {
-            return Some(result);
-        }
-
-        // Strategy 7: Block anchor
-        if let Some(result) = Self::strategy_block_anchor(haystack, needle) {
-            return Some(result);
-        }
-
-        // Strategy 8: Context-aware
-        Self::strategy_context_aware(haystack, needle)
+        let strategies: [fn(&str, &str) -> Vec<Span>; 5] = [
+            line_trimmed,
+            whitespace_normalized,
+            escape_normalized,
+            block_anchor,
+            context_aware,
+        ];
+        strategies
+            .iter()
+            .map(|find| find(content, needle))
+            .find(|spans| !spans.is_empty())
+            .unwrap_or_default()
     }
+}
 
-    /// Strategy 2: Match with line-by-line whitespace trimming.
-    fn strategy_line_trimmed(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        let needle_lines: Vec<&str> = needle.lines().map(|l| l.trim()).collect();
-        let haystack_lines: Vec<&str> = haystack.lines().collect();
+fn exact_spans(content: &str, needle: &str) -> Vec<Span> {
+    content
+        .match_indices(needle)
+        .map(|(start, found)| (start, start + found.len()))
+        .collect()
+}
 
-        if needle_lines.is_empty() {
-            return None;
-        }
-
-        for i in 0..haystack_lines.len().saturating_sub(needle_lines.len() - 1) {
-            let mut matches = true;
-            for (j, nl) in needle_lines.iter().enumerate() {
-                if i + j >= haystack_lines.len() || haystack_lines[i + j].trim() != *nl {
-                    matches = false;
-                    break;
-                }
-            }
-            if matches {
-                return Some(Self::line_positions(
-                    haystack,
-                    &haystack_lines,
-                    i,
-                    i + needle_lines.len(),
-                ));
-            }
-        }
-        None
+/// Spans of the windows of `n` lines that `accept` takes. The ending of the last
+/// line is part of a span only when `needle` ends with one.
+fn line_windows(
+    content: &str,
+    needle: &str,
+    n: usize,
+    accept: impl Fn(&[&str]) -> bool,
+) -> Vec<Span> {
+    let lines: Vec<&str> = content.lines().collect();
+    if n == 0 || n > lines.len() {
+        return Vec::new();
     }
-
-    /// Strategy 3: Collapse multiple whitespace to single space.
-    fn strategy_whitespace_normalized(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        let norm_needle = Self::normalize_whitespace(needle);
-        let norm_haystack = Self::normalize_whitespace(haystack);
-
-        if let Some(pos) = norm_haystack.find(&norm_needle) {
-            let start = Self::map_normalized_pos(haystack, &norm_haystack, pos);
-            let end = Self::map_normalized_pos(haystack, &norm_haystack, pos + norm_needle.len());
-            return Some((start, end));
-        }
-        None
-    }
-
-    /// Strategy 4: Ignore indentation differences entirely.
-    fn strategy_indentation_flexible(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        let needle_lines: Vec<&str> = needle.lines().map(|l| l.trim_start()).collect();
-        let haystack_lines: Vec<&str> = haystack.lines().collect();
-
-        if needle_lines.is_empty() {
-            return None;
-        }
-
-        for i in 0..haystack_lines.len().saturating_sub(needle_lines.len() - 1) {
-            let mut matches = true;
-            for (j, nl) in needle_lines.iter().enumerate() {
-                if i + j >= haystack_lines.len() || haystack_lines[i + j].trim_start() != *nl {
-                    matches = false;
-                    break;
-                }
-            }
-            if matches {
-                return Some(Self::line_positions(
-                    haystack,
-                    &haystack_lines,
-                    i,
-                    i + needle_lines.len(),
-                ));
-            }
-        }
-        None
-    }
-
-    /// Strategy 5: Convert escape sequences to actual characters.
-    fn strategy_escape_normalized(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        let unescaped = needle
-            .replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace("\\r", "\r");
-
-        if unescaped == needle {
-            return None; // No escapes to convert
-        }
-
-        haystack
-            .find(&unescaped)
-            .map(|pos| (pos, pos + unescaped.len()))
-    }
-
-    /// Strategy 6: Trim whitespace from first and last lines only.
-    fn strategy_trimmed_boundary(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        let mut needle_lines: Vec<String> = needle.lines().map(|l| l.to_string()).collect();
-        if needle_lines.is_empty() {
-            return None;
-        }
-
-        needle_lines[0] = needle_lines[0].trim().to_string();
-        if needle_lines.len() > 1 {
-            let last = needle_lines.len() - 1;
-            needle_lines[last] = needle_lines[last].trim().to_string();
-        }
-
-        let haystack_lines: Vec<&str> = haystack.lines().collect();
-        let n = needle_lines.len();
-
-        for i in 0..haystack_lines.len().saturating_sub(n - 1) {
-            let mut check_lines: Vec<String> = haystack_lines[i..i + n]
-                .iter()
-                .map(|l| l.to_string())
-                .collect();
-            check_lines[0] = check_lines[0].trim().to_string();
-            if check_lines.len() > 1 {
-                let last = check_lines.len() - 1;
-                check_lines[last] = check_lines[last].trim().to_string();
-            }
-
-            if check_lines == needle_lines {
-                return Some(Self::line_positions(haystack, &haystack_lines, i, i + n));
-            }
-        }
-        None
-    }
-
-    /// Strategy 7: Match by anchoring on first and last lines.
-    fn strategy_block_anchor(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        let needle_lines: Vec<&str> = needle.lines().collect();
-        if needle_lines.len() < 2 {
-            return None;
-        }
-
-        let first_line = needle_lines[0].trim();
-        let last_line = needle_lines[needle_lines.len() - 1].trim();
-        let haystack_lines: Vec<&str> = haystack.lines().collect();
-        let n = needle_lines.len();
-
-        let mut candidates = Vec::new();
-        for i in 0..haystack_lines.len().saturating_sub(n - 1) {
-            if haystack_lines[i].trim() == first_line
-                && haystack_lines[i + n - 1].trim() == last_line
-            {
-                candidates.push(i);
-            }
-        }
-
-        // Use lower threshold for unique matches
-        let threshold = if candidates.len() == 1 { 0.10 } else { 0.30 };
-
-        for i in candidates {
-            let similarity = if n <= 2 {
-                1.0
+    let starts: Vec<usize> = content
+        .split_inclusive('\n')
+        .scan(0, |next, line| {
+            let start = *next;
+            *next += line.len();
+            Some(start)
+        })
+        .collect();
+    lines
+        .windows(n)
+        .enumerate()
+        .filter(|(_, window)| accept(window))
+        .map(|(i, _)| {
+            let end = if needle.ends_with('\n') {
+                starts.get(i + n).copied().unwrap_or(content.len())
             } else {
-                let content_middle: String = haystack_lines[i + 1..i + n - 1].join("\n");
-                let pattern_middle: String = needle_lines[1..n - 1].join("\n");
-                Self::sequence_similarity(&content_middle, &pattern_middle)
+                starts[i + n - 1] + lines[i + n - 1].len()
             };
+            (starts[i], end)
+        })
+        .collect()
+}
 
-            if similarity >= threshold {
-                return Some(Self::line_positions(haystack, &haystack_lines, i, i + n));
+fn line_trimmed(content: &str, needle: &str) -> Vec<Span> {
+    let want: Vec<&str> = needle.lines().map(str::trim).collect();
+    line_windows(content, needle, want.len(), |window| {
+        window
+            .iter()
+            .map(|line| line.trim())
+            .eq(want.iter().copied())
+    })
+}
+
+/// `text` with every run of whitespace as one space and no leading one, and for
+/// each byte of the result its offset in `text`.
+fn collapse_whitespace(text: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len());
+    let mut offsets = Vec::with_capacity(text.len());
+    for (at, mut c) in text.char_indices() {
+        if c.is_whitespace() {
+            if out.is_empty() || out.ends_with(' ') {
+                continue;
             }
+            c = ' ';
         }
-        None
+        out.push(c);
+        offsets.extend(at..at + c.len_utf8());
     }
+    (out, offsets)
+}
 
-    /// Strategy 8: Line-by-line similarity with 50% threshold.
-    fn strategy_context_aware(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-        let needle_lines: Vec<&str> = needle.lines().collect();
-        let haystack_lines: Vec<&str> = haystack.lines().collect();
-
-        if needle_lines.is_empty() {
-            return None;
-        }
-
-        let n = needle_lines.len();
-
-        for i in 0..haystack_lines.len().saturating_sub(n - 1) {
-            let block = &haystack_lines[i..i + n];
-            let mut high_sim_count = 0;
-
-            for (pl, cl) in needle_lines.iter().zip(block.iter()) {
-                let sim = Self::sequence_similarity(pl.trim(), cl.trim());
-                if sim >= 0.80 {
-                    high_sim_count += 1;
-                }
+fn whitespace_normalized(content: &str, needle: &str) -> Vec<Span> {
+    let (haystack, offsets) = collapse_whitespace(content);
+    let want = collapse_whitespace(needle).0;
+    let want = want.trim_end();
+    exact_spans(&haystack, want)
+        .into_iter()
+        .map(|(from, to)| {
+            let (mut start, mut end) = (offsets[from], offsets[to - 1] + 1);
+            // The indentation and the line ending that `needle` names belong to
+            // the match, or `new_string` would repeat them.
+            if needle.starts_with([' ', '\t']) {
+                start = content[..start].trim_end_matches([' ', '\t']).len();
             }
-
-            if high_sim_count >= (n as f64 * 0.5) as usize {
-                return Some(Self::line_positions(haystack, &haystack_lines, i, i + n));
-            }
-        }
-        None
-    }
-
-    fn normalize_whitespace(s: &str) -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
-    fn map_normalized_pos(original: &str, _normalized: &str, norm_pos: usize) -> usize {
-        let mut orig_idx = 0;
-        let mut norm_idx = 0;
-        let orig_bytes = original.as_bytes();
-
-        while norm_idx < norm_pos && orig_idx < orig_bytes.len() {
-            if orig_bytes[orig_idx].is_ascii_whitespace() {
-                orig_idx += 1;
-                if norm_idx < norm_pos {
-                    while orig_idx < orig_bytes.len() && orig_bytes[orig_idx].is_ascii_whitespace()
-                    {
-                        orig_idx += 1;
+            if needle.ends_with('\n') {
+                if let Some(rest) = content[end..].find('\n') {
+                    if content[end..end + rest].trim().is_empty() {
+                        end += rest + 1;
                     }
-                    norm_idx += 1;
-                }
-            } else {
-                orig_idx += 1;
-                norm_idx += 1;
-            }
-        }
-
-        orig_idx.min(original.len())
-    }
-
-    /// Calculate start and end byte positions from line indices.
-    fn line_positions(
-        content: &str,
-        lines: &[&str],
-        start_line: usize,
-        end_line: usize,
-    ) -> (usize, usize) {
-        let start: usize = lines[..start_line].iter().map(|l| l.len() + 1).sum();
-        let end: usize = lines[..end_line].iter().map(|l| l.len() + 1).sum();
-        let end = (end.saturating_sub(1)).min(content.len());
-        (start, end)
-    }
-
-    /// Simple sequence similarity ratio (0.0 to 1.0).
-    fn sequence_similarity(a: &str, b: &str) -> f64 {
-        if a.is_empty() && b.is_empty() {
-            return 1.0;
-        }
-        if a.is_empty() || b.is_empty() {
-            return 0.0;
-        }
-
-        // Use longest common subsequence ratio
-        let a_chars: Vec<char> = a.chars().collect();
-        let b_chars: Vec<char> = b.chars().collect();
-        let lcs_len = Self::lcs_length(&a_chars, &b_chars);
-        (2.0 * lcs_len as f64) / (a_chars.len() + b_chars.len()) as f64
-    }
-
-    /// Longest common subsequence length.
-    fn lcs_length(a: &[char], b: &[char]) -> usize {
-        let m = a.len();
-        let n = b.len();
-        // Use two rows to save memory
-        let mut prev = vec![0usize; n + 1];
-        let mut curr = vec![0usize; n + 1];
-
-        for i in 1..=m {
-            for j in 1..=n {
-                if a[i - 1] == b[j - 1] {
-                    curr[j] = prev[j - 1] + 1;
-                } else {
-                    curr[j] = prev[j].max(curr[j - 1]);
                 }
             }
-            std::mem::swap(&mut prev, &mut curr);
-            curr.iter_mut().for_each(|x| *x = 0);
-        }
-        *prev.iter().max().unwrap_or(&0)
+            (start, end)
+        })
+        .collect()
+}
+
+fn escape_normalized(content: &str, needle: &str) -> Vec<Span> {
+    let unescaped = needle
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\r", "\r");
+    if unescaped == needle {
+        return Vec::new();
     }
+    exact_spans(content, &unescaped)
+}
+
+fn block_anchor(content: &str, needle: &str) -> Vec<Span> {
+    let want: Vec<&str> = needle.lines().collect();
+    let n = want.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let anchored = |window: &[&str]| {
+        window[0].trim() == want[0].trim() && window[n - 1].trim() == want[n - 1].trim()
+    };
+    // Lower thresholds matched unrelated blocks.
+    let threshold = if line_windows(content, needle, n, anchored).len() == 1 {
+        0.50
+    } else {
+        0.70
+    };
+    let middle = want[1..n - 1].join("\n");
+    line_windows(content, needle, n, |window| {
+        anchored(window)
+            && (n == 2 || similarity(&window[1..n - 1].join("\n"), &middle) >= threshold)
+    })
+}
+
+fn context_aware(content: &str, needle: &str) -> Vec<Span> {
+    let want: Vec<&str> = needle.lines().map(str::trim).collect();
+    let n = want.len();
+    // One line has nothing around it to vouch for a similar one.
+    if n < 2 {
+        return Vec::new();
+    }
+    line_windows(content, needle, n, |window| {
+        window
+            .iter()
+            .zip(&want)
+            .enumerate()
+            .all(|(i, (line, want))| {
+                (want.is_empty() && i != 0 && i != n - 1) || similarity(line.trim(), want) >= 0.80
+            })
+    })
+}
+
+/// `difflib.SequenceMatcher.ratio` of the reference: twice the characters in the
+/// common blocks, longest block first, over the characters of both texts.
+fn similarity(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    2.0 * common_chars(&a, &b) as f64 / (a.len() + b.len()) as f64
+}
+
+fn common_chars(a: &[char], b: &[char]) -> usize {
+    // Longest common substring: its length and its end in `a` and in `b`.
+    let (mut length, mut end_a, mut end_b) = (0, 0, 0);
+    let mut row = vec![0usize; b.len() + 1];
+    for (i, c) in a.iter().enumerate() {
+        for j in (0..b.len()).rev() {
+            row[j + 1] = if *c == b[j] { row[j] + 1 } else { 0 };
+            if row[j + 1] > length {
+                (length, end_a, end_b) = (row[j + 1], i + 1, j + 1);
+            }
+        }
+    }
+    if length == 0 {
+        return 0;
+    }
+    length
+        + common_chars(&a[..end_a - length], &b[..end_b - length])
+        + common_chars(&a[end_a..], &b[end_b..])
 }
 
 impl Default for LocalPatchBackend {
     fn default() -> Self {
         Self::new()
     }
+}
+
+async fn write_patched(path: &str, content: &str) -> Result<(), ToolError> {
+    tokio::fs::write(path, content)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Failed to write '{}': {}", path, e)))
 }
 
 #[async_trait]
@@ -367,48 +265,65 @@ impl PatchBackend for LocalPatchBackend {
             } else {
                 format!("{}\n{}", content, new_string)
             };
-            tokio::fs::write(path, &new_content).await.map_err(|e| {
-                ToolError::ExecutionFailed(format!("Failed to write '{}': {}", path, e))
-            })?;
+            write_patched(path, &new_content).await?;
             return Ok(json!({"status": "ok", "message": "Content appended"}).to_string());
         }
 
-        if replace_all {
-            // Simple replace all occurrences
-            if !content.contains(old_string) {
+        // A model writes `\n`; a CRLF file stays a CRLF file.
+        let crlf = content.contains("\r\n");
+        let in_file_endings = |text: &str| {
+            if crlf && !text.contains('\r') {
+                text.replace('\n', "\r\n")
+            } else {
+                text.to_string()
+            }
+        };
+        let new_string = in_file_endings(new_string);
+        let old_string = if content.contains(old_string) {
+            old_string.to_string()
+        } else {
+            in_file_endings(old_string)
+        };
+
+        let exact = content.matches(&old_string).count();
+        let (new_content, replacements) = if replace_all {
+            if exact == 0 {
                 return Err(ToolError::ExecutionFailed(format!(
                     "Could not find '{}' in '{}'",
-                    &old_string[..old_string.len().min(100)],
+                    &old_string[..old_string.floor_char_boundary(100)],
                     path
                 )));
             }
-            let new_content = content.replace(old_string, new_string);
-            let count = content.matches(old_string).count();
-            tokio::fs::write(path, &new_content).await.map_err(|e| {
-                ToolError::ExecutionFailed(format!("Failed to write '{}': {}", path, e))
-            })?;
-            return Ok(json!({"status": "ok", "replacements": count}).to_string());
-        }
-
-        // Single replacement with fuzzy matching
-        match Self::fuzzy_find(&content, old_string) {
-            Some((start, end)) => {
-                let mut new_content = String::with_capacity(content.len());
-                new_content.push_str(&content[..start]);
-                new_content.push_str(new_string);
-                new_content.push_str(&content[end..]);
-
-                tokio::fs::write(path, &new_content).await.map_err(|e| {
-                    ToolError::ExecutionFailed(format!("Failed to write '{}': {}", path, e))
-                })?;
-
-                Ok(json!({"status": "ok", "replacements": 1}).to_string())
+            (content.replace(&old_string, &new_string), exact)
+        } else {
+            match Self::find_matches(&content, &old_string).as_slice() {
+                [] => {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "Could not find a match for the specified text in '{}'",
+                        path
+                    )))
+                }
+                &[(start, end)] => {
+                    let (head, tail) = (&content[..start], &content[end..]);
+                    (format!("{head}{new_string}{tail}"), 1)
+                }
+                many => {
+                    let all = if exact > 1 {
+                        " Or set replace_all to change them all."
+                    } else {
+                        ""
+                    };
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "Found {} matches for old_string in '{path}', the file is not changed. \
+                         Add the lines around it so that it matches once.{all}",
+                        many.len()
+                    )));
+                }
             }
-            None => Err(ToolError::ExecutionFailed(format!(
-                "Could not find a match for the specified text in '{}'",
-                path
-            ))),
-        }
+        };
+
+        write_patched(path, &new_content).await?;
+        Ok(json!({"status": "ok", "replacements": replacements}).to_string())
     }
 }
 
@@ -431,6 +346,102 @@ impl Default for LocalSearchBackend {
     }
 }
 
+const MAX_SEARCH_DEPTH: usize = 12;
+/// A larger file is a dump or a build product: its content is not searched.
+const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The entries under `root` without the hidden ones, those a `.gitignore` names
+/// and the build folders.
+fn walk(root: &Path) -> impl Iterator<Item = ignore::DirEntry> {
+    ignore::WalkBuilder::new(root)
+        .require_git(false)
+        .follow_links(true)
+        .max_depth(Some(MAX_SEARCH_DEPTH))
+        .filter_entry(|entry| {
+            !matches!(
+                entry.file_name().to_str(),
+                Some("node_modules" | "target" | "__pycache__")
+            )
+        })
+        .build()
+        .filter_map(Result::ok)
+}
+
+fn matches_glob(name: &str, pattern: &str) -> bool {
+    // Simple glob matching: * matches any sequence, ? matches single char
+    let re_pattern = pattern
+        .replace('.', "\\.")
+        .replace('*', ".*")
+        .replace('?', ".");
+    Regex::new(&format!("^{}$", re_pattern))
+        .map(|re| re.is_match(name))
+        .unwrap_or(false)
+}
+
+/// Matching lines of the text files under `root`, and the files left out for
+/// their size.
+fn grep(re: &Regex, root: &Path, file_glob: Option<&str>, max: usize) -> (Vec<Value>, Vec<String>) {
+    let mut results = Vec::new();
+    let mut large = Vec::new();
+    for entry in walk(root) {
+        if results.len() >= max {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy();
+        // What `read_file` refuses is not shown by a search either.
+        if !path.is_file()
+            || crate::credential_guard::is_protected_file(path)
+            || file_glob.is_some_and(|glob| !matches_glob(&name, glob))
+        {
+            continue;
+        }
+        if path
+            .metadata()
+            .is_ok_and(|meta| meta.len() > MAX_SEARCH_FILE_BYTES)
+        {
+            large.push(path.display().to_string());
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for (line_num, line) in content.lines().enumerate() {
+            if results.len() >= max {
+                break;
+            }
+            if re.is_match(line) {
+                results.push(json!({
+                    "file": path.display().to_string(),
+                    "line": line_num + 1,
+                    "content": line.chars().take(500).collect::<String>(),
+                }));
+            }
+        }
+    }
+    (results, large)
+}
+
+fn existing(path: &str) -> Result<PathBuf, ToolError> {
+    let path = PathBuf::from(path);
+    if !path.exists() {
+        return Err(ToolError::ExecutionFailed(format!(
+            "Path '{}' does not exist",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Run a walk of the tree off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ToolError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("Search failed: {e}")))
+}
+
 #[async_trait]
 impl SearchBackend for LocalSearchBackend {
     async fn search_content(
@@ -442,40 +453,44 @@ impl SearchBackend for LocalSearchBackend {
     ) -> Result<String, ToolError> {
         let re = Regex::new(pattern)
             .map_err(|e| ToolError::InvalidParams(format!("Invalid regex pattern: {}", e)))?;
-
         let max = max_results.unwrap_or(50);
-        let mut results: Vec<Value> = Vec::new();
+        let root = existing(path)?;
+        let file_glob = file_glob.map(str::to_owned);
 
-        let path = std::path::Path::new(path);
-        if !path.exists() {
-            return Err(ToolError::ExecutionFailed(format!(
-                "Path '{}' does not exist",
-                path.display()
-            )));
-        }
+        let (results, large) =
+            blocking(move || grep(&re, &root, file_glob.as_deref(), max)).await?;
 
-        Self::search_dir_content(&re, path, file_glob, max, &mut results).await;
-
-        Ok(json!({
+        let mut found = json!({
             "matches": results,
             "total": results.len(),
             "pattern": pattern,
-        })
-        .to_string())
+        });
+        if !large.is_empty() {
+            found["skipped_large_files"] = json!(large);
+        }
+        Ok(found.to_string())
     }
 
     async fn search_files(&self, pattern: &str, path: &str) -> Result<String, ToolError> {
-        let mut results: Vec<Value> = Vec::new();
-        let base = std::path::Path::new(path);
+        let root = existing(path)?;
+        let glob = pattern.to_owned();
 
-        if !base.exists() {
-            return Err(ToolError::ExecutionFailed(format!(
-                "Path '{}' does not exist",
-                base.display()
-            )));
-        }
-
-        Self::search_dir_names(pattern, base, &mut results).await;
+        let results: Vec<Value> = blocking(move || {
+            walk(&root)
+                .filter(|entry| entry.depth() > 0)
+                // As `grep`: neither a key file nor a link into a key folder.
+                .filter(|entry| !crate::credential_guard::is_protected_file(entry.path()))
+                .filter(|entry| matches_glob(&entry.file_name().to_string_lossy(), &glob))
+                .map(|entry| {
+                    json!({
+                        "path": entry.path().display().to_string(),
+                        "name": entry.file_name().to_string_lossy(),
+                        "is_dir": entry.path().is_dir(),
+                    })
+                })
+                .collect()
+        })
+        .await?;
 
         Ok(json!({
             "files": results,
@@ -486,146 +501,154 @@ impl SearchBackend for LocalSearchBackend {
     }
 }
 
-const MAX_SEARCH_DEPTH: u32 = 12;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl LocalSearchBackend {
-    async fn search_dir_content(
-        re: &Regex,
-        dir: &std::path::Path,
-        file_glob: Option<&str>,
-        max: usize,
-        results: &mut Vec<Value>,
-    ) {
-        Self::search_dir_content_depth(re, dir, file_glob, max, results, 0).await;
+    /// Writes `content`, patches it and returns the tool result and the file.
+    async fn patch(
+        content: &str,
+        old: &str,
+        new: &str,
+        replace_all: bool,
+    ) -> (Result<String, ToolError>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, content).unwrap();
+        let result = LocalPatchBackend::new()
+            .patch_file(path.to_str().unwrap(), old, new, replace_all)
+            .await;
+        (result, std::fs::read_to_string(&path).unwrap())
     }
 
-    async fn search_dir_content_depth(
-        re: &Regex,
-        dir: &std::path::Path,
-        file_glob: Option<&str>,
-        max: usize,
-        results: &mut Vec<Value>,
-        depth: u32,
-    ) {
-        if results.len() >= max || depth >= MAX_SEARCH_DEPTH {
-            return;
-        }
-
-        let entries = match tokio::fs::read_dir(dir).await {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-
-        let mut entries = entries;
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            if results.len() >= max {
-                break;
-            }
-
-            let path = entry.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-            if name.starts_with('.')
-                || name == "node_modules"
-                || name == "target"
-                || name == "__pycache__"
-            {
-                continue;
-            }
-
-            if path.is_dir() {
-                Box::pin(Self::search_dir_content_depth(
-                    re,
-                    &path,
-                    file_glob,
-                    max,
-                    results,
-                    depth + 1,
-                ))
-                .await;
-            } else if path.is_file() {
-                // Check glob filter
-                if let Some(glob) = file_glob {
-                    if !Self::matches_glob(name, glob) {
-                        continue;
-                    }
-                }
-
-                // Try to read as text
-                if let Ok(content) = tokio::fs::read_to_string(&path).await {
-                    for (line_num, line) in content.lines().enumerate() {
-                        if results.len() >= max {
-                            break;
-                        }
-                        if re.is_match(line) {
-                            results.push(json!({
-                                "file": path.display().to_string(),
-                                "line": line_num + 1,
-                                "content": line.chars().take(500).collect::<String>(),
-                            }));
-                        }
-                    }
-                }
-            }
-        }
+    #[tokio::test]
+    async fn absent_one_line_old_string_changes_nothing() {
+        let content = "fn alpha() {}\nfn beta() {}\n";
+        let (result, after) = patch(content, "completely unrelated text", "X", false).await;
+        assert!(result.is_err(), "patched an absent line: {result:?}");
+        assert_eq!(after, content);
     }
 
-    async fn search_dir_names(pattern: &str, dir: &std::path::Path, results: &mut Vec<Value>) {
-        Self::search_dir_names_depth(pattern, dir, results, 0).await;
+    #[tokio::test]
+    async fn block_with_an_unrelated_middle_is_not_replaced() {
+        let content = "{\n    alpha_beta_gamma();\n}\n";
+        let (result, after) = patch(content, "{\n    let total = 0;\n}", "X", false).await;
+        assert!(result.is_err(), "patched an unrelated block: {result:?}");
+        assert_eq!(after, content);
     }
 
-    async fn search_dir_names_depth(
-        pattern: &str,
-        dir: &std::path::Path,
-        results: &mut Vec<Value>,
-        depth: u32,
-    ) {
-        if depth >= MAX_SEARCH_DEPTH {
-            return;
-        }
-
-        let entries = match tokio::fs::read_dir(dir).await {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-
-        let mut entries = entries;
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-            if name.starts_with('.') || name == "node_modules" || name == "target" {
-                continue;
-            }
-
-            if Self::matches_glob(name, pattern) {
-                results.push(json!({
-                    "path": path.display().to_string(),
-                    "name": name,
-                    "is_dir": path.is_dir(),
-                }));
-            }
-
-            if path.is_dir() {
-                Box::pin(Self::search_dir_names_depth(
-                    pattern,
-                    &path,
-                    results,
-                    depth + 1,
-                ))
-                .await;
-            }
-        }
+    #[tokio::test]
+    async fn blank_old_string_is_not_inserted_at_the_start() {
+        let content = "alpha\nbeta\n";
+        let (result, after) = patch(content, "\t\t\t", "X", false).await;
+        assert!(result.is_err(), "patched blank text: {result:?}");
+        assert_eq!(after, content);
     }
 
-    fn matches_glob(name: &str, pattern: &str) -> bool {
-        // Simple glob matching: * matches any sequence, ? matches single char
-        let re_pattern = pattern
-            .replace('.', "\\.")
-            .replace('*', ".*")
-            .replace('?', ".");
-        Regex::new(&format!("^{}$", re_pattern))
-            .map(|re| re.is_match(name))
-            .unwrap_or(false)
+    #[tokio::test]
+    async fn several_matches_need_replace_all() {
+        for (content, old) in [
+            ("x = 1\ny = 2\nx = 1\n", "x = 1"),
+            ("  x = 1  \ny = 2\n  x = 1  \n", "x = 1   "),
+            ("x  =  1\ny = 2\nx  =  1\n", "x = 1"),
+        ] {
+            let (result, after) = patch(content, old, "x = 3", false).await;
+            let error = result.expect_err(content).to_string();
+            assert!(error.contains("2 matches"), "{error}");
+            assert_eq!(after, content);
+        }
+        let (result, after) = patch("x = 1\ny\nx = 1\n", "x = 1", "x = 3", true).await;
+        assert!(result.unwrap().contains("\"replacements\":2"));
+        assert_eq!(after, "x = 3\ny\nx = 3\n");
+    }
+
+    #[tokio::test]
+    async fn crlf_file_changes_only_the_matched_lines() {
+        let content: String = (1..=60)
+            .map(|i| format!("    value_{i} = {i}\r\n"))
+            .collect();
+        let old = "    value_50 = 50\n    value_51 = 51";
+        let new = "    value_50 = 5000\n    value_51 = 51";
+        let (result, after) = patch(&content, old, new, false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            after,
+            content.replace("value_50 = 50\r\n", "value_50 = 5000\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn spacing_difference_after_leading_blank_line_keeps_the_rest() {
+        let (result, after) = patch("\nfoo  bar\nbaz\n", "foo bar", "qux", false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(after, "\nqux\nbaz\n");
+    }
+
+    #[tokio::test]
+    async fn spacing_difference_does_not_repeat_indentation_or_line_ending() {
+        let content = "a {\n    x  =  1\n}\n";
+        let (result, after) = patch(content, "    x = 1\n", "    x = 2\n", false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(after, "a {\n    x = 2\n}\n");
+    }
+
+    #[tokio::test]
+    async fn search_skips_gitignored_and_huge_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        std::fs::create_dir(dir.path().join("vendor")).unwrap();
+        write(".gitignore", "vendor/\n");
+        write("vendor/lib.php", "needle\n");
+        write("app.php", "needle\n");
+        write("auth.json", "needle\n");
+        write(".env", "needle\n");
+        write(
+            "dump.sql",
+            &format!("needle\n{}", "x".repeat(11 * 1024 * 1024)),
+        );
+        let root = dir.path().to_str().unwrap();
+        let search = LocalSearchBackend::new();
+
+        let found = search.search_content("needle", root, None, None).await;
+        let found: Value = serde_json::from_str(&found.unwrap()).unwrap();
+        let names = search.search_files("*.php", root).await.unwrap();
+        let env = dir.path().join(".env");
+        let env = search.search_content("needle", env.to_str().unwrap(), None, None);
+
+        assert!(env.await.unwrap().contains("\"total\":0"));
+        assert_eq!(found["total"], 1, "{found}");
+        assert!(found["matches"][0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("app.php"));
+        assert!(found["skipped_large_files"][0]
+            .as_str()
+            .is_some_and(|file| file.ends_with("dump.sql")));
+        assert!(!names.contains("lib.php"), "{names}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_does_not_go_through_a_link_to_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".ssh")).unwrap();
+        std::fs::write(dir.path().join(".ssh/config"), "needle").unwrap();
+        std::os::unix::fs::symlink(".ssh/config", dir.path().join("link.txt")).unwrap();
+        let backend = LocalSearchBackend::new();
+        let root = dir.path().to_str().unwrap();
+        let by_name = backend.search_files("link.txt", root).await.unwrap();
+        assert!(by_name.contains("\"total\":0"), "{by_name}");
+        let by_text = backend
+            .search_content("needle", root, None, None)
+            .await
+            .unwrap();
+        assert!(by_text.contains("\"total\":0"), "{by_text}");
+    }
+
+    #[tokio::test]
+    async fn long_cyrillic_old_string_is_reported_not_panicking() {
+        let old = format!("a{}", "я".repeat(200));
+        let (result, _) = patch("text\n", &old, "X", true).await;
+        assert!(result.is_err());
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! Environment:
 //! - `HERMES_HTTP_API_KEY` — if set, require `Authorization: Bearer <key>` for all routes except `/health`, and `/metrics` unless `HERMES_HTTP_METRICS_REQUIRE_AUTH=1`.
+//!   Without it the server binds loopback only and rejects foreign `Origin`/`Host` headers.
 //! - `HERMES_HTTP_ALLOWED_IPS` — comma-separated client IPs (e.g. `127.0.0.1,::1`). When non-empty, only these IPs may access routes other than `/health` (metrics follow the same rule unless exempt below).
 //! - `HERMES_HTTP_RATE_LIMIT_PER_MINUTE` — max requests per client IP per rolling 60s window (0 = disabled).
 //! - `HERMES_HTTP_METRICS_REQUIRE_AUTH` — set to `1` to protect `/metrics` with the same Bearer rules.
@@ -20,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, Request, Response, StatusCode};
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, Request, Response, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use tokio::sync::Mutex;
@@ -33,6 +35,43 @@ pub struct HttpSecurity {
     pub rate_limit_per_minute: u32,
     /// When `Some` and non-empty, client IP must be in this set (not applied to `/health`).
     pub allowed_ips: Option<Vec<IpAddr>>,
+    /// `HERMES_HTTP_CORS_ORIGINS`: browser origins allowed besides loopback ones.
+    pub allowed_origins: Vec<String>,
+}
+
+pub(crate) fn api_key_from_env() -> Option<String> {
+    std::env::var("HERMES_HTTP_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn cors_origins_from_env() -> Vec<String> {
+    std::env::var("HERMES_HTTP_CORS_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn is_loopback_name(authority: &Authority) -> bool {
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `http://localhost:5173` and the like: a page that this machine serves.
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
+    origin
+        .parse::<Uri>()
+        .ok()
+        .and_then(|uri| uri.authority().map(is_loopback_name))
+        .unwrap_or(false)
 }
 
 /// Guards policy lifecycle HTTP APIs (admin token + actor allowlist).
@@ -139,11 +178,7 @@ fn header_policy_admin(headers: &HeaderMap) -> Option<&str> {
 
 impl HttpSecurity {
     pub fn from_env() -> Self {
-        let api_key = std::env::var("HERMES_HTTP_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(|s| Arc::from(s.into_boxed_str()));
+        let api_key = api_key_from_env().map(|s| Arc::from(s.into_boxed_str()));
         let metrics_require_auth = std::env::var("HERMES_HTTP_METRICS_REQUIRE_AUTH")
             .ok()
             .as_deref()
@@ -158,7 +193,37 @@ impl HttpSecurity {
             metrics_require_auth,
             rate_limit_per_minute,
             allowed_ips,
+            allowed_origins: cors_origins_from_env(),
         }
+    }
+
+    /// Without an API key, a foreign web page must not drive the agent. `Origin`
+    /// stops cross-site requests and WebSockets (CORS does not cover the latter);
+    /// `Host` stops DNS rebinding, where a same-origin GET carries no `Origin`.
+    fn is_foreign_browser_request(&self, headers: &HeaderMap) -> bool {
+        if self.api_key.is_some() || self.allowed_origins.iter().any(|o| o == "*") {
+            return false;
+        }
+        let text = |name| {
+            headers
+                .get(name)
+                .map(|value| value.to_str().unwrap_or_default())
+        };
+        let foreign_origin = text(ORIGIN).is_some_and(|origin| {
+            !is_loopback_origin(origin) && !self.allowed_origins.iter().any(|o| o == origin)
+        });
+        let foreign_host = text(HOST).is_some_and(|host| {
+            let loopback = host
+                .parse::<Authority>()
+                .is_ok_and(|authority| is_loopback_name(&authority));
+            // A reverse proxy passes its public name, which an allowed origin names.
+            !loopback
+                && !self
+                    .allowed_origins
+                    .iter()
+                    .any(|o| o.split_once("://").is_some_and(|(_, a)| a == host))
+        });
+        foreign_origin || foreign_host
     }
 }
 
@@ -211,13 +276,16 @@ impl RateLimiter {
 }
 
 fn client_key(req: &Request<Body>) -> String {
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.to_string())
+    client_ip(req)
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// `?token=` is for WebSockets only: a browser cannot set their headers.
 fn query_bearer_token(req: &Request<Body>) -> Option<String> {
+    if !req.uri().path().starts_with("/v1/ws") {
+        return None;
+    }
     req.uri().query().and_then(|query| {
         query.split('&').find_map(|pair| {
             let mut iter = pair.splitn(2, '=');
@@ -265,6 +333,14 @@ pub async fn request_guard(
     if path == "/health" {
         return next.run(req).await;
     }
+    if security.is_foreign_browser_request(req.headers()) {
+        hermes_telemetry::record_http_reject();
+        return (
+            StatusCode::FORBIDDEN,
+            "foreign browser origin or host: set HERMES_HTTP_CORS_ORIGINS or HERMES_HTTP_API_KEY",
+        )
+            .into_response();
+    }
     if path == "/metrics" && !security.metrics_require_auth {
         if !ip_allowed(&security, &req) {
             hermes_telemetry::record_http_reject();
@@ -276,6 +352,12 @@ pub async fn request_guard(
     if !ip_allowed(&security, &req) {
         hermes_telemetry::record_http_reject();
         return (StatusCode::FORBIDDEN, "client IP not in allowlist").into_response();
+    }
+
+    // Before auth, so that wrong keys count against the limit too.
+    if !rate.allow(client_key(&req)).await {
+        hermes_telemetry::record_http_reject();
+        return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
     }
 
     if let Some(key) = security.api_key.as_ref() {
@@ -298,12 +380,6 @@ pub async fn request_guard(
         }
     }
 
-    let ck = client_key(&req);
-    if !rate.allow(ck).await {
-        hermes_telemetry::record_http_reject();
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
-    }
-
     next.run(req).await
 }
 
@@ -311,6 +387,44 @@ pub async fn request_guard(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    async fn status(rate: &Arc<RateLimiter>, uri: &str, port: u16) -> StatusCode {
+        use tower::ServiceExt;
+
+        let security = Arc::new(HttpSecurity {
+            api_key: Some(Arc::from("right")),
+            metrics_require_auth: false,
+            rate_limit_per_minute: rate.per_minute,
+            allowed_ips: None,
+            allowed_origins: Vec::new(),
+        });
+        let rate = rate.clone();
+        let app = axum::Router::new()
+            .fallback(|| async { "ok" })
+            .layer(axum::middleware::from_fn(move |req, next| {
+                request_guard(security.clone(), rate.clone(), req, next)
+            }));
+        let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], port))));
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn wrong_keys_are_limited_per_ip_not_per_port() {
+        let rate = Arc::new(RateLimiter::new(2));
+        assert_eq!(status(&rate, "/v1/sessions", 1000).await, 401);
+        assert_eq!(status(&rate, "/v1/sessions", 1001).await, 401);
+        assert_eq!(status(&rate, "/v1/sessions", 1002).await, 429);
+    }
+
+    #[tokio::test]
+    async fn query_token_works_for_websockets_only() {
+        let rate = Arc::new(RateLimiter::new(0));
+        assert_eq!(status(&rate, "/v1/ws/a?token=right", 1).await, 200);
+        assert_eq!(status(&rate, "/v1/ws-stream/a?token=right", 1).await, 200);
+        assert_eq!(status(&rate, "/v1/sessions?token=right", 1).await, 401);
+    }
 
     #[test]
     fn parse_allowed_ips_trims() {

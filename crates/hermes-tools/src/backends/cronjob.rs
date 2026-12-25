@@ -1,21 +1,26 @@
-//! Real cronjob backend: delegates to hermes-cron scheduler.
+//! Placeholder backend for programs that have no cron store.
 //!
-//! This backend provides the interface for cron job management.
-//! The actual scheduling is handled by the hermes-cron crate.
+//! The job store lives in `hermes-cron`, which depends on this crate. A program with a
+//! store registers `hermes_cron::register_cronjob_tool` over this one.
 
 use async_trait::async_trait;
-use serde_json::json;
 
 use crate::tools::cronjob::CronjobBackend;
 use hermes_core::ToolError;
 
-/// Cronjob backend that signals the cron scheduler for CRUD operations.
-/// The actual scheduling integration happens at the binary level.
+/// Every call fails: a success here would report a job that was never saved.
 pub struct SignalCronjobBackend;
 
 impl SignalCronjobBackend {
     pub fn new() -> Self {
         Self
+    }
+
+    fn unavailable() -> Result<String, ToolError> {
+        Err(ToolError::ExecutionFailed(
+            "cron jobs are not available here: this program has no job store. Nothing was saved."
+                .to_string(),
+        ))
     }
 }
 
@@ -29,61 +34,42 @@ impl Default for SignalCronjobBackend {
 impl CronjobBackend for SignalCronjobBackend {
     async fn create(
         &self,
-        name: &str,
-        schedule: &str,
-        task: &str,
-        toolset: Option<&str>,
+        _name: &str,
+        _schedule: &str,
+        _task: &str,
+        _toolset: Option<&str>,
+        _deliver: Option<&str>,
     ) -> Result<String, ToolError> {
-        Ok(json!({
-            "type": "cronjob_request",
-            "action": "create",
-            "name": name,
-            "schedule": schedule,
-            "task": task,
-            "toolset": toolset,
-        })
-        .to_string())
+        Self::unavailable()
     }
 
     async fn list(&self) -> Result<String, ToolError> {
-        Ok(json!({
-            "type": "cronjob_request",
-            "action": "list",
-        })
-        .to_string())
+        Self::unavailable()
     }
 
     async fn update(
         &self,
-        id: &str,
-        schedule: Option<&str>,
-        task: Option<&str>,
-        enabled: Option<bool>,
+        _id: &str,
+        _schedule: Option<&str>,
+        _task: Option<&str>,
+        _enabled: Option<bool>,
     ) -> Result<String, ToolError> {
-        Ok(json!({
-            "type": "cronjob_request",
-            "action": "update",
-            "id": id,
-            "schedule": schedule,
-            "task": task,
-            "enabled": enabled,
-        })
-        .to_string())
+        Self::unavailable()
     }
 
-    async fn pause(&self, id: &str) -> Result<String, ToolError> {
-        Ok(json!({"type": "cronjob_request", "action": "pause", "id": id}).to_string())
+    async fn pause(&self, _id: &str) -> Result<String, ToolError> {
+        Self::unavailable()
     }
 
-    async fn resume(&self, id: &str) -> Result<String, ToolError> {
-        Ok(json!({"type": "cronjob_request", "action": "resume", "id": id}).to_string())
+    async fn resume(&self, _id: &str) -> Result<String, ToolError> {
+        Self::unavailable()
     }
 
-    async fn remove(&self, id: &str) -> Result<String, ToolError> {
-        Ok(json!({"type": "cronjob_request", "action": "remove", "id": id}).to_string())
+    async fn remove(&self, _id: &str) -> Result<String, ToolError> {
+        Self::unavailable()
     }
 
-    async fn run(&self, id: &str) -> Result<String, ToolError> {
-        Ok(json!({"type": "cronjob_request", "action": "run", "id": id}).to_string())
+    async fn run(&self, _id: &str) -> Result<String, ToolError> {
+        Self::unavailable()
     }
 }

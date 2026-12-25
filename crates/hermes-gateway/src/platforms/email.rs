@@ -349,9 +349,13 @@ fn imap_fetch_unseen(
 
     let root_store =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| GatewayError::Platform(format!("TLS versions: {e}")))?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|e| GatewayError::Platform(format!("Invalid server name: {e}")))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)

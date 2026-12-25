@@ -21,8 +21,10 @@ uuid = { workspace = true }
 thiserror = { workspace = true }
 futures = { workspace = true }
 strsim = "0.11"
-dirs = "6"
+dirs = "7"
 tempfile = "3"
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Same version as hermes-cli: the row emoji test checks cell widths.
+unicode-width = "0.2"

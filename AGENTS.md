@@ -4,6 +4,34 @@ Instructions for AI coding assistants and developers working on the hermes-agent
 
 > **Parity status**: 13/13 scoped items completed. See `README.md` for the full tracker.
 
+## Mandatory security check
+
+Run this check before you say that a change is done. LLM output, tool results, web pages, project files and
+remote users are untrusted input.
+
+1. Commands and code: every new way to run them passes the approval gate.
+2. Files: every path from the model or a remote user passes the read or write guard after symlinks are resolved.
+3. Secrets: they stay out of child processes, tool results, logs, errors and URLs. Secret files get mode `0600`.
+4. Network: validate URLs (scheme, host, private addresses). Authentication checks fail closed.
+5. Chat and HTTP: a command that changes state or shows data of another user needs authorization.
+6. A security fix has a test that fails without the fix.
+
+Report each point that does not pass. Do not weaken or remove a guard to make a test pass.
+
+## Published code: no personal data
+
+This repository is public. Code, comments, test data, README files, manifests and assets must not hold:
+
+- names, nicknames or e-mail addresses of people, or names of agent personas;
+- real chat, user, bot, session or request ids, real chat messages or transcripts;
+- paths under a real home folder, sibling checkouts, real host, container or server names;
+- facts about the developer's computer, OS, tools or plugins, private folders, measurements or incidents;
+- names, task numbers or commands of other projects;
+- links to files that are not published (`docs/`, `CLAUDE.md`).
+
+Use placeholders: `/home/user`, `123456789`, `req_000000000000000000000000`, `web`, `example.com`.
+A comment explains the code. It gets no tool or plugin prefix. Notes about a machine or a person go to `docs/`.
+
 ---
 
 ## Build & Test
@@ -363,7 +391,7 @@ Dispatch: `handle_slash_command(app, cmd, args) -> CommandResult { Handled | Nee
 
 ### Loading Order
 
-1. `~/.hermes/.env` — loaded via `load_dotenv()` (env vars win over file)
+1. `~/.hermes/.env` — loaded by `load_config()` (private `load_dotenv`; env vars win over file)
 2. `~/.hermes/config.yaml` — parsed into `GatewayConfig`
 3. Environment variable overrides
 4. CLI flag overrides
@@ -599,7 +627,7 @@ Anthropic cache markers are applied in `messages_for_api_call`. Any change that 
 
 ### `unsafe { std::env::set_var() }` in config loading
 
-`load_dotenv()` uses unsafe env mutation at startup. This is called once before multi-threading starts. Don't call it later.
+`load_config()` calls the private `load_dotenv()`, which uses unsafe env mutation. The first call comes at startup; a later call sets only variables that are still missing. Don't add calls from code that runs in parallel with other threads.
 
 ### Platform adapters are feature-gated
 
@@ -607,7 +635,7 @@ Most gateway platforms are behind Cargo feature flags. Check `crates/hermes-gate
 
 ### Sub-agent depth is capped
 
-`SubAgentOrchestrator` enforces `max_depth` (default 4). Child agents run in their own `tokio::spawn` task with wall-clock timeout and cooperative cancellation via `InterruptController`.
+`SubAgentOrchestrator` enforces `max_depth` (default 4). Child agents run in their own `tokio::spawn` task with cooperative cancellation via `InterruptController`. They have no turn limit and no timer by default; `delegation.max_iterations` and `delegation.child_timeout_seconds` (idle time) set them.
 
 ---
 

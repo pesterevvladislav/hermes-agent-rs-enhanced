@@ -49,7 +49,21 @@ const MIN_SUMMARY_TOKENS: u64 = 2_000;
 const SUMMARY_RATIO: f64 = 0.20;
 const SUMMARY_TOKENS_CEILING: u64 = 12_000;
 const CHARS_PER_TOKEN: usize = 4;
+const SMALL_WINDOW_LIMIT: u64 = 512_000;
+const SMALL_WINDOW_THRESHOLD: f64 = 0.75;
+/// Tokens of the summary window that the instructions of the request take.
+/// Assumption: the template is about 600 tokens; `build_summary_prompt` of an
+/// empty block measures it.
+const SUMMARY_PROMPT_TOKENS: u64 = 1_000;
 const SUMMARY_FAILURE_COOLDOWN: Duration = Duration::from_secs(600);
+/// Compactions in a row whose next real prompt still met the threshold: the
+/// automatic pass stops (reference `_tripped`).
+const INEFFECTIVE_STRIKES_TO_BLOCK: u32 = 2;
+/// How long the automatic pass stays stopped before one probe (reference
+/// `_ANTI_THRASH_RECOVERY_SECONDS`).
+const ANTI_THRASH_RECOVERY: Duration = Duration::from_secs(300);
+/// Line before the verbatim copy of the current user request in a summary.
+const LATEST_REQUEST_HEADER: &str = "Latest user request (verbatim):";
 
 // Truncation limits for the summariser input (per Python class constants).
 const CONTENT_MAX: usize = 6_000;
@@ -77,6 +91,10 @@ pub enum CompressionError {
     /// The LLM provider returned an error during the summarisation call.
     #[error("LLM provider error: {0}")]
     Llm(#[from] AgentError),
+
+    /// The auxiliary model answered with an empty summary.
+    #[error("the auxiliary model returned an empty summary")]
+    EmptySummary,
 }
 
 // ---------------------------------------------------------------------------
@@ -125,6 +143,9 @@ pub struct CompressorConfig {
     /// Compression triggers when prompt tokens exceed this fraction of
     /// `context_length`.
     pub threshold_percent: f64,
+    /// Absolute cap on the trigger, in tokens: compression fires at the lower
+    /// of the ratio-based threshold and this count. `0` means no cap.
+    pub threshold_tokens_cap: u64,
     /// Number of head messages always preserved verbatim (system prompt +
     /// first turns).
     pub protect_first_n: usize,
@@ -135,6 +156,8 @@ pub struct CompressorConfig {
     pub summary_target_ratio: f64,
     /// Optional override of the auxiliary model used for summarisation.
     pub summary_model_override: Option<String>,
+    /// Context window of the model that writes the summary; `0` is unknown.
+    pub summary_window: u64,
     /// Suppress `tracing::info!` chatter — useful for batch / test runs.
     pub quiet_mode: bool,
 }
@@ -144,10 +167,12 @@ impl Default for CompressorConfig {
         Self {
             context_length: 200_000,
             threshold_percent: 0.50,
+            threshold_tokens_cap: 0,
             protect_first_n: 3,
             protect_last_n: 20,
             summary_target_ratio: 0.20,
             summary_model_override: None,
+            summary_window: 0,
             quiet_mode: false,
         }
     }
@@ -156,6 +181,34 @@ impl Default for CompressorConfig {
 // ---------------------------------------------------------------------------
 // ContextCompressor
 // ---------------------------------------------------------------------------
+
+/// Answer of [`ContextCompressor::automatic_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomaticGate {
+    /// The automatic pass may run.
+    Open,
+    /// Paused after repeated ineffective passes; `announce` is true on the
+    /// first check of a pause, the one that should tell the user.
+    Blocked { announce: bool },
+}
+
+/// Startup log line. The percentage is the real share of the window the
+/// threshold has, so a cap on the threshold shows up in it.
+fn init_log_line(
+    context_length: u64,
+    threshold_tokens: u64,
+    summary_ratio: f64,
+    tail_budget: u64,
+) -> String {
+    format!(
+        "Context compressor initialised: context_length={} threshold={} ({:.0}%) target_ratio={:.0}% tail_budget={}",
+        context_length,
+        threshold_tokens,
+        threshold_tokens as f64 * 100.0 / context_length.max(1) as f64,
+        summary_ratio * 100.0,
+        tail_budget,
+    )
+}
 
 /// Compresses conversation context when approaching the model's context
 /// limit. Mirrors `agent.context_compressor.ContextCompressor`.
@@ -171,8 +224,23 @@ pub struct ContextCompressor {
     // Dynamic state.
     compression_count: u64,
     last_prompt_tokens: u64,
+    /// `estimate_messages_tokens` of the history that `last_prompt_tokens`
+    /// measured; the difference to the history now is what the last
+    /// response did not see (tool results added since).
+    last_history_estimate: u64,
+    /// Compactions whose next real prompt still met the threshold, in a row.
+    ineffective_count: u32,
+    /// A compaction ran and no real prompt size came back yet.
+    verdict_armed: bool,
+    /// End of the pause of the automatic pass; armed on the first blocked check.
+    anti_thrash_until: Option<Instant>,
+    /// The feed note about the pause was already given.
+    block_announced: bool,
     previous_summary: Option<String>,
     failure_cooldown_until: Option<Instant>,
+    /// One-shot extra text for the next summary prompt (memory provider
+    /// notes). Kept out of the history so the system block never changes.
+    pre_compress_note: Option<String>,
 }
 
 impl ContextCompressor {
@@ -183,19 +251,38 @@ impl ContextCompressor {
     /// instance.
     pub fn new(config: CompressorConfig, auxiliary: Arc<AuxiliaryClient>) -> Self {
         let summary_ratio = config.summary_target_ratio.clamp(0.10, 0.80);
-        let threshold_tokens = (config.context_length as f64 * config.threshold_percent) as u64;
+        // A small window compresses later (reference `_effective_threshold_percent`).
+        let share = if config.context_length < SMALL_WINDOW_LIMIT {
+            config.threshold_percent.max(SMALL_WINDOW_THRESHOLD)
+        } else {
+            config.threshold_percent
+        };
+        let ratio_threshold = (config.context_length as f64 * share) as u64;
+        let mut threshold_tokens = match config.threshold_tokens_cap {
+            0 => ratio_threshold,
+            cap => ratio_threshold.min(cap),
+        };
+        // The history must reach the summary model before it is too long for it.
+        if config.summary_window > 0 {
+            threshold_tokens = threshold_tokens.min(config.summary_window);
+        }
         let target_tokens = (threshold_tokens as f64 * summary_ratio) as u64;
-        let max_summary_tokens =
+        let mut max_summary_tokens =
             ((config.context_length as f64 * 0.05) as u64).min(SUMMARY_TOKENS_CEILING);
+        // The answer takes room of the same window as the request.
+        if config.summary_window > 0 {
+            max_summary_tokens = max_summary_tokens.min(config.summary_window / 8);
+        }
 
         if !config.quiet_mode {
             tracing::info!(
-                "Context compressor initialised: context_length={} threshold={} ({:.0}%) target_ratio={:.0}% tail_budget={}",
-                config.context_length,
-                threshold_tokens,
-                config.threshold_percent * 100.0,
-                summary_ratio * 100.0,
-                target_tokens,
+                "{}",
+                init_log_line(
+                    config.context_length,
+                    threshold_tokens,
+                    summary_ratio,
+                    target_tokens
+                )
             );
         }
 
@@ -210,14 +297,31 @@ impl ContextCompressor {
             max_summary_tokens,
             compression_count: 0,
             last_prompt_tokens: 0,
+            last_history_estimate: 0,
+            ineffective_count: 0,
+            verdict_armed: false,
+            anti_thrash_until: None,
+            block_announced: false,
             previous_summary: None,
             failure_cooldown_until: None,
+            pre_compress_note: None,
         }
     }
 
     /// Total in-window threshold (tokens). Compression triggers above this.
     pub fn threshold_tokens(&self) -> u64 {
         self.threshold_tokens
+    }
+
+    /// Prompt tokens of the last request, as set by [`update_from_usage`](Self::update_from_usage).
+    pub fn last_prompt_tokens(&self) -> u64 {
+        self.last_prompt_tokens
+    }
+
+    /// Extra text for the next summary prompt only (for example memory
+    /// provider notes). Replaces a note that was set before and not used.
+    pub fn set_pre_compress_note(&mut self, note: Option<String>) {
+        self.pre_compress_note = note;
     }
 
     /// How many compactions this instance has performed.
@@ -233,6 +337,72 @@ impl ContextCompressor {
     /// Compression trigger predicate.
     pub fn should_compress(&self, current_prompt_tokens: Option<u64>) -> bool {
         current_prompt_tokens.unwrap_or(self.last_prompt_tokens) >= self.threshold_tokens
+    }
+
+    /// Take the real prompt size of a response whose request held
+    /// `history_estimate` tokens of history (`estimate_messages_tokens`).
+    /// Besides [`update_from_usage`](Self::update_from_usage) this judges the
+    /// last compaction, as the reference `_apply_real_prompt_verdict` does: a
+    /// real size still at the threshold is one strike, a size below it clears
+    /// the strikes. The system prompt and tool schemas cannot be compacted;
+    /// when they alone meet the threshold, every pass would run again.
+    pub fn record_real_prompt(&mut self, prompt_tokens: u64, history_estimate: u64) {
+        if prompt_tokens > 0 {
+            if prompt_tokens < self.threshold_tokens {
+                self.ineffective_count = 0;
+            } else if self.verdict_armed {
+                self.ineffective_count = self.ineffective_count.saturating_add(1);
+            }
+        }
+        // The flag is used up by the first real response after a pass.
+        self.verdict_armed = false;
+        self.update_from_usage(prompt_tokens);
+        self.last_history_estimate = history_estimate;
+    }
+
+    /// Size of the next request: the last real prompt plus what the history
+    /// gained since that response (tool results), never less than the last
+    /// real prompt. Without a response yet, the estimate of the history.
+    pub fn estimated_prompt_tokens(&self, history_estimate: u64) -> u64 {
+        match self.last_prompt_tokens {
+            0 => history_estimate,
+            known => known + history_estimate.saturating_sub(self.last_history_estimate),
+        }
+    }
+
+    /// After a pass: the known size minus the estimated drop of the history,
+    /// so the constant part (system prompt, tool schemas) stays in it.
+    pub fn note_compacted(&mut self, estimate_before: u64, estimate_after: u64) {
+        let known = self.estimated_prompt_tokens(estimate_before);
+        self.last_prompt_tokens =
+            known.saturating_sub(estimate_before.saturating_sub(estimate_after));
+        self.last_history_estimate = estimate_after;
+    }
+
+    /// Gate of the automatic pass (not of `/compress` or of the forced pass
+    /// after a context overflow). Two strikes stop it for
+    /// [`ANTI_THRASH_RECOVERY`]; then one probe runs (strikes go to 1), and
+    /// when that is ineffective too the pause starts again. `now` is a
+    /// parameter so a test needs no sleep.
+    pub fn automatic_gate(&mut self, now: Instant) -> AutomaticGate {
+        if self.ineffective_count < INEFFECTIVE_STRIKES_TO_BLOCK {
+            self.anti_thrash_until = None;
+            self.block_announced = false;
+            return AutomaticGate::Open;
+        }
+        match self.anti_thrash_until {
+            None => self.anti_thrash_until = Some(now + ANTI_THRASH_RECOVERY),
+            Some(until) if now >= until => {
+                self.anti_thrash_until = None;
+                self.block_announced = false;
+                self.ineffective_count = INEFFECTIVE_STRIKES_TO_BLOCK - 1;
+                return AutomaticGate::Open;
+            }
+            Some(_) => {}
+        }
+        let announce = !self.block_announced;
+        self.block_announced = true;
+        AutomaticGate::Blocked { announce }
     }
 
     // ------------------------------------------------------------------
@@ -318,7 +488,14 @@ impl ContextCompressor {
         let mut parts = Vec::with_capacity(turns.len());
         for msg in turns {
             let role = msg.role;
-            let raw_content = msg.content.clone().unwrap_or_default();
+            let mut raw_content = msg.content.clone().unwrap_or_default();
+            // The block of the latest request ends an earlier summary. The summary
+            // model must not see it: it could copy the block into its answer.
+            if is_summary_message(msg) {
+                if let Some((body, _)) = raw_content.split_once(LATEST_REQUEST_HEADER) {
+                    raw_content = body.trim_end().to_owned();
+                }
+            }
 
             let content = truncate_middle(&raw_content, CONTENT_MAX, CONTENT_HEAD, CONTENT_TAIL);
             match role {
@@ -333,7 +510,10 @@ impl ContextCompressor {
                             let mut tc_parts = Vec::with_capacity(tcs.len());
                             for tc in tcs {
                                 let args = if tc.function.arguments.len() > TOOL_ARGS_MAX {
-                                    format!("{}...", &tc.function.arguments[..TOOL_ARGS_HEAD])
+                                    format!(
+                                        "{}...",
+                                        take_chars(&tc.function.arguments, TOOL_ARGS_HEAD)
+                                    )
                                 } else {
                                     tc.function.arguments.clone()
                                 };
@@ -381,6 +561,18 @@ Write only the summary body. Do not include any preamble or prefix."
         }
     }
 
+    /// `Err(CooldownActive)` while the pause after a failed summary runs.
+    fn check_cooldown(&mut self) -> Result<(), CompressionError> {
+        if let Some(deadline) = self.failure_cooldown_until {
+            let now = Instant::now();
+            if now < deadline {
+                return Err(CompressionError::CooldownActive(deadline - now));
+            }
+            self.failure_cooldown_until = None;
+        }
+        Ok(())
+    }
+
     /// Generate a structured summary of the supplied turns using the
     /// auxiliary client.
     ///
@@ -391,17 +583,27 @@ Write only the summary body. Do not include any preamble or prefix."
         &mut self,
         turns: &[Message],
     ) -> Result<Option<String>, CompressionError> {
-        if let Some(deadline) = self.failure_cooldown_until {
-            let now = Instant::now();
-            if now < deadline {
-                return Err(CompressionError::CooldownActive(deadline - now));
-            }
-            self.failure_cooldown_until = None;
-        }
+        self.check_cooldown()?;
 
         let budget = self.compute_summary_budget(turns);
-        let block = self.serialize_for_summary(turns);
-        let prompt = self.build_summary_prompt(&block, budget);
+        let mut block = self.serialize_for_summary(turns);
+        if self.config.summary_window > 0 {
+            // Request = instructions + block + answer. A longer block (a resumed
+            // chat, a smaller summary model) keeps its start and its end.
+            let tokens = self
+                .config
+                .summary_window
+                .saturating_sub(budget * 2 + SUMMARY_PROMPT_TOKENS)
+                .max(SUMMARY_PROMPT_TOKENS);
+            let room = tokens as usize * CHARS_PER_TOKEN;
+            block = truncate_middle(&block, room, room / 3, room - room / 3);
+        }
+        let mut prompt = self.build_summary_prompt(&block, budget);
+        if let Some(note) = self.pre_compress_note.take() {
+            prompt.push_str(&format!(
+                "\n\nADDITIONAL CONTEXT FROM MEMORY PROVIDERS (keep it in the summary):\n{note}"
+            ));
+        }
 
         let mut request =
             AuxiliaryRequest::new(AuxiliaryTask::Compression, vec![Message::user(prompt)])
@@ -412,9 +614,14 @@ Write only the summary body. Do not include any preamble or prefix."
 
         match self.auxiliary.call(request).await {
             Ok(resp) => {
+                // The model can write the words of the request header itself. Cut
+                // them (and only them): two headers in one summary make
+                // `serialize_for_summary` and `request_to_carry` split at the
+                // model's header and lose the text after it. An answer of only
+                // those words is an empty summary.
                 let body = resp
                     .text()
-                    .map(|s| s.trim().to_string())
+                    .map(|s| s.replace(LATEST_REQUEST_HEADER, "").trim().to_string())
                     .unwrap_or_default();
                 if body.is_empty() {
                     self.arm_cooldown();
@@ -447,94 +654,22 @@ Write only the summary body. Do not include any preamble or prefix."
     // ------------------------------------------------------------------
 
     /// Fix orphaned tool_call / tool_result pairs after compression.
+    ///
+    /// Thin wrapper over the free [`sanitize_tool_pairs`] that keeps the
+    /// quiet-mode aware logging of the compressor.
     pub fn sanitize_tool_pairs(&self, messages: Vec<Message>) -> Vec<Message> {
-        let mut surviving_call_ids = std::collections::HashSet::new();
-        for msg in &messages {
-            if msg.role == MessageRole::Assistant {
-                if let Some(tcs) = msg.tool_calls.as_ref() {
-                    for tc in tcs {
-                        if !tc.id.is_empty() {
-                            surviving_call_ids.insert(tc.id.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut result_call_ids = std::collections::HashSet::new();
-        for msg in &messages {
-            if msg.role == MessageRole::Tool {
-                if let Some(cid) = msg.tool_call_id.as_ref() {
-                    result_call_ids.insert(cid.clone());
-                }
-            }
-        }
-
-        let orphaned_results: std::collections::HashSet<_> = result_call_ids
-            .difference(&surviving_call_ids)
-            .cloned()
-            .collect();
-        let missing_results: std::collections::HashSet<_> = surviving_call_ids
-            .difference(&result_call_ids)
-            .cloned()
-            .collect();
-
-        let messages: Vec<Message> = messages
-            .into_iter()
-            .filter(|m| {
-                !(m.role == MessageRole::Tool
-                    && m.tool_call_id
-                        .as_ref()
-                        .map(|cid| orphaned_results.contains(cid))
-                        .unwrap_or(false))
-            })
-            .collect();
-
-        if !orphaned_results.is_empty() && !self.config.quiet_mode {
-            tracing::info!(
-                "Compression sanitiser: removed {} orphaned tool result(s)",
-                orphaned_results.len()
-            );
-        }
-
-        if missing_results.is_empty() {
-            return messages;
-        }
-
-        let mut patched = Vec::with_capacity(messages.len() + missing_results.len());
-        for msg in messages.into_iter() {
-            let role = msg.role;
-            let tool_calls = msg.tool_calls.clone();
-            patched.push(msg);
-            if role == MessageRole::Assistant {
-                if let Some(tcs) = tool_calls {
-                    for tc in tcs {
-                        if missing_results.contains(&tc.id) {
-                            patched.push(Message {
-                                role: MessageRole::Tool,
-                                content: Some(
-                                    "[Result from earlier conversation — see context summary above]"
-                                        .into(),
-                                ),
-                                tool_calls: None,
-                                tool_call_id: Some(tc.id.clone()),
-                                name: None,
-                                reasoning_content: None,
-                                cache_control: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
+        let (patched, dropped, stubs) = sanitize_tool_pairs_counted(messages);
         if !self.config.quiet_mode {
-            tracing::info!(
-                "Compression sanitiser: added {} stub tool result(s)",
-                missing_results.len()
-            );
+            if dropped > 0 {
+                tracing::info!(
+                    "Compression sanitiser: removed {} orphaned tool result(s)",
+                    dropped
+                );
+            }
+            if stubs > 0 {
+                tracing::info!("Compression sanitiser: added {} stub tool result(s)", stubs);
+            }
         }
-
         patched
     }
 
@@ -624,11 +759,40 @@ Write only the summary body. Do not include any preamble or prefix."
     ///
     /// `current_tokens` is used purely for logging — pass `None` to fall
     /// back to the last tracked `prompt_tokens` value.
+    ///
+    /// When the summary cannot be produced the dropped turns are replaced by
+    /// a static marker. Use [`compress_checked`](Self::compress_checked) when
+    /// the caller must keep its history unchanged on failure.
     pub async fn compress(
         &mut self,
         messages: Vec<Message>,
         current_tokens: Option<u64>,
     ) -> Vec<Message> {
+        let original = messages.clone();
+        // The lenient pass never reports an error; keep the input as a
+        // defensive fallback instead of panicking.
+        self.compress_impl(messages, current_tokens, false)
+            .await
+            .unwrap_or(original)
+    }
+
+    /// Like [`compress`](Self::compress), but a summary failure (auxiliary
+    /// error, cooldown, empty summary) is returned as `Err` before anything
+    /// is dropped, so the caller keeps its history as it was.
+    pub async fn compress_checked(
+        &mut self,
+        messages: Vec<Message>,
+        current_tokens: Option<u64>,
+    ) -> Result<Vec<Message>, CompressionError> {
+        self.compress_impl(messages, current_tokens, true).await
+    }
+
+    async fn compress_impl(
+        &mut self,
+        messages: Vec<Message>,
+        current_tokens: Option<u64>,
+        strict: bool,
+    ) -> Result<Vec<Message>, CompressionError> {
         let n_messages = messages.len();
         let min_for_compress = self.config.protect_first_n + 3 + 1;
         if n_messages <= min_for_compress {
@@ -639,7 +803,12 @@ Write only the summary body. Do not include any preamble or prefix."
                     min_for_compress,
                 );
             }
-            return messages;
+            return Ok(messages);
+        }
+        if strict {
+            // Before the log lines below: they must not report a compression
+            // that the cooldown stops.
+            self.check_cooldown()?;
         }
 
         let display_tokens = current_tokens
@@ -664,14 +833,14 @@ Write only the summary body. Do not include any preamble or prefix."
         let compress_start = self.align_boundary_forward(&messages, self.config.protect_first_n);
         let compress_end = self.find_tail_cut_by_tokens(&messages, compress_start, None);
         if compress_start >= compress_end {
-            return messages;
+            return Ok(messages);
         }
         let turns_to_summarize: Vec<Message> = messages[compress_start..compress_end].to_vec();
 
         if !self.config.quiet_mode {
             let tail_msgs = n_messages - compress_end;
             tracing::info!(
-                "Context compression triggered ({} tokens >= {} threshold)",
+                "Context compression triggered (history ~{} tokens, threshold {} for the whole request)",
                 display_tokens,
                 self.threshold_tokens
             );
@@ -685,97 +854,74 @@ Write only the summary body. Do not include any preamble or prefix."
             );
         }
 
-        // Phase 3: generate structured summary.
-        let summary_opt: Option<String> = match self.generate_summary(&turns_to_summarize).await {
-            Ok(s) => s,
-            Err(err) => {
-                if !self.config.quiet_mode {
-                    tracing::warn!("Summary generation error (using fallback): {err}");
+        // Phase 3: generate structured summary. A strict pass fails here,
+        // before anything is dropped; a lenient pass uses a static marker.
+        let summary: String = match self.generate_summary(&turns_to_summarize).await {
+            Ok(Some(s)) => s,
+            Ok(None) if strict => return Err(CompressionError::EmptySummary),
+            Err(err) if strict => return Err(err),
+            outcome => {
+                if let Err(err) = outcome {
+                    if !self.config.quiet_mode {
+                        tracing::warn!("Summary generation error (using fallback): {err}");
+                    }
                 }
-                None
+                if !self.config.quiet_mode {
+                    tracing::warn!(
+                        "Summary generation failed — inserting static fallback context marker"
+                    );
+                }
+                let n_dropped = compress_end - compress_start;
+                format!(
+                    "{SUMMARY_PREFIX}\nSummary generation was unavailable. {n_dropped} \
+                     conversation turns were removed to free context space but could not be \
+                     summarized. The removed turns contained earlier work in this session. \
+                     Continue based on the recent messages below and the current state of \
+                     any files or resources."
+                )
             }
         };
 
-        // Phase 4: assemble the compressed message list.
+        // The current request can sit in the summarized part of a long tool
+        // loop; the model must then continue from its words, not a paraphrase.
+        let summary = match request_to_carry(&messages, compress_start..compress_end) {
+            Some(text) => {
+                let limit = (self.tail_token_budget as usize).saturating_mul(CHARS_PER_TOKEN);
+                // The summary model never saw the block of an earlier summary
+                // (`serialize_for_summary` drops it), so the summary stays whole.
+                format!(
+                    "{}\n\n{LATEST_REQUEST_HEADER}\n{}",
+                    summary.trim_end(),
+                    take_chars(&text, limit)
+                )
+            }
+            None => summary,
+        };
+
+        // Phase 4: assemble the compressed message list. The head is kept
+        // byte for byte (the system text feeds the provider prompt cache),
+        // and the summary is always a user message: a system-role summary
+        // would change the system block and an assistant-role one is not
+        // something the user said.
         let mut compressed: Vec<Message> = Vec::with_capacity(messages.len());
-        for i in 0..compress_start {
-            let mut msg = messages[i].clone();
-            if i == 0 && msg.role == MessageRole::System && self.compression_count == 0 {
-                let extra = "\n\n[Note: Some earlier conversation turns have been compacted into a handoff summary to preserve context space. The current session state may still reflect earlier work, so build on that summary and state rather than re-doing work.]";
-                let new_content = msg.content.unwrap_or_default() + extra;
-                msg.content = Some(new_content);
-            }
-            compressed.push(msg);
-        }
-
-        let n_dropped = compress_end - compress_start;
-        let summary = summary_opt.unwrap_or_else(|| {
-            if !self.config.quiet_mode {
-                tracing::warn!(
-                    "Summary generation failed — inserting static fallback context marker"
-                );
-            }
-            format!(
-                "{SUMMARY_PREFIX}\nSummary generation was unavailable. {n_dropped} \
-                 conversation turns were removed to free context space but could not be \
-                 summarized. The removed turns contained earlier work in this session. \
-                 Continue based on the recent messages below and the current state of \
-                 any files or resources."
-            )
+        compressed.extend(messages[..compress_start].iter().cloned());
+        compressed.push(Message {
+            role: MessageRole::User,
+            content: Some(summary),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            cache_control: None,
+            reasoning_signature: None,
+            sent_at: None,
+            finish_reason: None,
         });
-
-        let last_head_role = compress_start
-            .checked_sub(1)
-            .map(|i| messages[i].role)
-            .unwrap_or(MessageRole::User);
-        let first_tail_role = if compress_end < n_messages {
-            messages[compress_end].role
-        } else {
-            MessageRole::User
-        };
-
-        let mut summary_role =
-            if matches!(last_head_role, MessageRole::Assistant | MessageRole::Tool) {
-                MessageRole::User
-            } else {
-                MessageRole::Assistant
-            };
-        let mut merge_summary_into_tail = false;
-        if summary_role == first_tail_role {
-            let flipped = if summary_role == MessageRole::User {
-                MessageRole::Assistant
-            } else {
-                MessageRole::User
-            };
-            if flipped != last_head_role {
-                summary_role = flipped;
-            } else {
-                merge_summary_into_tail = true;
-            }
-        }
-        if !merge_summary_into_tail {
-            compressed.push(Message {
-                role: summary_role,
-                content: Some(summary.clone()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-                cache_control: None,
-            });
-        }
-
-        for i in compress_end..n_messages {
-            let mut msg = messages[i].clone();
-            if merge_summary_into_tail && i == compress_end {
-                let original = msg.content.unwrap_or_default();
-                msg.content = Some(format!("{summary}\n\n{original}"));
-                merge_summary_into_tail = false;
-            }
-            compressed.push(msg);
-        }
+        compressed.extend(messages[compress_end..].iter().cloned());
 
         self.compression_count += 1;
+        // The next real prompt size tells whether this pass was enough.
+        self.verdict_armed = true;
         let compressed = self.sanitize_tool_pairs(compressed);
 
         if !self.config.quiet_mode {
@@ -792,7 +938,7 @@ Write only the summary body. Do not include any preamble or prefix."
 
         // Quiet the unused `messages` lint when min_tail forces a no-op above.
         drop(messages);
-        compressed
+        Ok(compressed)
     }
 }
 
@@ -808,6 +954,170 @@ const COMPACTION_TEMPLATE: &str = "## Goal\n[What the user is trying to accompli
 ## Next Steps\n[What needs to happen next to continue the work]\n\n\
 ## Critical Context\n[Any specific values, error messages, configuration details, or data that would be lost without explicit preservation]\n\n\
 ## Tools & Patterns\n[Which tools were used, how they were used effectively, and any tool-specific discoveries]";
+
+const STUB_TOOL_RESULT: &str = "[Result from earlier conversation — see context summary above]";
+
+/// Repair tool_call / tool_result structure of a request history.
+///
+/// Guarantees for the returned list (what Anthropic requires, and OpenAI
+/// style APIs accept too):
+/// - every tool result follows the assistant message that issued its call;
+///   a result with an unknown id, no id, or one that comes before its call
+///   is dropped;
+/// - the results of an assistant message sit directly after it, in call
+///   order (a displaced result is moved next to its call);
+/// - a call without a result gets a stub result right after the assistant.
+///
+/// Returns the list plus the number of dropped results and added stubs.
+fn sanitize_tool_pairs_counted(messages: Vec<Message>) -> (Vec<Message>, usize, usize) {
+    use std::collections::HashMap;
+
+    let n = messages.len();
+    // Positions of tool results per call id, ascending.
+    let mut results_by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, m) in messages.iter().enumerate() {
+        if m.role == MessageRole::Tool {
+            if let Some(id) = m.tool_call_id.as_deref() {
+                results_by_id.entry(id).or_default().push(i);
+            }
+        }
+    }
+
+    let mut claimed = vec![false; n];
+    let mut out: Vec<Message> = Vec::with_capacity(n);
+    let mut stubs = 0usize;
+    for (i, m) in messages.iter().enumerate() {
+        match m.role {
+            // Emitted right after the assistant that owns it, or dropped.
+            MessageRole::Tool => {}
+            MessageRole::Assistant if m.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) => {
+                out.push(m.clone());
+                for tc in m.tool_calls.iter().flatten() {
+                    if tc.id.is_empty() {
+                        continue;
+                    }
+                    let found = results_by_id
+                        .get(tc.id.as_str())
+                        .and_then(|pos| pos.iter().copied().find(|&j| j > i && !claimed[j]));
+                    match found {
+                        Some(j) => {
+                            claimed[j] = true;
+                            out.push(messages[j].clone());
+                        }
+                        None => {
+                            stubs += 1;
+                            out.push(Message {
+                                role: MessageRole::Tool,
+                                content: Some(STUB_TOOL_RESULT.into()),
+                                tool_calls: None,
+                                tool_call_id: Some(tc.id.clone()),
+                                name: None,
+                                reasoning_content: None,
+                                cache_control: None,
+                                reasoning_signature: None,
+                                sent_at: None,
+                                finish_reason: None,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => out.push(m.clone()),
+        }
+    }
+
+    let dropped = messages
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| m.role == MessageRole::Tool && !claimed[*i])
+        .count();
+    (out, dropped, stubs)
+}
+
+/// Repair tool_call / tool_result pairs so that no request carries a result
+/// without its call (HTTP 400 on Anthropic). See [`sanitize_tool_pairs_counted`]
+/// for the guarantees. Run it on every history before it goes to a provider.
+pub fn sanitize_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
+    sanitize_tool_pairs_counted(messages).0
+}
+
+/// Result of one compression pass started by the agent loop or by `/compress`.
+#[derive(Debug, Clone)]
+pub struct CompressionOutcome {
+    /// History after the pass; equal to the input when `compacted` is false.
+    pub messages: Vec<Message>,
+    /// Estimated tokens of the history before the pass.
+    pub tokens_before: u64,
+    /// Estimated tokens of the history after the pass.
+    pub tokens_after: u64,
+    /// Whether a summary replaced part of the history.
+    pub compacted: bool,
+}
+
+impl CompressionOutcome {
+    /// Feed note shown to the user after a successful pass.
+    pub fn note(&self) -> String {
+        compression_note(self.tokens_before, self.tokens_after)
+    }
+}
+
+/// Feed note «сжато: было X, стало Y токенов» (X and Y are estimates).
+pub fn compression_note(tokens_before: u64, tokens_after: u64) -> String {
+    format!("сжато: было {tokens_before}, стало {tokens_after} токенов")
+}
+
+/// Feed note for a failed pass: the history was not changed.
+pub fn compression_failure_note(err: &CompressionError) -> String {
+    format!("сжатие не выполнено: {err}; история не изменена")
+}
+
+/// Feed note when the automatic pass is paused: the passes did not bring the
+/// request under the threshold, so the part that cannot be compacted is big.
+pub fn compression_paused_note() -> String {
+    format!(
+        "автосжатие приостановлено на {} с: после двух сжатий запрос всё ещё не меньше порога \
+         (системный промпт и схемы инструментов не сжимаются); /compress работает",
+        ANTI_THRASH_RECOVERY.as_secs()
+    )
+}
+
+fn is_summary_message(m: &Message) -> bool {
+    m.role == MessageRole::User
+        && m.content.as_deref().is_some_and(|c| {
+            let c = c.trim_start();
+            c.starts_with(SUMMARY_PREFIX) || c.starts_with(LEGACY_SUMMARY_PREFIX)
+        })
+}
+
+/// Index of the last user message that a person wrote: a summary message
+/// (also the fallback marker) is a user message too, but not a request.
+fn last_user_request_index(messages: &[Message]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|m| m.role == MessageRole::User && !is_summary_message(m))
+}
+
+/// The user request that a pass inside `summarized` would drop from view. A
+/// person's message after the last summary wins. Without one, the request
+/// lives in the block that an earlier pass appended to that summary; the new
+/// summary takes it over, or the second pass of one tool loop would lose it.
+fn request_to_carry(messages: &[Message], summarized: std::ops::Range<usize>) -> Option<String> {
+    let real = last_user_request_index(messages);
+    let last_summary = messages.iter().rposition(is_summary_message);
+    if let Some(idx) = last_summary.filter(|s| real.is_none_or(|r| r < *s)) {
+        let carried = summarized
+            .contains(&idx)
+            .then(|| messages[idx].content.as_deref())
+            .flatten()
+            .and_then(|c| c.split_once(LATEST_REQUEST_HEADER))
+            .map(|(_, rest)| rest.strip_prefix('\n').unwrap_or(rest).to_owned());
+        if carried.is_some() {
+            return carried;
+        }
+    }
+    real.filter(|r| summarized.contains(r))
+        .and_then(|r| messages[r].content.clone())
+}
 
 /// Normalise summary text to the current compaction handoff format,
 /// stripping any legacy / current prefix already present.
@@ -875,7 +1185,7 @@ fn take_chars_back(s: &str, n: usize) -> String {
     s[start..].to_string()
 }
 
-fn estimate_messages_tokens(messages: &[Message]) -> u64 {
+pub fn estimate_messages_tokens(messages: &[Message]) -> u64 {
     let mut total: usize = 0;
     for msg in messages {
         total += content_len(msg) + 10;
@@ -914,6 +1224,9 @@ mod tests {
             name: None,
             reasoning_content: None,
             cache_control: None,
+            reasoning_signature: None,
+            sent_at: None,
+            finish_reason: None,
         }
     }
 
@@ -926,6 +1239,9 @@ mod tests {
             name: None,
             reasoning_content: None,
             cache_control: None,
+            reasoning_signature: None,
+            sent_at: None,
+            finish_reason: None,
         }
     }
 
@@ -944,6 +1260,9 @@ mod tests {
             name: None,
             reasoning_content: None,
             cache_control: None,
+            reasoning_signature: None,
+            sent_at: None,
+            finish_reason: None,
         }
     }
 
@@ -951,6 +1270,7 @@ mod tests {
     struct CannedSummaryProvider {
         canned: String,
         calls: Mutex<usize>,
+        prompt: Mutex<String>,
     }
 
     impl CannedSummaryProvider {
@@ -958,10 +1278,14 @@ mod tests {
             Arc::new(Self {
                 canned: canned.into(),
                 calls: Mutex::new(0),
+                prompt: Mutex::default(),
             })
         }
         fn call_count(&self) -> usize {
             *self.calls.lock().unwrap()
+        }
+        fn last_prompt(&self) -> String {
+            self.prompt.lock().unwrap().clone()
         }
     }
 
@@ -969,7 +1293,7 @@ mod tests {
     impl LlmProvider for CannedSummaryProvider {
         async fn chat_completion(
             &self,
-            _messages: &[Message],
+            messages: &[Message],
             _tools: &[ToolSchema],
             _max_tokens: Option<u32>,
             _temperature: Option<f64>,
@@ -977,6 +1301,10 @@ mod tests {
             _extra_body: Option<&serde_json::Value>,
         ) -> Result<LlmResponse, AgentError> {
             *self.calls.lock().unwrap() += 1;
+            *self.prompt.lock().unwrap() = messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect();
             Ok(LlmResponse {
                 message: Message {
                     role: MessageRole::Assistant,
@@ -986,6 +1314,9 @@ mod tests {
                     name: None,
                     reasoning_content: None,
                     cache_control: None,
+                    reasoning_signature: None,
+                    sent_at: None,
+                    finish_reason: None,
                 },
                 finish_reason: Some("stop".into()),
                 model: model.unwrap_or("test").to_string(),
@@ -994,7 +1325,63 @@ mod tests {
                     completion_tokens: 1,
                     total_tokens: 2,
                     estimated_cost: None,
+                    ..Default::default()
                 }),
+            })
+        }
+        fn chat_completion_stream(
+            &self,
+            _m: &[Message],
+            _t: &[ToolSchema],
+            _x: Option<u32>,
+            _temp: Option<f64>,
+            _model: Option<&str>,
+            _eb: Option<&serde_json::Value>,
+        ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+            Box::pin(futures::stream::empty())
+        }
+    }
+
+    /// Like `CannedSummaryProvider`, and keeps the text of every prompt it got.
+    struct RecordingSummaryProvider {
+        canned: String,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl RecordingSummaryProvider {
+        fn new(canned: impl Into<String>) -> Arc<Self> {
+            Arc::new(Self {
+                canned: canned.into(),
+                prompts: Mutex::new(Vec::new()),
+            })
+        }
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for RecordingSummaryProvider {
+        async fn chat_completion(
+            &self,
+            messages: &[Message],
+            _tools: &[ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> Result<LlmResponse, AgentError> {
+            let prompt = messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.prompts.lock().unwrap().push(prompt);
+            Ok(LlmResponse {
+                message: msg(MessageRole::Assistant, &self.canned),
+                finish_reason: Some("stop".into()),
+                model: model.unwrap_or("test").to_string(),
+                usage: None,
             })
         }
         fn chat_completion_stream(
@@ -1087,15 +1474,90 @@ mod tests {
     #[test]
     fn should_compress_respects_threshold() {
         let cfg = CompressorConfig {
-            context_length: 100_000,
+            context_length: 1_000_000,
             threshold_percent: 0.5,
+            threshold_tokens_cap: 0,
             ..quiet_config()
         };
         let compressor =
             ContextCompressor::new(cfg, aux_with_provider(CannedSummaryProvider::new("x")));
-        assert!(!compressor.should_compress(Some(40_000)));
-        assert!(compressor.should_compress(Some(50_000)));
-        assert!(compressor.should_compress(Some(60_000)));
+        assert!(!compressor.should_compress(Some(400_000)));
+        assert!(compressor.should_compress(Some(500_000)));
+        assert!(compressor.should_compress(Some(600_000)));
+    }
+
+    fn threshold_for(context_length: u64, threshold_tokens_cap: u64) -> u64 {
+        let cfg = CompressorConfig {
+            context_length,
+            threshold_tokens_cap,
+            ..quiet_config()
+        };
+        ContextCompressor::new(cfg, aux_with_provider(CannedSummaryProvider::new("x")))
+            .threshold_tokens()
+    }
+
+    #[test]
+    fn threshold_is_the_lower_of_the_window_share_and_the_cap() {
+        assert_eq!(threshold_for(1_000_000, 100_000), 100_000);
+        assert_eq!(threshold_for(1_000_000, 900_000), 500_000);
+        assert_eq!(threshold_for(200_000, 100_000), 100_000);
+        // Under 512K the share is 0.75.
+        assert_eq!(threshold_for(64_000, 100_000), 48_000);
+    }
+
+    #[tokio::test]
+    async fn the_summary_request_fits_the_window_of_the_summary_model() {
+        let provider = CannedSummaryProvider::new("short summary");
+        let cfg = CompressorConfig {
+            context_length: 1_000_000,
+            summary_window: 16_000,
+            ..quiet_config()
+        };
+        let mut compressor = ContextCompressor::new(cfg, aux_with_provider(provider.clone()));
+        assert_eq!(compressor.threshold_tokens(), 16_000);
+        // 60 messages of 5000 chars: 75000 tokens, far over the summary window.
+        let turns: Vec<Message> = (0..60)
+            .map(|i| Message::user(format!("turn {i} {}", "x".repeat(5_000))))
+            .collect();
+
+        compressor.generate_summary(&turns).await.unwrap();
+
+        let sent = provider.last_prompt();
+        assert!(sent.len() / CHARS_PER_TOKEN < 16_000, "{}", sent.len());
+        assert!(sent.contains("turn 0 ") && sent.contains("turn 59 "));
+    }
+
+    #[test]
+    fn zero_cap_leaves_half_the_window() {
+        assert_eq!(threshold_for(1_000_000, 0), 500_000);
+    }
+
+    #[test]
+    fn default_config_has_no_cap() {
+        assert_eq!(CompressorConfig::default().threshold_tokens_cap, 0);
+    }
+
+    #[test]
+    fn log_line_prints_the_real_share_of_the_window() {
+        let line = init_log_line(1_000_000, 100_000, 0.20, 20_000);
+        assert!(
+            line.contains("context_length=1000000 threshold=100000 (10%)"),
+            "{line}"
+        );
+        let line = init_log_line(200_000, 100_000, 0.20, 20_000);
+        assert!(line.contains("threshold=100000 (50%)"), "{line}");
+    }
+
+    #[test]
+    fn tail_budget_follows_the_capped_threshold() {
+        let cfg = CompressorConfig {
+            context_length: 1_000_000,
+            threshold_tokens_cap: 100_000,
+            ..quiet_config()
+        };
+        let compressor =
+            ContextCompressor::new(cfg, aux_with_provider(CannedSummaryProvider::new("x")));
+        assert_eq!(compressor.tail_token_budget, 20_000);
     }
 
     #[test]
@@ -1167,6 +1629,24 @@ mod tests {
         assert!(block.contains("fs_write"));
         assert!(block.contains("a.txt"));
         assert!(block.contains("[TOOL RESULT c1]: ok"));
+    }
+
+    #[test]
+    fn serialize_cuts_russian_tool_arguments_on_a_char_boundary() {
+        let cfg = quiet_config();
+        let compressor =
+            ContextCompressor::new(cfg, aux_with_provider(CannedSummaryProvider::new("x")));
+        // One ASCII byte shifts every Cyrillic letter to an odd offset, so byte
+        // TOOL_ARGS_HEAD (even) falls inside a two-byte letter.
+        let args = format!("a{}", "я".repeat(TOOL_ARGS_MAX));
+        assert!(args.len() > TOOL_ARGS_MAX);
+        assert!(!args.is_char_boundary(TOOL_ARGS_HEAD));
+        let turns = vec![assistant_with_tool_call("c1", "fs_write", &args)];
+        let block = compressor.serialize_for_summary(&turns);
+        let kept = "я".repeat(TOOL_ARGS_HEAD / 2 - 1);
+        assert!(block.contains(&format!("fs_write(a{kept}")));
+        assert!(block.contains("я...)"));
+        assert!(!block.contains(&"я".repeat(TOOL_ARGS_HEAD / 2 + 2)));
     }
 
     #[test]
@@ -1254,6 +1734,79 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("Result from earlier conversation"));
+    }
+
+    // ---------- boundary alignment ----------
+
+    #[test]
+    fn sanitiser_drops_result_that_precedes_its_call() {
+        let cfg = quiet_config();
+        let compressor =
+            ContextCompressor::new(cfg, aux_with_provider(CannedSummaryProvider::new("x")));
+        let messages = vec![
+            msg(MessageRole::System, "sys"),
+            tool_msg("c1", "early result"),
+            assistant_with_tool_call("c1", "shell", "ls"),
+            msg(MessageRole::User, "next?"),
+        ];
+        let out = compressor.sanitize_tool_pairs(messages);
+        let call_pos = out
+            .iter()
+            .position(|m| m.role == MessageRole::Assistant)
+            .expect("assistant call kept");
+        let result_pos = out
+            .iter()
+            .position(|m| m.role == MessageRole::Tool)
+            .expect("a result for c1 is present");
+        assert!(call_pos < result_pos, "result must come after its call");
+        assert_eq!(
+            out[result_pos].content.as_deref(),
+            Some("[Result from earlier conversation — see context summary above]"),
+            "the early result is replaced by a stub"
+        );
+    }
+
+    #[test]
+    fn free_sanitiser_keeps_valid_pairs_in_place() {
+        let messages = vec![
+            msg(MessageRole::System, "sys"),
+            msg(MessageRole::User, "hi"),
+            assistant_with_tool_call("c1", "shell", "ls"),
+            tool_msg("c1", "ok"),
+            msg(MessageRole::Assistant, "done"),
+        ];
+        let out = sanitize_tool_pairs(messages.clone());
+        assert_eq!(out, messages);
+    }
+
+    #[test]
+    fn free_sanitiser_moves_displaced_result_next_to_its_call() {
+        let messages = vec![
+            msg(MessageRole::User, "hi"),
+            assistant_with_tool_call("c1", "shell", "ls"),
+            msg(MessageRole::User, "interjection"),
+            tool_msg("c1", "late result"),
+        ];
+        let out = sanitize_tool_pairs(messages);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[1].role, MessageRole::Assistant);
+        assert_eq!(out[2].role, MessageRole::Tool);
+        assert_eq!(out[2].content.as_deref(), Some("late result"));
+        assert_eq!(out[3].content.as_deref(), Some("interjection"));
+    }
+
+    #[test]
+    fn free_sanitiser_drops_leading_orphan_and_result_without_id() {
+        let mut no_id = tool_msg("x", "no id");
+        no_id.tool_call_id = None;
+        let messages = vec![
+            tool_msg("gone", "orphan at the start"),
+            no_id,
+            msg(MessageRole::User, "hi"),
+        ];
+        let out = sanitize_tool_pairs(messages);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, MessageRole::User);
     }
 
     // ---------- boundary alignment ----------
@@ -1407,5 +1960,684 @@ mod tests {
             })
             .expect("static fallback banner missing");
         assert!(banner.contains(SUMMARY_PREFIX));
+    }
+
+    fn long_history(turn_chars: usize) -> Vec<Message> {
+        let mut messages = vec![msg(MessageRole::System, "sys prompt")];
+        for i in 0..30 {
+            messages.push(msg(
+                if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                &format!("turn {i}: {}", "z".repeat(turn_chars)),
+            ));
+        }
+        messages
+    }
+
+    fn small_window_config() -> CompressorConfig {
+        CompressorConfig {
+            context_length: 10_000,
+            threshold_percent: 0.5,
+            protect_first_n: 1,
+            protect_last_n: 3,
+            ..quiet_config()
+        }
+    }
+
+    #[tokio::test]
+    async fn compress_checked_keeps_history_on_summary_failure() {
+        let provider = Arc::new(FailingProvider);
+        let mut compressor =
+            ContextCompressor::new(small_window_config(), aux_with_provider(provider));
+        let messages = long_history(400);
+
+        let err = compressor
+            .compress_checked(messages.clone(), Some(60_000))
+            .await
+            .expect_err("auxiliary failure must be reported");
+
+        assert!(matches!(err, CompressionError::Auxiliary(_)), "got {err:?}");
+        assert_eq!(compressor.compression_count(), 0, "nothing was compacted");
+        // The caller still owns `messages`: a failed pass inserts no marker.
+        assert!(!messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("Summary generation was unavailable")));
+    }
+
+    #[tokio::test]
+    async fn compress_checked_reports_cooldown_after_failure() {
+        let mut compressor = ContextCompressor::new(
+            CompressorConfig {
+                quiet_mode: false,
+                ..small_window_config()
+            },
+            aux_with_provider(Arc::new(FailingProvider)),
+        );
+        let messages = long_history(400);
+        let _ = compressor
+            .compress_checked(messages.clone(), Some(60_000))
+            .await;
+        let (result, log) = crate::agent_loop::stream_interrupt_tests::logged(
+            compressor.compress_checked(messages, Some(60_000)),
+        )
+        .await;
+        let err = result.expect_err("cooldown must be reported");
+        assert!(
+            matches!(err, CompressionError::CooldownActive(_)),
+            "got {err:?}"
+        );
+        assert_eq!(log, "", "nothing is compressed, so no line says it is");
+    }
+
+    #[tokio::test]
+    async fn compress_summary_is_user_message_and_system_text_is_unchanged() {
+        let provider = CannedSummaryProvider::new("Goal: keep going.");
+        let mut compressor =
+            ContextCompressor::new(small_window_config(), aux_with_provider(provider));
+        let messages = long_history(400);
+
+        let out = compressor
+            .compress_checked(messages.clone(), Some(60_000))
+            .await
+            .expect("summary succeeds");
+
+        // System text is byte for byte the same: the prompt cache lives on it.
+        assert_eq!(out[0].role, MessageRole::System);
+        assert_eq!(out[0].content, messages[0].content);
+        // The summary follows the head as a user message with the prefix.
+        assert_eq!(out[1].role, MessageRole::User);
+        let body = out[1].content.as_deref().unwrap_or("");
+        assert!(body.starts_with(SUMMARY_PREFIX), "got: {body}");
+        assert!(body.contains("Goal: keep going."));
+        // No other system message appears.
+        assert_eq!(
+            out.iter().filter(|m| m.role == MessageRole::System).count(),
+            1
+        );
+        assert!(out.len() < messages.len());
+    }
+
+    #[tokio::test]
+    async fn compress_lenient_fallback_marker_is_also_a_user_message() {
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(Arc::new(FailingProvider)),
+        );
+        let out = compressor.compress(long_history(400), Some(60_000)).await;
+        let marker = out
+            .iter()
+            .find(|m| {
+                m.content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Summary generation was unavailable")
+            })
+            .expect("fallback marker");
+        assert_eq!(marker.role, MessageRole::User);
+        assert_eq!(out[0].content.as_deref(), Some("sys prompt"));
+    }
+
+    #[tokio::test]
+    async fn compress_keeps_tool_call_with_results_and_starts_tail_on_no_tool() {
+        let provider = CannedSummaryProvider::new("Goal: keep going.");
+        let mut compressor =
+            ContextCompressor::new(small_window_config(), aux_with_provider(provider));
+        let mut messages = long_history(400);
+        // Tail: an assistant call with two parallel results, then a reply.
+        messages.push(msg(MessageRole::User, "read two files"));
+        messages.push(Message {
+            role: MessageRole::Assistant,
+            content: None,
+            tool_calls: Some(vec![
+                ToolCall {
+                    id: "ta".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                },
+                ToolCall {
+                    id: "tb".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                },
+            ]),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            cache_control: None,
+            reasoning_signature: None,
+            sent_at: None,
+            finish_reason: None,
+        });
+        messages.push(tool_msg("ta", "a body"));
+        messages.push(tool_msg("tb", "b body"));
+        messages.push(msg(MessageRole::Assistant, "done"));
+
+        let out = compressor
+            .compress_checked(messages, Some(60_000))
+            .await
+            .expect("summary succeeds");
+
+        // First message after the summary is not a tool result.
+        assert_ne!(out[2].role, MessageRole::Tool);
+        let call_ids: Vec<&str> = out
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().flatten())
+            .map(|tc| tc.id.as_str())
+            .collect();
+        let result_ids: Vec<&str> = out
+            .iter()
+            .filter(|m| m.role == MessageRole::Tool)
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(call_ids, result_ids);
+    }
+
+    #[tokio::test]
+    async fn compress_pre_compress_note_goes_into_prompt_not_history() {
+        struct EchoPromptProvider {
+            prompts: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl LlmProvider for EchoPromptProvider {
+            async fn chat_completion(
+                &self,
+                messages: &[Message],
+                _t: &[ToolSchema],
+                _x: Option<u32>,
+                _temp: Option<f64>,
+                _model: Option<&str>,
+                _eb: Option<&serde_json::Value>,
+            ) -> Result<LlmResponse, AgentError> {
+                self.prompts.lock().unwrap().push(
+                    messages
+                        .iter()
+                        .filter_map(|m| m.content.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                Ok(LlmResponse {
+                    message: Message {
+                        role: MessageRole::Assistant,
+                        content: Some("Goal: x".into()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        reasoning_content: None,
+                        cache_control: None,
+                        reasoning_signature: None,
+                        sent_at: None,
+                        finish_reason: None,
+                    },
+                    finish_reason: Some("stop".into()),
+                    model: "test".into(),
+                    usage: None,
+                })
+            }
+            fn chat_completion_stream(
+                &self,
+                _m: &[Message],
+                _t: &[ToolSchema],
+                _x: Option<u32>,
+                _temp: Option<f64>,
+                _model: Option<&str>,
+                _eb: Option<&serde_json::Value>,
+            ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
+                Box::pin(futures::stream::empty())
+            }
+        }
+
+        let provider = Arc::new(EchoPromptProvider {
+            prompts: Mutex::new(Vec::new()),
+        });
+        let mut compressor =
+            ContextCompressor::new(small_window_config(), aux_with_provider(provider.clone()));
+        compressor.set_pre_compress_note(Some("remember: the deploy key is rotated".into()));
+        let out = compressor
+            .compress_checked(long_history(400), Some(60_000))
+            .await
+            .expect("summary succeeds");
+
+        let prompts = provider.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("remember: the deploy key is rotated"));
+        assert!(!out.iter().any(|m| m
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("deploy key is rotated")));
+    }
+
+    // ---------- gate against endless compaction ----------
+
+    #[tokio::test]
+    async fn two_ineffective_passes_pause_the_automatic_pass_until_one_probe() {
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: x")),
+        );
+        let over = compressor.threshold_tokens() + 4_000;
+        let t0 = Instant::now();
+        assert_eq!(compressor.automatic_gate(t0), AutomaticGate::Open);
+
+        // Pass 1, then a real prompt that still meets the threshold: strike 1.
+        compressor
+            .compress_checked(long_history(400), None)
+            .await
+            .expect("pass 1");
+        compressor.record_real_prompt(over, 0);
+        assert_eq!(compressor.automatic_gate(t0), AutomaticGate::Open);
+
+        // Pass 2, same verdict: strike 2, the pause starts and says so once.
+        compressor
+            .compress_checked(long_history(400), None)
+            .await
+            .expect("pass 2");
+        compressor.record_real_prompt(over, 0);
+        let announce = AutomaticGate::Blocked { announce: true };
+        let silent = AutomaticGate::Blocked { announce: false };
+        assert_eq!(compressor.automatic_gate(t0), announce);
+        assert_eq!(
+            compressor.automatic_gate(t0 + Duration::from_secs(1)),
+            silent
+        );
+        assert_eq!(
+            compressor.automatic_gate(t0 + Duration::from_secs(299)),
+            silent
+        );
+
+        // After 300 s one probe runs; when it is ineffective too, the pause
+        // starts again and announces again.
+        let later = t0 + Duration::from_secs(301);
+        assert_eq!(compressor.automatic_gate(later), AutomaticGate::Open);
+        compressor
+            .compress_checked(long_history(400), None)
+            .await
+            .expect("probe");
+        compressor.record_real_prompt(over, 0);
+        assert_eq!(compressor.automatic_gate(later), announce);
+        assert_eq!(compressor.automatic_gate(later), silent);
+    }
+
+    #[tokio::test]
+    async fn a_real_prompt_below_the_threshold_clears_the_strikes() {
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: x")),
+        );
+        let over = compressor.threshold_tokens() + 1;
+        let now = Instant::now();
+        for _ in 0..2 {
+            compressor
+                .compress_checked(long_history(400), None)
+                .await
+                .expect("pass");
+            compressor.record_real_prompt(over, 0);
+        }
+        assert_ne!(compressor.automatic_gate(now), AutomaticGate::Open);
+
+        compressor.record_real_prompt(compressor.threshold_tokens() - 1, 0);
+
+        assert_eq!(compressor.automatic_gate(now), AutomaticGate::Open);
+        // A size over the threshold without a pass before it is no strike.
+        compressor.record_real_prompt(over, 0);
+        compressor.record_real_prompt(over, 0);
+        assert_eq!(compressor.automatic_gate(now), AutomaticGate::Open);
+    }
+
+    // ---------- size of the next request ----------
+
+    #[test]
+    fn next_request_size_adds_the_history_growth_and_compaction_keeps_the_constant_part() {
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("x")),
+        );
+        // No response yet: only the history is known.
+        assert_eq!(compressor.estimated_prompt_tokens(7_000), 7_000);
+
+        // 30K real prompt for 20K of history: 10K is the constant part.
+        compressor.record_real_prompt(30_000, 20_000);
+        assert_eq!(compressor.estimated_prompt_tokens(25_000), 35_000);
+        assert_eq!(
+            compressor.estimated_prompt_tokens(15_000),
+            30_000,
+            "a smaller estimate never lowers the real size"
+        );
+
+        // The pass drops 20K of 25K: the constant part and 5K remain.
+        compressor.note_compacted(25_000, 5_000);
+        assert_eq!(compressor.last_prompt_tokens(), 15_000);
+        assert_eq!(compressor.estimated_prompt_tokens(6_000), 16_000);
+    }
+
+    // ---------- the current user request ----------
+
+    /// A user request, then `pairs` tool calls with big results.
+    fn request_then_tool_loop(request: &str, pairs: usize) -> Vec<Message> {
+        let mut messages = vec![
+            msg(MessageRole::System, "sys prompt"),
+            msg(MessageRole::User, "старый вопрос"),
+            msg(MessageRole::Assistant, "старый ответ"),
+            msg(MessageRole::User, request),
+        ];
+        for i in 0..pairs {
+            let id = format!("call_{i}");
+            messages.push(assistant_with_tool_call(&id, "read_file", "{}"));
+            messages.push(tool_msg(&id, &"z".repeat(2_000)));
+        }
+        messages
+    }
+
+    fn summary_text(out: &[Message]) -> &str {
+        out.iter()
+            .filter_map(|m| m.content.as_deref())
+            .find(|c| c.starts_with(SUMMARY_PREFIX))
+            .expect("summary message")
+    }
+
+    #[tokio::test]
+    async fn summary_carries_the_latest_user_request_verbatim() {
+        let request = "Перепиши модуль оплаты и добавь тесты на возврат";
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: paraphrase")),
+        );
+
+        let out = compressor
+            .compress_checked(request_then_tool_loop(request, 12), None)
+            .await
+            .expect("summary succeeds");
+
+        assert!(
+            !out.iter().any(|m| m.content.as_deref() == Some(request)),
+            "the request itself was summarized away"
+        );
+        let summary = summary_text(&out);
+        assert!(
+            summary.ends_with(&format!("{LATEST_REQUEST_HEADER}\n{request}")),
+            "got: {summary}"
+        );
+        assert!(summary.contains("Goal: paraphrase"));
+    }
+
+    #[tokio::test]
+    async fn latest_user_request_is_cut_to_the_tail_budget_on_a_char_boundary() {
+        let request = "я".repeat(10_000);
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: x")),
+        );
+        let limit = compressor.tail_token_budget as usize * CHARS_PER_TOKEN;
+
+        let out = compressor
+            .compress_checked(request_then_tool_loop(&request, 12), None)
+            .await
+            .expect("summary succeeds");
+
+        let summary = summary_text(&out);
+        let copied = summary
+            .split_once(&format!("{LATEST_REQUEST_HEADER}\n"))
+            .expect("header")
+            .1;
+        assert!(copied.len() <= limit + 1, "{} > {limit}", copied.len());
+        assert!(copied.len() >= limit - 1);
+        assert!(copied.chars().all(|c| c == 'я'));
+    }
+
+    #[tokio::test]
+    async fn latest_user_request_is_not_repeated_when_it_stays_in_the_tail() {
+        let mut messages = request_then_tool_loop("старый запрос", 12);
+        messages.push(msg(MessageRole::User, "Последний запрос в хвосте"));
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: x")),
+        );
+
+        let out = compressor
+            .compress_checked(messages, None)
+            .await
+            .expect("summary succeeds");
+
+        assert!(!summary_text(&out).contains(LATEST_REQUEST_HEADER));
+        assert_eq!(
+            out.last().and_then(|m| m.content.as_deref()),
+            Some("Последний запрос в хвосте")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_earlier_summary_message_is_not_taken_for_the_user_request() {
+        let request = "Проверь миграцию базы";
+        let mut messages = request_then_tool_loop(request, 30);
+        // An earlier compaction left a summary after the request.
+        messages.insert(
+            4,
+            msg(MessageRole::User, &format!("{SUMMARY_PREFIX}\nGoal: old")),
+        );
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: x")),
+        );
+
+        let out = compressor
+            .compress_checked(messages, None)
+            .await
+            .expect("summary succeeds");
+
+        assert!(
+            summary_text(&out).ends_with(&format!("{LATEST_REQUEST_HEADER}\n{request}")),
+            "got: {}",
+            summary_text(&out)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_request_survives_a_second_compaction_of_one_tool_loop() {
+        let request = "Перепиши модуль оплаты и добавь тесты на возврат";
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: x")),
+        );
+        let mut messages = compressor
+            .compress_checked(request_then_tool_loop(request, 30), None)
+            .await
+            .expect("pass 1");
+        assert!(summary_text(&messages).ends_with(&format!("{LATEST_REQUEST_HEADER}\n{request}")));
+        // The loop goes on: the request now lives only inside the summary.
+        for i in 100..130 {
+            let id = format!("call_{i}");
+            messages.push(assistant_with_tool_call(&id, "read_file", "{}"));
+            messages.push(tool_msg(&id, &"z".repeat(2_000)));
+        }
+
+        let out = compressor
+            .compress_checked(messages, None)
+            .await
+            .expect("pass 2");
+
+        assert_eq!(compressor.compression_count(), 2);
+        let summary = summary_text(&out);
+        assert!(
+            summary.ends_with(&format!("{LATEST_REQUEST_HEADER}\n{request}")),
+            "got: {summary}"
+        );
+        assert_eq!(summary.matches(LATEST_REQUEST_HEADER).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_real_user_message_after_the_summary_wins_over_the_carried_request() {
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new("Goal: x")),
+        );
+        let mut messages = compressor
+            .compress_checked(request_then_tool_loop("Первая задача", 30), None)
+            .await
+            .expect("pass 1");
+        messages.push(msg(MessageRole::User, "Вторая задача"));
+        for i in 100..130 {
+            let id = format!("call_{i}");
+            messages.push(assistant_with_tool_call(&id, "read_file", "{}"));
+            messages.push(tool_msg(&id, &"z".repeat(2_000)));
+        }
+
+        let out = compressor
+            .compress_checked(messages, None)
+            .await
+            .expect("pass 2");
+
+        let summary = summary_text(&out);
+        assert!(
+            summary.ends_with(&format!("{LATEST_REQUEST_HEADER}\nВторая задача")),
+            "got: {summary}"
+        );
+        assert_eq!(summary.matches(LATEST_REQUEST_HEADER).count(), 1);
+        assert!(!summary.contains("Первая задача"));
+    }
+
+    #[tokio::test]
+    async fn the_summary_model_never_sees_the_latest_request_block() {
+        let request = "Перепиши модуль оплаты и добавь тесты на возврат";
+        let provider = RecordingSummaryProvider::new("Goal: first summary body");
+        let mut compressor =
+            ContextCompressor::new(small_window_config(), aux_with_provider(provider.clone()));
+        let mut messages = compressor
+            .compress_checked(request_then_tool_loop(request, 30), None)
+            .await
+            .expect("pass 1");
+        assert!(summary_text(&messages).contains(LATEST_REQUEST_HEADER));
+        for i in 100..130 {
+            let id = format!("call_{i}");
+            messages.push(assistant_with_tool_call(&id, "read_file", "{}"));
+            messages.push(tool_msg(&id, &"z".repeat(2_000)));
+        }
+
+        let out = compressor
+            .compress_checked(messages, None)
+            .await
+            .expect("pass 2");
+
+        let prompts = provider.prompts();
+        assert_eq!(prompts.len(), 2);
+        let (_, new_turns) = prompts[1]
+            .split_once("NEW TURNS TO INCORPORATE:")
+            .expect("update prompt on the second pass");
+        assert!(
+            new_turns.contains("Goal: first summary body"),
+            "the old summary text stays in the turns: {new_turns}"
+        );
+        assert!(
+            !prompts[1].contains(LATEST_REQUEST_HEADER) && !prompts[1].contains(request),
+            "the block leaked into the prompt: {}",
+            prompts[1]
+        );
+        // The carried request itself still comes from the original messages.
+        assert!(summary_text(&out).ends_with(&format!("{LATEST_REQUEST_HEADER}\n{request}")));
+    }
+
+    #[tokio::test]
+    async fn a_summary_answer_with_the_header_inside_keeps_the_text_after_it() {
+        let request = "Проверь миграцию базы";
+        let answer = format!(
+            "## Goal\nx\n\n{LATEST_REQUEST_HEADER}\ncopied by the model\n\n## Progress\nstep done\n\n## Next\nstep two"
+        );
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new(answer)),
+        );
+
+        let out = compressor
+            .compress_checked(request_then_tool_loop(request, 12), None)
+            .await
+            .expect("summary succeeds");
+
+        let summary = summary_text(&out);
+        assert!(summary.contains("## Progress\nstep done"), "got: {summary}");
+        assert!(summary.contains("## Next\nstep two"), "got: {summary}");
+        assert!(
+            summary.ends_with(&format!("{LATEST_REQUEST_HEADER}\n{request}")),
+            "got: {summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_header_written_by_the_summary_model_does_not_break_the_next_pass() {
+        let request = "Проверь миграцию базы";
+        let answer = format!(
+            "## Goal\nx\n\n{LATEST_REQUEST_HEADER}\ncopied by the model\n\n## Progress\nstep done\n\n## Next\nstep two"
+        );
+        let provider = RecordingSummaryProvider::new(answer);
+        let mut compressor =
+            ContextCompressor::new(small_window_config(), aux_with_provider(provider.clone()));
+        let mut messages = compressor
+            .compress_checked(request_then_tool_loop(request, 30), None)
+            .await
+            .expect("pass 1");
+        assert_eq!(
+            summary_text(&messages)
+                .matches(LATEST_REQUEST_HEADER)
+                .count(),
+            1,
+            "the model's own header must not stay next to the carried block"
+        );
+        for i in 100..130 {
+            let id = format!("call_{i}");
+            messages.push(assistant_with_tool_call(&id, "read_file", "{}"));
+            messages.push(tool_msg(&id, &"z".repeat(2_000)));
+        }
+
+        let out = compressor
+            .compress_checked(messages, None)
+            .await
+            .expect("pass 2");
+
+        let prompts = provider.prompts();
+        assert_eq!(prompts.len(), 2);
+        let (_, new_turns) = prompts[1]
+            .split_once("NEW TURNS TO INCORPORATE:")
+            .expect("update prompt on the second pass");
+        assert!(
+            new_turns.contains("step done"),
+            "the text after the model's header was cut from the turns: {new_turns}"
+        );
+        let summary = summary_text(&out);
+        assert_eq!(summary.matches(LATEST_REQUEST_HEADER).count(), 1);
+        let carried = summary
+            .split_once(&format!("{LATEST_REQUEST_HEADER}\n"))
+            .expect("header")
+            .1;
+        assert_eq!(carried, request, "got: {summary}");
+    }
+
+    #[tokio::test]
+    async fn a_summary_answer_with_only_the_header_words_is_an_empty_summary() {
+        let request = "Проверь миграцию базы";
+        let mut compressor = ContextCompressor::new(
+            small_window_config(),
+            aux_with_provider(CannedSummaryProvider::new(LATEST_REQUEST_HEADER)),
+        );
+        let messages = request_then_tool_loop(request, 12);
+
+        let err = compressor
+            .compress_checked(messages.clone(), None)
+            .await
+            .expect_err("the header alone is no summary");
+
+        assert!(matches!(err, CompressionError::EmptySummary), "got {err:?}");
+        assert_eq!(compressor.compression_count(), 0, "nothing was compacted");
+        assert!(
+            compressor.previous_summary.is_none(),
+            "an empty answer is no previous summary"
+        );
+        assert_eq!(messages, request_then_tool_loop(request, 12));
     }
 }
