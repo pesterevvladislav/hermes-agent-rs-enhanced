@@ -1,0 +1,104 @@
+# Builds the programs that scripts/install.sh and scripts/install.ps1 download, and adds them to a release.
+# It starts when a release is published. For a release that exists, start it by hand and give the tag.
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a release that exists
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  linux:
+    # Rust on Alpine puts the C library into the program, so one file runs on each Linux distribution.
+    # There is no `uses:` step: JavaScript actions do not run in an Alpine container on arm64 runners.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, asset: hermes-linux-x86_64.tar.gz }
+          - { runner: ubuntu-24.04-arm, asset: hermes-linux-aarch64.tar.gz }
+    runs-on: ${{ matrix.runner }}
+    container: rust:1-alpine
+    steps:
+      - run: |
+          apk add --no-cache build-base linux-headers cmake git github-cli
+          git clone --depth 1 --branch "$TAG" "https://github.com/$GITHUB_REPOSITORY" .
+          git config --global --add safe.directory "$PWD"
+          cargo build --release --locked -p hermes-cli
+          tar -czf "${{ matrix.asset }}" -C target/release hermes
+          gh release upload "$TAG" "${{ matrix.asset }}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  macos-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-latest, target: aarch64-apple-darwin, asset: hermes-macos-aarch64.tar.gz }
+          - { runner: macos-latest, target: x86_64-apple-darwin, asset: hermes-macos-x86_64.tar.gz }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, asset: hermes-windows-x86_64.zip }
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Windows: aws-lc-sys takes its ready assembler objects, the runner has no NASM.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - run: |
+          rustup target add "${{ matrix.target }}"
+          cargo build --release --locked -p hermes-cli --target "${{ matrix.target }}"
+          cd "target/${{ matrix.target }}/release"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "${{ matrix.asset }}" hermes.exe
+          else
+            tar -czf "${{ matrix.asset }}" hermes
+          fi
+          gh release upload "$TAG" "${{ matrix.asset }}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  installers:
+    # The installers in the repository hold @REPO@ in place of the repository name. The release gets copies with the name.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          mkdir out
+          sed "s|@REPO@|$GITHUB_REPOSITORY|g" scripts/install.sh >out/install.sh
+          sed "s|@REPO@|$GITHUB_REPOSITORY|g" scripts/install.ps1 >out/install.ps1
+          gh release upload "$TAG" out/install.sh out/install.ps1 --clobber --repo "$GITHUB_REPOSITORY"
+
+  verify:
+    # Runs the installers as a user does. It also runs after a failed build, to check the other systems.
+    needs: [linux, macos-windows, installers]
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os != 'Windows'
+        run: |
+          bash scripts/ci/install-check.sh
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install.sh" | sh -s -- "$TAG"
+          "$HOME/.local/bin/hermes-rs" --version
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:HERMES_VERSION = $env:TAG
+          irm "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG/install.ps1" | iex
+          hermes-rs --version
