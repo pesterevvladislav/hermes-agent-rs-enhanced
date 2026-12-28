@@ -1,142 +1,17 @@
-<div align="center">
-
 # ⚡ Hermes Agent
 
-**스스로 진화하는 AI 에이전트. 바이너리 하나로 모든 플랫폼.**
+Rust로 만든 AI 에이전트입니다. 파일을 수정하고, 명령을 실행하고, 웹을 검색하고, 브라우저를 다룹니다. 작업은 터미널, Telegram 또는 HTTP로 맡길 수 있습니다.
 
-[Nous Research](https://nousresearch.com)의 [Hermes Agent](https://github.com/NousResearch/hermes-agent)를 Rust로 재작성한 프로덕션 버전.
-
-`110,000줄 이상의 Rust` · `3,600+개 테스트` · `19개 크레이트` · `~16MB 바이너리`
-
-**[English](./README.md)** · **[中文](./README_ZH.md)** · **[日本語](./README_JA.md)** · **[한국어](./README_KO.md)**
-
-</div>
-
----
-
-## 왜 Hermes인가?
-
-🚀 **의존성 제로** — 단일 정적 바이너리. Python, pip, Docker 필요 없음. Raspberry Pi, 월 $3 VPS, 에어갭 서버에 복사해서 바로 실행.
-
-🧠 **자기 진화 엔진** — 멀티 암드 밴딧 모델 선택, 장기 태스크 계획, 프롬프트·메모리 자동 최적화. 쓸수록 에이전트가 똑똑해진다.
-
-🔌 **17개 플랫폼 · 30개 이상의 도구 · 8개 메모리 백엔드** — Telegram, Discord, Slack, WhatsApp, Signal, Matrix 외 11개 플랫폼. 파일 작업, 브라우저, 코드 실행, 비전, 음성, 웹 검색, Home Assistant 등.
-
-⚡ **진정한 동시성** — Rust의 tokio 런타임이 도구 호출을 OS 스레드에 분산. 30초짜리 브라우저 스크래핑이 50ms 파일 읽기를 차단하지 않음. GIL 없음.
-
-## 빠른 시작
+Rust가 필요하며, Claude 또는 Codex 구독, API 키, Ollama 중 하나도 있어야 합니다. 저장소의 루트에서 다음 명령을 실행하세요.
 
 ```bash
-# 설치
-curl -fsSL https://raw.githubusercontent.com/Lumio-Research/hermes-agent-rs/main/scripts/install.sh | bash
-
-# API 키 설정
-echo "ANTHROPIC_API_KEY=sk-..." >> ~/.hermes/.env
-
-# 실행
-hermes
+cargo build -p hermes-cli
+scripts/hermes setup
+scripts/hermes
 ```
 
-끝. 도구, 메모리, 스트리밍 출력이 갖춰진 대화형 세션이 시작된다.
+**[사용자 가이드](docs/userguide/ko/README.md)** · [권한과 위험](docs/userguide/ko/permissions.md)
 
-## 무엇을 할 수 있나?
+[Nous Research](https://github.com/NousResearch/hermes-agent)와 [Lumio Research](https://github.com/Lumio-Research/hermes-agent-rs)의 작업을 바탕으로 합니다. 라이선스: [Unlicense](LICENSE).
 
-**어떤 LLM과도 대화** — 대화 중 모델 전환:
-```
-hermes
-> /model gpt-4o
-> 이 저장소를 분석하고 보안 문제를 찾아줘
-```
-
-**커맨드라인에서 원샷 실행**:
-```bash
-hermes chat --query "auth.rs를 새로운 에러 타입으로 리팩토링해줘"
-```
-
-**멀티 플랫폼 게이트웨이** — Telegram, Discord, Slack 등을 동시 연결:
-```bash
-hermes gateway start
-```
-
-**어디서든 실행** — Docker, SSH, 원격 샌드박스:
-```yaml
-# ~/.hermes/config.yaml
-terminal:
-  backend: docker
-  image: ubuntu:24.04
-```
-
-**MCP + ACP** — 외부 도구 서버에 연결하거나 Hermes를 도구 서버로 노출:
-```yaml
-mcp:
-  servers:
-    - name: my-tools
-      command: npx my-mcp-server
-```
-
-**보이스 모드** — VAD + STT + TTS 파이프라인으로 핸즈프리 사용.
-
-## 아키텍처
-
-```
-hermes-cli                    # 바이너리 진입점, TUI, 슬래시 명령
-├── hermes-agent              # 에이전트 루프, LLM 프로바이더, 메모리 플러그인
-│   ├── hermes-core           # 공유 타입, trait, 에러 계층
-│   ├── hermes-intelligence   # 모델 라우팅, 프롬프트 구축, 자기 진화
-│   └── hermes-config         # 설정 로딩, YAML/환경변수 병합
-├── hermes-tools              # 30개 이상의 도구 백엔드, 승인 엔진
-├── hermes-gateway            # 17개 플랫폼 어댑터, 세션 관리
-├── hermes-environments       # 터미널: Local/Docker/SSH/Daytona/Modal/Singularity
-├── hermes-mcp                # Model Context Protocol 클라이언트/서버
-├── hermes-acp                # Agent Communication Protocol
-├── hermes-skills             # 스킬 관리 및 Hub
-├── hermes-cron               # Cron 스케줄링
-├── hermes-server             # HTTP/WebSocket API 서버
-├── hermes-eval               # SWE-bench, Terminal-Bench, YC Bench
-└── hermes-telemetry          # OpenTelemetry + Prometheus
-```
-
-**핵심 trait:** `LlmProvider` (10개 프로바이더) · `ToolHandler` (30개 이상 백엔드) · `PlatformAdapter` (17개 플랫폼) · `TerminalBackend` (6개 백엔드) · `MemoryProvider` (8개 플러그인)
-
-**도구 호출 파서:** Hermes, Anthropic, OpenAI, Qwen, Llama, DeepSeek, Auto
-
-## 설치
-
-**원라인 설치** (OS와 CPU 자동 감지):
-```bash
-curl -fsSL https://raw.githubusercontent.com/Lumio-Research/hermes-agent-rs/main/scripts/install.sh | bash
-```
-
-**소스에서 설치:**
-```bash
-cargo install --git https://github.com/Lumio-Research/hermes-agent-rs hermes-cli --locked
-```
-
-**수동 다운로드:** [Releases](https://github.com/Lumio-Research/hermes-agent-rs/releases)에서 플랫폼별 바이너리 다운로드.
-
-**Docker:**
-```bash
-docker run --rm -it -v ~/.hermes:/root/.hermes ghcr.io/lumio-research/hermes-agent-rs
-```
-
-## 알려진 위험
-
-1. **래퍼 명령에 "Always Allow"를 누르면 허용 범위가 넓어집니다.** 규칙은 명령줄의 시작 부분입니다. `bash -c '…'`는 `bash`, `sudo -n …`은 `sudo`, `env A=1 …`은 `env`, `timeout 60 …`은 `timeout 60`으로 저장됩니다. 이후 해당 폴더에서는 같은 시작 부분을 가진 모든 명령이 확인 없이 실행되며, 하위 에이전트와 cron 작업도 마찬가지입니다. `approval.deny` 거부 규칙과 내장 금지 규칙은 계속 적용됩니다. 버튼을 누르기 전에 카드 내용을 확인하세요. `approval.allow_permanent: false`로 버튼을 없앨 수 있습니다.
-2. **`admin_users`가 없으면 봇 사용이 허용된 모든 사용자가 봇을 임의의 폴더로 옮길 수 있습니다.** `/cd PATH`는 모든 채팅에서 봇의 작업 폴더를 바꿉니다. `/export NAME`은 `<home>/exports`에만 파일을 씁니다. 두 명 이상이 봇을 사용한다면 `admin_users`를 설정하세요.
-3. **Python Hermes의 `MEDIA:/path` 줄은 해석하지 않습니다.** 해당 줄은 채팅에 텍스트로 남습니다. 에이전트는 `send_message`(`file` 또는 `files`)로 파일을 보냅니다.
-
-## 기여하기
-
-기여를 환영합니다. 제출 전에 테스트를 실행해 주세요:
-
-```bash
-cargo test --workspace        # 테스트
-cargo clippy --workspace      # 린트
-cargo fmt --all --check       # 포맷
-```
-
-## 라이선스
-
-Unlicense — [LICENSE](LICENSE) 참조.
-
-[Nous Research](https://nousresearch.com)의 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 기반.
+[English](README.md) · [Русский](README_ru.md) · [日本語](README_JA.md) · [简体中文](README_ZH.md) · [繁體中文](README_ZH_TW.md) · [Français](README_FR.md) · [Deutsch](README_DE.md) · [Srpski](README_RS.md) · [Italiano](README_IT.md) · [Español](README_ES.md) · [Türkçe](README_TR.md) · [Português](README_PT_BR.md) · [العربية](README_AR.md) · [한국어](README_KO.md)

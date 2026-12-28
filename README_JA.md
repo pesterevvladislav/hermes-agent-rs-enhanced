@@ -1,142 +1,17 @@
-<div align="center">
-
 # ⚡ Hermes Agent
 
-**自己進化する AI エージェント。バイナリひとつで、あらゆるプラットフォームに対応。**
+Rustで書かれたAIエージェントです。ファイルの編集、コマンドの実行、Web検索、ブラウザの操作ができます。タスクは、ターミナル、Telegram、HTTPのいずれかで渡します。
 
-[Nous Research](https://nousresearch.com) の [Hermes Agent](https://github.com/NousResearch/hermes-agent) を Rust で書き直したプロダクション版。
-
-`110,000行超の Rust` · `3,600+ テスト` · `19 クレート` · `~16MB バイナリ`
-
-**[English](./README.md)** · **[中文](./README_ZH.md)** · **[日本語](./README_JA.md)** · **[한국어](./README_KO.md)**
-
-</div>
-
----
-
-## なぜ Hermes？
-
-🚀 **依存関係ゼロ** — 単一の静的バイナリ。Python も pip も Docker も不要。Raspberry Pi、月額 $3 の VPS、エアギャップサーバーにコピーして、そのまま実行。
-
-🧠 **自己進化エンジン** — マルチアームドバンディットによるモデル選択、長期タスク計画、プロンプトとメモリの自動最適化。使うほどエージェントが賢くなる。
-
-🔌 **17 プラットフォーム · 30 以上のツール · 8 つのメモリバックエンド** — Telegram、Discord、Slack、WhatsApp、Signal、Matrix ほか 11 プラットフォーム。ファイル操作、ブラウザ、コード実行、画像認識、音声、Web 検索、Home Assistant など。
-
-⚡ **真の並行処理** — Rust の tokio ランタイムがツール呼び出しを OS スレッドに分散。30 秒のブラウザスクレイプが 50ms のファイル読み取りをブロックしない。GIL なし。
-
-## クイックスタート
+Rustのほかに、ClaudeまたはCodexのサブスクリプション、APIキー、Ollamaのいずれかが必要です。リポジトリのルートで次のコマンドを実行します。
 
 ```bash
-# インストール
-curl -fsSL https://raw.githubusercontent.com/Lumio-Research/hermes-agent-rs/main/scripts/install.sh | bash
-
-# API キーを設定
-echo "ANTHROPIC_API_KEY=sk-..." >> ~/.hermes/.env
-
-# 起動
-hermes
+cargo build -p hermes-cli
+scripts/hermes setup
+scripts/hermes
 ```
 
-これだけ。ツール、メモリ、ストリーミング出力が使えるインタラクティブセッションが始まる。
+**[ユーザーガイド](docs/userguide/ja/README.md)** · [権限とリスク](docs/userguide/ja/permissions.md)
 
-## 何ができる？
+[Nous Research](https://github.com/NousResearch/hermes-agent)と[Lumio Research](https://github.com/Lumio-Research/hermes-agent-rs)の成果をもとにしています。ライセンス：[Unlicense](LICENSE)。
 
-**あらゆる LLM と対話** — 会話中にモデルを切り替え：
-```
-hermes
-> /model gpt-4o
-> このリポジトリを分析して、セキュリティの問題を見つけて
-```
-
-**コマンドラインからワンショット実行**：
-```bash
-hermes chat --query "auth.rs を新しいエラー型にリファクタリングして"
-```
-
-**マルチプラットフォームゲートウェイ** — Telegram、Discord、Slack などを同時接続：
-```bash
-hermes gateway start
-```
-
-**どこでも実行** — Docker、SSH、リモートサンドボックス：
-```yaml
-# ~/.hermes/config.yaml
-terminal:
-  backend: docker
-  image: ubuntu:24.04
-```
-
-**MCP + ACP** — 外部ツールサーバーに接続、または Hermes をツールサーバーとして公開：
-```yaml
-mcp:
-  servers:
-    - name: my-tools
-      command: npx my-mcp-server
-```
-
-**ボイスモード** — VAD + STT + TTS パイプラインでハンズフリー操作。
-
-## アーキテクチャ
-
-```
-hermes-cli                    # バイナリエントリポイント、TUI、スラッシュコマンド
-├── hermes-agent              # エージェントループ、LLM プロバイダ、メモリプラグイン
-│   ├── hermes-core           # 共有型、trait、エラー階層
-│   ├── hermes-intelligence   # モデルルーティング、プロンプト構築、自己進化
-│   └── hermes-config         # 設定読み込み、YAML/環境変数マージ
-├── hermes-tools              # 30 以上のツールバックエンド、承認エンジン
-├── hermes-gateway            # 17 プラットフォームアダプタ、セッション管理
-├── hermes-environments       # ターミナル: Local/Docker/SSH/Daytona/Modal/Singularity
-├── hermes-mcp                # Model Context Protocol クライアント/サーバー
-├── hermes-acp                # Agent Communication Protocol
-├── hermes-skills             # スキル管理と Hub
-├── hermes-cron               # Cron スケジューリング
-├── hermes-server             # HTTP/WebSocket API サーバー
-├── hermes-eval               # SWE-bench、Terminal-Bench、YC Bench
-└── hermes-telemetry          # OpenTelemetry + Prometheus
-```
-
-**主要 trait：** `LlmProvider`（10 プロバイダ）· `ToolHandler`（30 以上のバックエンド）· `PlatformAdapter`（17 プラットフォーム）· `TerminalBackend`（6 バックエンド）· `MemoryProvider`（8 プラグイン）
-
-**ツールコールパーサー：** Hermes、Anthropic、OpenAI、Qwen、Llama、DeepSeek、Auto
-
-## インストール
-
-**ワンライナー**（OS と CPU を自動検出）：
-```bash
-curl -fsSL https://raw.githubusercontent.com/Lumio-Research/hermes-agent-rs/main/scripts/install.sh | bash
-```
-
-**ソースから：**
-```bash
-cargo install --git https://github.com/Lumio-Research/hermes-agent-rs hermes-cli --locked
-```
-
-**手動ダウンロード：** [Releases](https://github.com/Lumio-Research/hermes-agent-rs/releases) からプラットフォーム別バイナリを取得。
-
-**Docker：**
-```bash
-docker run --rm -it -v ~/.hermes:/root/.hermes ghcr.io/lumio-research/hermes-agent-rs
-```
-
-## 既知のリスク
-
-1. **ラッパーコマンドに対する "Always Allow" は許可の範囲が広くなります。** ルールはコマンド行の先頭部分です。`bash -c '…'` は `bash`、`sudo -n …` は `sudo`、`env A=1 …` は `env`、`timeout 60 …` は `timeout 60` として保存されます。以後、そのフォルダーでは同じ先頭を持つコマンドが確認なしで実行されます。サブエージェントや cron ジョブも同じです。`approval.deny` の拒否ルールと組み込みの禁止は引き続き有効です。ボタンを押す前にカードの内容を確認してください。`approval.allow_permanent: false` でボタンを非表示にできます。
-2. **`admin_users` を設定しないと、ボットの利用を許可されたすべてのユーザーがボットを任意のフォルダーへ移動できます。** `/cd PATH` はすべてのチャットでボットの作業フォルダーを変更します。`/export NAME` の書き込み先は `<home>/exports` だけです。複数人で使う場合は `admin_users` を設定してください。
-3. **Python Hermes の `MEDIA:/path` 行は解釈されません。** その行はチャットにそのままテキストとして残ります。エージェントはファイルを `send_message`（`file` または `files`）で送信します。
-
-## コントリビュート
-
-コントリビュート歓迎。提出前にテストを実行してください：
-
-```bash
-cargo test --workspace        # テスト
-cargo clippy --workspace      # リント
-cargo fmt --all --check       # フォーマット
-```
-
-## ライセンス
-
-Unlicense — [LICENSE](LICENSE) を参照。
-
-[Nous Research](https://nousresearch.com) の [Hermes Agent](https://github.com/NousResearch/hermes-agent) に基づく。
+[English](README.md) · [Русский](README_ru.md) · [日本語](README_JA.md) · [简体中文](README_ZH.md) · [繁體中文](README_ZH_TW.md) · [Français](README_FR.md) · [Deutsch](README_DE.md) · [Srpski](README_RS.md) · [Italiano](README_IT.md) · [Español](README_ES.md) · [Türkçe](README_TR.md) · [Português](README_PT_BR.md) · [العربية](README_AR.md) · [한국어](README_KO.md)
