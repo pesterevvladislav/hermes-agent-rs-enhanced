@@ -135,8 +135,6 @@ cargo clippy --workspace      # 린트
 cargo fmt --all --check       # 포맷
 ```
 
-아키텍처 상세와 코딩 규칙은 [AGENTS.md](AGENTS.md)를 참고하세요.
-
 ## 라이선스
 
 Unlicense — [LICENSE](LICENSE) 참조.

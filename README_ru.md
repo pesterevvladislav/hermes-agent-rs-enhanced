@@ -413,7 +413,7 @@ bash scripts/ci/protocol-matrix-check.sh
 
 Как писать коммиты и не выложить ключи и личные данные: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
-[Правила разработки](AGENTS.md) · [CI/CD](CI_CD_RUNBOOK.md)
+[CI/CD](CI_CD_RUNBOOK.md)
 
 ## Лицензия
 

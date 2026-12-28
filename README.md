@@ -726,7 +726,6 @@ keep keys and personal data out of it. Before submitting a PR:
    cd apps/dashboard && npm run build
    ```
 
-See [AGENTS.md](AGENTS.md) for architecture details and coding conventions.
 For multi-client CI/CD operations, see [CI_CD_RUNBOOK.md](CI_CD_RUNBOOK.md).
 
 ## License

@@ -135,8 +135,6 @@ cargo clippy --workspace      # リント
 cargo fmt --all --check       # フォーマット
 ```
 
-アーキテクチャの詳細とコーディング規約は [AGENTS.md](AGENTS.md) を参照。
-
 ## ライセンス
 
 Unlicense — [LICENSE](LICENSE) を参照。

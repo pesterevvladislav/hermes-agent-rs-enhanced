@@ -135,8 +135,6 @@ cargo clippy --workspace      # 代码检查
 cargo fmt --all --check       # 格式检查
 ```
 
-架构细节和编码规范见 [AGENTS.md](AGENTS.md)。
-
 ## 许可证
 
 Unlicense — 见 [LICENSE](LICENSE)。
