@@ -485,6 +485,7 @@ fn imap_fetch_unseen(
                 },
                 message_id: Some(mid.clone()),
                 is_dm: true,
+                reply_to_message_id: None,
             });
         }
     }

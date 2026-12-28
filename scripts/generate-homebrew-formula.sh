@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-v0.1.0}"
+VERSION="${1:-v0.2.1}"
 REPO="https://github.com/nousresearch/hermes-agent-rust"
 FORMULA_DIR="Formula"
 FORMULA_FILE="${FORMULA_DIR}/hermes.rb"
@@ -13,7 +13,7 @@ class Hermes < Formula
   desc "Hermes autonomous AI agent"
   homepage "${REPO}"
   version "${VERSION#v}"
-  license "MIT"
+  license "Unlicense"
 
   on_macos do
     if Hardware::CPU.arm?

@@ -87,6 +87,7 @@ async fn e2e_gateway_routes_message_and_replies() {
             text: "hello".to_string(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         })
         .await
         .expect("route should succeed");

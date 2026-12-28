@@ -4,6 +4,8 @@
 //! of the configuration is handed over through them. A WebSocket is opened as an
 //! upgraded `reqwest` request and follows the same rules.
 
+use std::sync::{Mutex, PoisonError};
+
 use hermes_config::ProxyConfig;
 use reqwest::header::{
     CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
@@ -42,6 +44,25 @@ pub fn config_value(section: &str, key: &str) -> Option<serde_yaml::Value> {
 /// A switch of the config.
 pub fn config_flag(section: &str, key: &str) -> Option<bool> {
     config_value(section, key)?.as_bool()
+}
+
+/// One client for the process. Its pool keeps the TLS connection to a host open between
+/// calls, so a new turn does not open it again. A clone shares the pool.
+static SHARED: Mutex<Option<reqwest::Client>> = Mutex::new(None);
+
+pub fn shared_client() -> reqwest::Client {
+    SHARED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(reqwest::Client::new)
+        .clone()
+}
+
+/// After a broken connection: this caller and the later ones get a client with an empty pool.
+pub fn renew_shared_client() -> reqwest::Client {
+    let client = reqwest::Client::new();
+    *SHARED.lock().unwrap_or_else(PoisonError::into_inner) = Some(client.clone());
+    client
 }
 
 fn is_loopback(url: &str) -> bool {

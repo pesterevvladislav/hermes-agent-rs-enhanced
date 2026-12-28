@@ -168,6 +168,7 @@ impl Bot {
                 text: text.into(),
                 message_id: None,
                 is_dm: true,
+                reply_to_message_id: None,
             })
             .await
             .unwrap();

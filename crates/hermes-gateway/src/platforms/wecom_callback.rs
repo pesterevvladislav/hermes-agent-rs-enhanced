@@ -610,6 +610,7 @@ async fn handle_callback_request(
                         text,
                         message_id: Some(msg_id),
                         is_dm: true,
+                        reply_to_message_id: None,
                     })
                     .await;
             }

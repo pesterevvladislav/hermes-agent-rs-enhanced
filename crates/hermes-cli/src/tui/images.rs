@@ -334,6 +334,149 @@ fn image_id(path: &Path) -> u32 {
     (hasher.finish() as u32 & 0xFFFFFF).max(1)
 }
 
+/// Pictures that this process attached, by the content hash of their stored copy. A marker in
+/// a submitted text turns into a picture only when its hash is here, so a text that imitates a
+/// marker (a chat message, a reply of the model) attaches nothing.
+fn attached() -> &'static std::sync::Mutex<HashMap<String, hermes_core::ImageAttachment>> {
+    static ATTACHED: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, hermes_core::ImageAttachment>>,
+    > = std::sync::OnceLock::new();
+    ATTACHED.get_or_init(Default::default)
+}
+
+const MARKER_OPEN: &str = "\u{27E6}img:";
+const MARKER_CLOSE: char = '\u{27E7}';
+
+/// Register a stored picture and return the marker that stands for it in a submitted text.
+pub(crate) fn register_attachment(image: &hermes_core::ImageAttachment) -> String {
+    let stem = Path::new(&image.path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Ok(mut map) = attached().lock() {
+        map.insert(stem.clone(), image.clone());
+    }
+    format!("{MARKER_OPEN}{stem}{MARKER_CLOSE}")
+}
+
+/// Split a submitted text into its markers and the plain parts. `render` decides what a known
+/// picture becomes in the text; an unknown marker stays as typed.
+fn replace_markers(
+    text: &str,
+    mut render: impl FnMut(&hermes_core::ImageAttachment) -> String,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(MARKER_OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + MARKER_OPEN.len()..];
+        let known = after.find(MARKER_CLOSE).and_then(|end| {
+            let image = attached().lock().ok()?.get(&after[..end]).cloned()?;
+            Some((end, image))
+        });
+        match known {
+            Some((end, image)) => {
+                out.push_str(&render(&image));
+                rest = &after[end + MARKER_CLOSE.len_utf8()..];
+            }
+            None => {
+                out.push_str(MARKER_OPEN);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text of a submitted draft and its pictures: every known marker becomes `[Image #N]` in
+/// the text and one entry of the list.
+pub(crate) fn split_pictures(text: &str) -> (String, Vec<hermes_core::ImageAttachment>) {
+    let mut images = Vec::new();
+    let text = replace_markers(text, |image| {
+        images.push(image.clone());
+        format!("[Image #{}]", images.len())
+    });
+    (text, images)
+}
+
+/// The draft text of a sent message that is taken back: its `[Image #N]` placeholders become
+/// chips again, one per stored picture, and pictures without a placeholder are appended.
+pub(crate) fn restore_chips(text: &str, images: &[hermes_core::ImageAttachment]) -> String {
+    let mut rest = text;
+    let mut out = String::with_capacity(text.len());
+    let mut used = 0;
+    while let Some(start) = rest.find("[Image #") {
+        let after = &rest[start + "[Image #".len()..];
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        let numbered = digits > 0 && after[digits..].starts_with(']');
+        let number: usize = if numbered {
+            after[..digits].parse().unwrap_or(0)
+        } else {
+            0
+        };
+        match images.get(number.wrapping_sub(1)) {
+            Some(image) => {
+                out.push_str(&rest[..start]);
+                out.push_str(&register_attachment(image));
+                used += 1;
+                rest = &after[digits + 1..];
+            }
+            None => {
+                out.push_str(&rest[..start + "[Image #".len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    if used == 0 {
+        for image in images {
+            out.push_str(&register_attachment(image));
+        }
+    }
+    out
+}
+
+/// The text of a draft with each known marker shown as a `[Image #N]` label, and the pairs of
+/// label and marker for the chips of the composer.
+pub(crate) fn chips_of(text: &str, chips: &mut Vec<(String, String)>) -> String {
+    replace_markers(text, |image| {
+        let label = format!("[Image #{}]", chips.len() + 1);
+        chips.push((label.clone(), register_attachment(image)));
+        label
+    })
+}
+
+/// The text for a model that cannot see: each marker becomes the note for `vision_analyze`.
+pub(crate) fn blind_text(text: &str) -> String {
+    replace_markers(text, |image| image_note(Path::new(&image.path)))
+}
+
+/// The text for the history of the draft: a marker is only a chip there.
+pub(crate) fn plain_text(text: &str) -> String {
+    let mut number = 0;
+    replace_markers(text, |_| {
+        number += 1;
+        format!("[Image #{number}]")
+    })
+}
+
+/// True when a draft holds a registered picture marker.
+#[cfg(test)]
+pub(crate) fn has_pictures(text: &str) -> bool {
+    let mut found = false;
+    replace_markers(text, |_| {
+        found = true;
+        String::new()
+    });
+    found
+}
+
+/// `vision_analyze` is registered only with this key.
+pub(crate) fn vision_tool_available() -> bool {
+    std::env::var_os("OPENAI_API_KEY").is_some()
+}
+
 /// The two lines that tell the model about an attached image.
 pub(crate) fn image_note(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();

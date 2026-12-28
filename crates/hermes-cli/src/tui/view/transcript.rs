@@ -55,6 +55,8 @@ pub(super) struct Env<'a> {
     pub(super) tool_icons: bool,
     pub(super) show_reasoning: bool,
     pub(super) hide_tools: bool,
+    /// The messages still grow: a call of the last reply without a result is at work.
+    pub(super) running: bool,
     /// Call id → (time, is_error): the messages carry neither. Empty after `/resume`.
     pub(super) outcomes: &'a HashMap<String, (Duration, bool)>,
 }
@@ -145,6 +147,10 @@ impl<'a> Batch<'a> {
                     .flat_map(|line| wrap(line, env.width, 0)),
             );
         }
+        let at_work = env.running
+            && self.messages[index + 1..]
+                .iter()
+                .all(|message| message.role == MessageRole::Tool);
         for call in message
             .tool_calls
             .iter()
@@ -152,7 +158,7 @@ impl<'a> Batch<'a> {
             .filter(|_| !env.hide_tools)
         {
             let result = self.results.get(call.id.as_str()).copied();
-            lines.extend(call_lines(call, result, env));
+            lines.extend(call_lines(call, result, at_work, env));
         }
         if closing {
             lines.push(bar(env.p));
@@ -224,7 +230,11 @@ fn tool_line(
     }
     spans.push(Span::raw(" "));
     spans.push(Span::styled(
-        clean(&row.verb),
+        if row.verb == "Send" {
+            crate::i18n::active_text("tool.send", &[])
+        } else {
+            clean(&row.verb)
+        },
         Style::default().add_modifier(Modifier::BOLD),
     ));
     if !row.detail.is_empty() {
@@ -240,8 +250,13 @@ fn tool_line(
 }
 
 /// The rows of a call of a settled message. The failure comes from the result message, the time
-/// from `outcomes`. A call without a result never finished: the turn was interrupted.
-fn call_lines(call: &ToolCall, result: Option<&Message>, env: &Env<'_>) -> Vec<Line<'static>> {
+/// from `outcomes`. A call without a result is `at_work`, or the turn was interrupted.
+fn call_lines(
+    call: &ToolCall,
+    result: Option<&Message>,
+    at_work: bool,
+    env: &Env<'_>,
+) -> Vec<Line<'static>> {
     let arguments = serde_json::from_str::<Value>(&call.function.arguments).unwrap_or(Value::Null);
     let outcome = env.outcomes.get(&call.id);
     let is_error = outcome.is_some_and(|(_, is_error)| *is_error);
@@ -250,8 +265,13 @@ fn call_lines(call: &ToolCall, result: Option<&Message>, env: &Env<'_>) -> Vec<L
         .and_then(|message| message.content.as_deref())
         .map(hermes_agent::steer::without_user_guidance);
     let row = tool_row(&call.function.name, &arguments, content, is_error);
-    let failed = result.is_none() || row.failure.is_some();
-    let tail = outcome.and_then(|(elapsed, _)| tool_seconds(*elapsed));
+    let at_work = at_work && result.is_none();
+    let failed = (result.is_none() && !at_work) || row.failure.is_some();
+    let tail = if at_work {
+        Some("…".to_owned())
+    } else {
+        outcome.and_then(|(elapsed, _)| tool_seconds(*elapsed))
+    };
     wrap(
         tool_line(&row, failed, tail, env.tool_icons, env.p),
         env.width,
@@ -366,6 +386,7 @@ mod tests {
                 tool_icons,
                 show_reasoning,
                 hide_tools: false,
+                running: false,
                 outcomes: &self.outcomes,
             };
             Batch::new(messages).all_lines(&env)
@@ -744,14 +765,14 @@ mod tests {
             None,
         );
         let view = View::new(&Theme::default_theme());
-        let row = line_text(&view.live_lines(&state, 80)[0]);
+        let row = line_text(&view.live_lines(&state, 80, 24)[0]);
         assert_eq!(row, format!("💻 $ sleep 5  {}", state.spinner_char()));
 
         let Some(LiveSegment::Tool(tool)) = state.live.last_mut() else {
             panic!("no live tool");
         };
         tool.started = std::time::Instant::now() - Duration::from_secs(3);
-        let row = line_text(&view.live_lines(&state, 80)[0]);
+        let row = line_text(&view.live_lines(&state, 80, 24)[0]);
         assert!(row.starts_with("💻 $ sleep 5  3."), "{row}");
         assert!(row.ends_with('s'), "{row}");
     }
@@ -773,17 +794,25 @@ mod tests {
             Duration::from_millis(400),
         );
         let view = View::new(&Theme::default_theme());
-        let shut: Vec<String> = view.live_lines(&state, 80).iter().map(line_text).collect();
+        let shut: Vec<String> = view
+            .live_lines(&state, 80, 24)
+            .iter()
+            .map(line_text)
+            .collect();
         assert_eq!(shut, ["💻 $ ls  0.4s"]);
 
         state.toggle_last_tool_output();
-        let open: Vec<String> = view.live_lines(&state, 80).iter().map(line_text).collect();
+        let open: Vec<String> = view
+            .live_lines(&state, 80, 24)
+            .iter()
+            .map(line_text)
+            .collect();
         assert_eq!(open[0], "💻 $ ls  0.4s");
         assert_eq!(&open[1..5], ["│ first", "│ second", "│ ", "│ fourth"]);
         assert!(!open.iter().any(|row| row.contains("\\n")), "{open:?}");
 
         state.toggle_last_tool_output();
-        assert_eq!(view.live_lines(&state, 80).len(), 1);
+        assert_eq!(view.live_lines(&state, 80, 24).len(), 1);
     }
 
     #[test]
@@ -814,7 +843,11 @@ mod tests {
             );
         }
         let view = View::new(&Theme::default_theme());
-        let live: Vec<String> = view.live_lines(&state, 80).iter().map(line_text).collect();
+        let live: Vec<String> = view
+            .live_lines(&state, 80, 24)
+            .iter()
+            .map(line_text)
+            .collect();
 
         let messages = [
             Message::assistant_with_tool_calls(

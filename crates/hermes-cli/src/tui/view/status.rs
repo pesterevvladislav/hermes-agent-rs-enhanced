@@ -4,11 +4,14 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ratatui::style::{Modifier, Style};
+use chrono::{DateTime, Utc};
+use hermes_agent::account_usage::{Limits, Window};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::honor::HONOR_FRAME;
 use super::{
     busy_face, clean, compact_number, ellipsize, format_cost, format_elapsed, short_model,
     status_bar_segments, View, BUSY_NOTICE_SEPARATOR, NOTICE_MIN_WIDTH,
@@ -46,6 +49,117 @@ const OBJECTIVE_MIN_WIDTH: usize = 8;
 /// A clock is redrawn this long after its text changed, so a timer that fires a hair
 /// early never lands on the old text.
 const CLOCK_SLACK: Duration = Duration::from_millis(5);
+
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(86_400);
+
+/// Filled and empty cell of a limit bar.
+const BAR_FILLED: &str = "▰";
+const BAR_EMPTY: &str = "▱";
+
+/// Between the two windows of the limits field.
+const LIMIT_SEPARATOR: &str = " │ ";
+
+/// Stands for the percent inside a translated sentence, so the percent can have its own color
+/// while the words around it stay muted.
+const PERCENT_MARK: &str = "\u{1}";
+
+/// The first parts of the row, the model and the context, stay whole in every look of the limits.
+const WHOLE_PARTS: usize = 2;
+
+/// How much the limits field says. A narrow row takes the fullest one that leaves the model
+/// and the context whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitTier {
+    /// `5 hours ▰▰▰▰▰▰▰▱▱▱ 70% left, resets in 2h 35m`
+    Full,
+    /// `5 hours ▰▰▰▱▱ 70% left, reset 2h 35m`
+    Short,
+    /// `5h ▰▰▰▱▱ 70%, reset 2h 35m`
+    Compact,
+    /// `left: 5h 70%`
+    Left,
+    /// `5h 70%`: the last resort, for a row that cannot hold the word `left`.
+    Bare,
+}
+
+impl LimitTier {
+    /// The fullest first.
+    const ALL: [LimitTier; 4] = [Self::Full, Self::Short, Self::Compact, Self::Left];
+
+    /// Cells of the bar; no bar at all for 0.
+    fn bar_cells(self) -> usize {
+        match self {
+            Self::Full => 10,
+            Self::Short | Self::Compact => 5,
+            Self::Left | Self::Bare => 0,
+        }
+    }
+
+    fn shows_reset(self) -> bool {
+        matches!(self, Self::Full | Self::Short | Self::Compact)
+    }
+
+    /// `5 hours` against `5h`.
+    fn session_label(self) -> &'static str {
+        match self {
+            Self::Full | Self::Short => "status.sessionWindowLong",
+            _ => "status.sessionWindow",
+        }
+    }
+}
+
+/// Cells of a bar that show `remaining` percent: floored, one at least above 0 %, all of
+/// them only at 100 %.
+fn bar_cells(remaining: f64, cells: usize) -> usize {
+    if remaining <= 0.0 {
+        0
+    } else if remaining >= 100.0 {
+        cells
+    } else {
+        ((remaining / 100.0 * cells as f64).floor() as usize)
+            .clamp(1, cells.saturating_sub(1).max(1))
+    }
+}
+
+/// `70%`, `<1%` between 0 and 1, a `~` in front when the numbers are old.
+fn percent_text(remaining: f64, stale: bool) -> String {
+    let mark = if stale { "~" } else { "" };
+    if remaining > 0.0 && remaining < 1.0 {
+        format!("{mark}<1%")
+    } else {
+        format!("{mark}{}%", remaining.floor() as u8)
+    }
+}
+
+/// Time from `wall` to `reset`, while the reset is still ahead.
+fn reset_left(reset: DateTime<Utc>, wall: DateTime<Utc>) -> Option<Duration> {
+    (reset - wall).to_std().ok().filter(|left| !left.is_zero())
+}
+
+/// Time until the shown text of a reset countdown changes: the next hour above a day, the next
+/// minute below it, and the reset itself under a minute (then the text is `<1m`).
+fn countdown_wait(left: Duration) -> Duration {
+    let unit = if left > DAY {
+        HOUR
+    } else if left >= MINUTE {
+        MINUTE
+    } else {
+        return left + CLOCK_SLACK;
+    };
+    Duration::from_nanos((left.as_nanos() % unit.as_nanos()) as u64) + CLOCK_SLACK
+}
+
+/// Time until the countdown of one of the windows changes its text.
+fn limits_wait(limits: &Limits, wall: DateTime<Utc>) -> Option<Duration> {
+    [&limits.session, &limits.week]
+        .into_iter()
+        .flatten()
+        .filter_map(|window| reset_left(window.reset?, wall))
+        .map(countdown_wait)
+        .min()
+}
 
 /// Seconds below one minute, else whole minutes (`16s`, `4m`, `8h 46m`).
 fn clock(elapsed: Duration) -> String {
@@ -106,12 +220,26 @@ fn cache_mark_of(state: &TuiState, now: Instant) -> Option<CacheMark> {
 
 /// How long the screen can stay as it is: the time until a shown clock changes.
 pub(in crate::tui) fn clock_wait(state: &TuiState, now: Instant) -> Duration {
+    clock_wait_at(state, now, Utc::now())
+}
+
+/// `clock_wait` with the wall clock as an argument. The reset of a limit window is a wall
+/// time, so its countdown comes from the time left. The screen also wakes on a row too narrow
+/// to show the countdown: the text is the same then, and the redraw costs one frame a minute.
+fn clock_wait_at(state: &TuiState, now: Instant, wall: DateTime<Utc>) -> Duration {
     let mut wait = wait_while_growing(now.saturating_duration_since(state.chat_opened_at));
     if let Some(answered) = state.answered_at {
         wait = wait.min(wait_while_growing(now.saturating_duration_since(answered)));
     }
     if let Some(CacheMark::Live(left)) = cache_mark_of(state, now) {
         wait = wait.min(wait_while_shrinking(left));
+    }
+    if let Some(countdown) = state
+        .limits
+        .as_ref()
+        .and_then(|limits| limits_wait(limits, wall))
+    {
+        wait = wait.min(countdown);
     }
     wait
 }
@@ -150,7 +278,7 @@ fn git_branch(dir: &Path) -> Option<String> {
     }
 }
 
-/// `~/work/project (main)`: the home folder becomes `~`.
+/// `~/code/hermes-agent-rs (main)`: the home folder becomes `~`.
 fn path_label(cwd: &str, home: Option<&Path>, branch: Option<&str>) -> String {
     let cwd = clean(cwd);
     let short = home
@@ -198,6 +326,23 @@ struct Part {
     text: String,
     style: Style,
     rank: u8,
+}
+
+/// Which parts stay on a row of `inner` cells: the most important first, and a part that
+/// does not fit is left out, never cut.
+fn kept_parts(parts: &[Part], inner: usize) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|index| parts[*index].rank);
+    let mut kept = vec![false; parts.len()];
+    let mut used = 0;
+    for index in order {
+        let size = parts[index].text.width() + PART_SEPARATOR.width() * usize::from(used > 0);
+        if used + size <= inner {
+            kept[index] = true;
+            used += size;
+        }
+    }
+    kept
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
@@ -327,7 +472,9 @@ impl View {
         let p = &self.palette;
         let rule = Style::default().fg(p.border);
         let face = state.processing.then(|| busy_face(state));
-        let notice = (!state.status_message.is_empty()).then(|| clean(&state.status_message));
+        let notice = (!state.status_message.is_empty())
+            .then(|| clean(&state.status_message))
+            .or_else(|| state.urgent.then(|| "urgent_finalization".to_owned()));
         let has_left = face.is_some() || notice.is_some();
         let face_width = face
             .as_ref()
@@ -346,7 +493,30 @@ impl View {
         });
         let title = title.filter(|_| block >= 3 + TITLE_MIN_WIDTH);
         let block = if title.is_some() { block } else { 0 };
-        let left_room = width - block;
+        // The honor mark takes the richest form that fits next to the busy face; the title
+        // gives way to it before the number does.
+        let variants = state
+            .honor
+            .as_ref()
+            .map(|mark| self.honor_variants(mark))
+            .unwrap_or_default();
+        let pick = |block: usize| {
+            variants
+                .iter()
+                .find(|v| spans_width(v) + HONOR_FRAME + face_width + block <= width)
+                .cloned()
+        };
+        let mut honor = pick(block);
+        let (title, block) = if honor.is_none() && !variants.is_empty() && title.is_some() {
+            honor = pick(0);
+            (None, 0)
+        } else {
+            (title, block)
+        };
+        let honor_block = honor
+            .as_ref()
+            .map_or(0, |spans| spans_width(spans) + HONOR_FRAME);
+        let left_room = width - block - honor_block;
 
         let mut spans = Vec::new();
         if has_left {
@@ -380,6 +550,11 @@ impl View {
             ));
             right.push(Span::styled(" ─", rule));
         }
+        if let Some(honor) = honor {
+            right.push(Span::styled(" ", rule));
+            right.extend(honor);
+            right.push(Span::styled(" ─", rule));
+        }
         let gap = width.saturating_sub(spans_width(&spans) + spans_width(&right));
         spans.push(Span::styled("─".repeat(gap), rule));
         spans.extend(right);
@@ -394,8 +569,177 @@ impl View {
         ))
     }
 
-    /// The row under the input: `☤ model · context · … · path (branch)`, dim, parts that
-    /// have no data left out. A narrow row drops the least important parts first.
+    /// The level of what is left in a window: plain above 50 %, then warning, orange and a
+    /// bold error below 5 %.
+    fn level_style(&self, remaining: f64) -> Style {
+        let style = Style::default().fg(self.palette.status);
+        if remaining < 5.0 {
+            style
+                .fg(self.palette.colors.error)
+                .add_modifier(Modifier::BOLD)
+        } else if remaining < 25.0 {
+            style.fg(Color::Rgb(255, 140, 0))
+        } else if remaining < 50.0 {
+            style.fg(self.palette.colors.warning)
+        } else {
+            style
+        }
+    }
+
+    /// The words, the empty cells and the separators of the limits field.
+    fn muted(&self) -> Style {
+        Style::default().fg(self.palette.colors.secondary)
+    }
+
+    /// The time left until a reset in at most two units (`3d 4h`, `2h 35m`, `35m`, `<1m`).
+    fn countdown(&self, left: Duration) -> String {
+        let seconds = left.as_secs();
+        let unit = |key: &str| self.translator.text(key, &[]);
+        if left > DAY {
+            format!(
+                "{}{} {}{}",
+                seconds / 86_400,
+                unit("status.unitDay"),
+                seconds % 86_400 / 3600,
+                unit("status.unitHour")
+            )
+        } else if seconds >= 3600 {
+            format!(
+                "{}{} {}{}",
+                seconds / 3600,
+                unit("status.unitHour"),
+                seconds % 3600 / 60,
+                unit("status.unitMinute")
+            )
+        } else if seconds >= 60 {
+            format!("{}{}", seconds / 60, unit("status.unitMinute"))
+        } else {
+            unit("status.lessThanMinute")
+        }
+    }
+
+    /// One window of the limits field: `5 hours ▰▰▰▰▰▰▰▱▱▱ 70% left, resets in 2h 35m`. The
+    /// percent is what is left, not what is used. A window without data is the label and `—`.
+    fn window_spans(
+        &self,
+        label: &str,
+        window: Option<&Window>,
+        stale: bool,
+        tier: LimitTier,
+        wall: DateTime<Utc>,
+    ) -> Vec<Span<'static>> {
+        let muted = self.muted();
+        let mut spans = vec![Span::styled(self.translator.text(label, &[]), muted)];
+        let Some(window) = window else {
+            spans.push(Span::styled(" —", muted));
+            return spans;
+        };
+        let level = self.level_style(window.remaining);
+        let cells = tier.bar_cells();
+        if cells > 0 {
+            let filled = bar_cells(window.remaining, cells);
+            spans.push(Span::styled(" ", muted));
+            if filled > 0 {
+                spans.push(Span::styled(BAR_FILLED.repeat(filled), level));
+            }
+            if filled < cells {
+                spans.push(Span::styled(BAR_EMPTY.repeat(cells - filled), muted));
+            }
+        }
+        let left = window
+            .reset
+            .filter(|_| tier.shows_reset())
+            .and_then(|reset| reset_left(reset, wall))
+            .map(|left| self.countdown(left));
+        let say = |key: &str, args: &[&str]| self.translator.text(key, args);
+        let sentence = match (tier, left.as_deref()) {
+            (LimitTier::Full, Some(left)) => say("status.limitLeftResets", &[PERCENT_MARK, left]),
+            (LimitTier::Short, Some(left)) => say("status.limitLeftReset", &[PERCENT_MARK, left]),
+            (LimitTier::Compact, Some(left)) => say("status.limitReset", &[PERCENT_MARK, left]),
+            (LimitTier::Full | LimitTier::Short, None) => say("status.limitLeft", &[PERCENT_MARK]),
+            _ => PERCENT_MARK.to_owned(),
+        };
+        // The percent has its own color. A catalog without the placeholder still shows it.
+        let (before, after) = sentence.split_once(PERCENT_MARK).map_or(
+            (String::new(), format!(" {sentence}")),
+            |(before, after)| (before.to_owned(), after.to_owned()),
+        );
+        spans.push(Span::styled(format!(" {before}"), muted));
+        spans.push(Span::styled(percent_text(window.remaining, stale), level));
+        if !after.is_empty() {
+            spans.push(Span::styled(after, muted));
+        }
+        spans
+    }
+
+    /// The limits field at the right end of the status row: the 5 hour window, then the
+    /// week. Empty for a provider without limits.
+    fn limit_spans(
+        &self,
+        state: &TuiState,
+        tier: LimitTier,
+        wall: DateTime<Utc>,
+    ) -> Vec<Span<'static>> {
+        let Some(limits) = &state.limits else {
+            return Vec::new();
+        };
+        let muted = self.muted();
+        let mut spans = vec![Span::styled(" ", muted)];
+        if tier == LimitTier::Left {
+            let word = self.translator.text("status.limitsLeft", &[]);
+            spans.push(Span::styled(format!("{word} "), muted));
+        }
+        spans.extend(self.window_spans(
+            tier.session_label(),
+            limits.session.as_ref(),
+            limits.stale,
+            tier,
+            wall,
+        ));
+        spans.push(Span::styled(LIMIT_SEPARATOR, muted));
+        spans.extend(self.window_spans(
+            "status.week",
+            limits.week.as_ref(),
+            limits.stale,
+            tier,
+            wall,
+        ));
+        spans
+    }
+
+    /// The limits field and the parts at its left, for the fullest look of the field that
+    /// leaves the model and the context whole. When none does, the field keeps the word
+    /// `left`, or drops it on a row that cannot hold even that; the parts give way as usual.
+    fn fit_limits(
+        &self,
+        state: &TuiState,
+        model: &str,
+        width: usize,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> (Vec<Span<'static>>, Vec<Part>) {
+        let try_tier = |tier: LimitTier| {
+            let limits = self.limit_spans(state, tier, wall);
+            let inner = width.saturating_sub(2 + spans_width(&limits));
+            let parts = self.status_parts(state, model, inner + 2, now);
+            let kept = kept_parts(&parts, inner);
+            let whole = kept.iter().take(WHOLE_PARTS).all(|kept| *kept);
+            (limits, parts, whole)
+        };
+        for tier in LimitTier::ALL {
+            let (limits, parts, whole) = try_tier(tier);
+            if whole || limits.is_empty() {
+                return (limits, parts);
+            }
+        }
+        let (limits, parts, _) = try_tier(LimitTier::Left);
+        if spans_width(&limits) + 2 <= width {
+            return (limits, parts);
+        }
+        let (limits, parts, _) = try_tier(LimitTier::Bare);
+        (limits, parts)
+    }
+
     pub(super) fn status_row(
         &self,
         state: &TuiState,
@@ -403,23 +747,25 @@ impl View {
         width: usize,
         now: Instant,
     ) -> Line<'static> {
+        self.status_row_at(state, model, width, now, Utc::now())
+    }
+
+    /// The row under the input: `☤ model · context · … · path (branch)` at the left, dim, parts
+    /// that have no data left out, and the limits field at the right end. A narrow row drops
+    /// the least important parts first. `wall` is the time of the reset countdowns.
+    fn status_row_at(
+        &self,
+        state: &TuiState,
+        model: &str,
+        width: usize,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> Line<'static> {
         let p = &self.palette;
         let dim = Style::default().fg(p.status);
-        let inner = width.saturating_sub(2);
-        let parts = self.status_parts(state, model, width, now);
-
-        // The most important first; a part that does not fit is left out, never cut.
-        let mut order: Vec<usize> = (0..parts.len()).collect();
-        order.sort_by_key(|index| parts[*index].rank);
-        let mut kept = vec![false; parts.len()];
-        let mut used = 0;
-        for index in order {
-            let size = parts[index].text.width() + PART_SEPARATOR.width() * usize::from(used > 0);
-            if used + size <= inner {
-                kept[index] = true;
-                used += size;
-            }
-        }
+        let (limits, parts) = self.fit_limits(state, model, width, now, wall);
+        let inner = width.saturating_sub(2 + spans_width(&limits));
+        let kept = kept_parts(&parts, inner);
 
         let mut spans = vec![Span::raw(" ")];
         let mut first = true;
@@ -442,7 +788,7 @@ impl View {
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        used = spans_width(&spans) - 1;
+        let used = spans_width(&spans) - 1;
 
         let hints_width = HINTS.width();
         let show_hints = width >= HINTS_MIN_WIDTH && used + 2 + hints_width <= inner;
@@ -460,10 +806,15 @@ impl View {
             }
         }
         if show_hints {
-            let tail = hints_width + 1;
+            let tail = hints_width + 1 + spans_width(&limits);
             let gap = width.saturating_sub(spans_width(&spans) + tail);
             spans.push(Span::raw(" ".repeat(gap)));
             spans.push(Span::styled(HINTS, dim));
+        }
+        if !limits.is_empty() {
+            let gap = width.saturating_sub(spans_width(&spans) + spans_width(&limits) + 1);
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.extend(limits);
         }
         fit(spans, width, Style::default())
     }
@@ -503,6 +854,20 @@ impl View {
             };
             part(text, dim, 1);
         }
+        let free = usage.zip(window).map_or_else(
+            || "—".to_string(),
+            |(usage, max)| {
+                format!(
+                    "~{}",
+                    compact_number((max as u64).saturating_sub(usage.total_tokens))
+                )
+            },
+        );
+        part(
+            format!("{free} {}", self.translator.text("status.free", &[])),
+            dim,
+            1,
+        );
         if let Some((usage, max)) = usage.zip(window).filter(|_| segs.bar && !segs.compact_ctx) {
             let percent = (usage.total_tokens as f64 / max as f64 * 100.0)
                 .round()
@@ -708,17 +1073,578 @@ mod tests {
     fn path_label_turns_home_into_a_tilde_and_cuts_from_the_left() {
         let home = Path::new("/home/user");
         assert_eq!(
-            path_label("/home/user/work/x", Some(home), Some("main")),
-            "~/work/x (main)"
+            path_label("/home/user/code/x", Some(home), Some("main")),
+            "~/code/x (main)"
         );
         assert_eq!(path_label("/home/user", Some(home), None), "~");
         assert_eq!(
             path_label("/home/username", Some(home), None),
             "/home/username"
         );
+        assert_eq!(
+            cut_start("~/code/hermes-agent-rs (main)", 12),
+            "…t-rs (main)"
+        );
         assert_eq!(cut_start("~/work/project (main)", 12), "…ject (main)");
         assert_eq!(cut_start("short", 12), "short");
         assert_eq!(cut_start("абвгдежз", 4), "…ежз");
+    }
+
+    /// Seconds until the reset of the test windows: 2h 35m and 8h 35m plus half a minute, so
+    /// the few milliseconds between building a state and drawing it change no shown unit.
+    const SESSION_LEFT: i64 = 2 * 3600 + 35 * 60 + 30;
+    const WEEK_LEFT: i64 = 8 * 3600 + 35 * 60 + 30;
+
+    /// A state with limits. A window is (what is left in percent, seconds until its reset;
+    /// a negative number is a reset in the past).
+    fn limits_state(
+        session: Option<(f64, Option<i64>)>,
+        week: Option<(f64, Option<i64>)>,
+    ) -> TuiState {
+        use hermes_agent::account_usage::{Limits, Window};
+        let wall = chrono::Utc::now();
+        let window = |(remaining, reset): (f64, Option<i64>)| Window {
+            remaining,
+            reset: reset.map(|seconds| wall + chrono::Duration::seconds(seconds)),
+        };
+        let mut state = TuiState::default();
+        state.limits = Some(Limits {
+            week: week.map(window),
+            session: session.map(window),
+            stale: false,
+        });
+        state
+    }
+
+    fn span_with<'a>(line: &'a Line<'static>, content: &str) -> &'a Span<'static> {
+        line.spans
+            .iter()
+            .find(|span| span.content == content)
+            .unwrap_or_else(|| panic!("no span {content:?} in {}", text(line)))
+    }
+
+    /// Which look of the limits a row shows, 1 is the fullest.
+    fn limits_tier(row: &str, ru: bool) -> u8 {
+        let has = |part: &str| row.contains(part);
+        match ru {
+            false if has("resets in") => 1,
+            false if has("left, reset ") => 2,
+            false if has(", reset ") => 3,
+            false if has("left: ") => 4,
+            true if has("сброс через") => 1,
+            true if has("осталось 70%, сброс") => 2,
+            true if has(", сброс ") => 3,
+            true if has("осталось: ") => 4,
+            _ => 5,
+        }
+    }
+
+    #[test]
+    fn limits_say_what_is_left_and_when_they_reset() {
+        use ratatui::style::Color;
+        let en = View::new(&Theme::default_theme());
+        let mut ru = View::new(&Theme::default_theme());
+        ru.set_language("ru");
+        let line =
+            |view: &View, state: &TuiState| view.status_row(state, "model", 250, Instant::now());
+        let row = |view: &View, state: &TuiState| text(&line(view, state)).trim_end().to_owned();
+        let both = limits_state(
+            Some((70.0, Some(SESSION_LEFT))),
+            Some((25.0, Some(WEEK_LEFT))),
+        );
+
+        // The 5 hour window stands first. The percent is what is left, the bar shows it.
+        let shown = row(&en, &both);
+        assert!(
+            shown.ends_with(
+                "5 hours ▰▰▰▰▰▰▰▱▱▱ 70% left, resets in 2h 35m │ \
+                 week ▰▰▱▱▱▱▱▱▱▱ 25% left, resets in 8h 35m"
+            ),
+            "{shown}"
+        );
+        let shown = row(&ru, &both);
+        assert!(
+            shown.ends_with(
+                "5 часов ▰▰▰▰▰▰▰▱▱▱ осталось 70%, сброс через 2ч 35м │ \
+                 неделя ▰▰▱▱▱▱▱▱▱▱ осталось 25%, сброс через 8ч 35м"
+            ),
+            "{shown}"
+        );
+
+        // The level colors the filled cells and the percent. The empty cells, the words and
+        // the separator stay muted.
+        let muted = en.palette.colors.secondary;
+        let orange = Color::Rgb(255, 140, 0);
+        for (left, level, bold) in [
+            (100.0, en.palette.status, false),
+            (50.0, en.palette.status, false),
+            (49.9, en.palette.colors.warning, false),
+            (25.0, en.palette.colors.warning, false),
+            (24.9, orange, false),
+            (5.0, orange, false),
+            (4.9, en.palette.colors.error, true),
+            (0.0, en.palette.colors.error, true),
+        ] {
+            let state = limits_state(
+                Some((left, Some(SESSION_LEFT))),
+                Some((100.0, Some(WEEK_LEFT))),
+            );
+            let shown = line(&en, &state);
+            let first = |mark: char| {
+                shown
+                    .spans
+                    .iter()
+                    .find(|span| span.content.starts_with(mark))
+            };
+            let mut colored = vec![span_with(&shown, &format!("{}%", left.floor()))];
+            if left > 0.0 {
+                colored.push(first('▰').unwrap());
+            }
+            for span in colored {
+                assert_eq!(span.style.fg, Some(level), "{left}: {}", text(&shown));
+                assert_eq!(span.style.add_modifier.contains(Modifier::BOLD), bold);
+            }
+            let mut quiet = vec![
+                span_with(&shown, "5 hours"),
+                span_with(&shown, " │ "),
+                span_with(&shown, " left, resets in 2h 35m"),
+            ];
+            if left < 100.0 {
+                quiet.push(first('▱').unwrap());
+            }
+            for span in quiet {
+                assert_eq!(span.style.fg, Some(muted), "{left}: {}", text(&shown));
+                assert!(!span.style.add_modifier.contains(Modifier::BOLD));
+            }
+        }
+
+        // Cells are floored, an open window has one at least and only 100 % has them all.
+        for (left, bar, percent) in [
+            (0.0, "▱▱▱▱▱▱▱▱▱▱", "0%"),
+            (0.4, "▰▱▱▱▱▱▱▱▱▱", "<1%"),
+            (5.0, "▰▱▱▱▱▱▱▱▱▱", "5%"),
+            (99.9, "▰▰▰▰▰▰▰▰▰▱", "99%"),
+            (100.0, "▰▰▰▰▰▰▰▰▰▰", "100%"),
+        ] {
+            let state = limits_state(
+                Some((left, Some(SESSION_LEFT))),
+                Some((25.0, Some(WEEK_LEFT))),
+            );
+            let shown = row(&en, &state);
+            let want = format!("5 hours {bar} {percent} left, resets in 2h 35m │ week");
+            assert!(shown.contains(&want), "{want} not in {shown}");
+            let shown = row(&ru, &state);
+            let want = format!("5 часов {bar} осталось {percent}, сброс через 2ч 35м │ неделя");
+            assert!(shown.contains(&want), "{want} not in {shown}");
+        }
+
+        // Stale numbers carry a tilde.
+        let mut state = limits_state(
+            Some((0.4, Some(SESSION_LEFT))),
+            Some((25.0, Some(WEEK_LEFT))),
+        );
+        state.limits.as_mut().unwrap().stale = true;
+        let shown = row(&en, &state);
+        assert!(
+            shown.contains("▰▱▱▱▱▱▱▱▱▱ ~<1% left") && shown.contains("▰▰▱▱▱▱▱▱▱▱ ~25% left"),
+            "{shown}"
+        );
+
+        // A window without data has no bar and no reset.
+        let state = limits_state(None, Some((25.0, Some(WEEK_LEFT))));
+        let shown = row(&en, &state);
+        assert!(
+            shown.contains("5 hours — │ week ▰▰▱▱▱▱▱▱▱▱ 25% left"),
+            "{shown}"
+        );
+        let state = limits_state(Some((70.0, Some(SESSION_LEFT))), None);
+        assert!(row(&en, &state).ends_with("resets in 2h 35m │ week —"));
+        assert!(row(&ru, &state).ends_with("сброс через 2ч 35м │ неделя —"));
+        let state = limits_state(None, None);
+        assert!(row(&en, &state).ends_with("5 hours — │ week —"));
+        assert!(row(&ru, &state).ends_with("5 часов — │ неделя —"));
+
+        // No reset time, or one that has passed: the reset part is left out.
+        for reset in [None, Some(-60)] {
+            let state = limits_state(Some((70.0, reset)), Some((25.0, reset)));
+            let shown = row(&en, &state);
+            assert!(
+                shown.ends_with("5 hours ▰▰▰▰▰▰▰▱▱▱ 70% left │ week ▰▰▱▱▱▱▱▱▱▱ 25% left"),
+                "{shown}"
+            );
+            let shown = row(&ru, &state);
+            assert!(
+                shown.ends_with("5 часов ▰▰▰▰▰▰▰▱▱▱ осталось 70% │ неделя ▰▰▱▱▱▱▱▱▱▱ осталось 25%"),
+                "{shown}"
+            );
+        }
+
+        // Two units at most: days and hours above a day, hours and minutes, minutes, `<1m`.
+        for (seconds, en_left, ru_left) in [
+            (3 * 86_400 + 4 * 3600 + 30, "3d 4h", "3д 4ч"),
+            (86_400 + 30, "1d 0h", "1д 0ч"),
+            (23 * 3600 + 59 * 60 + 30, "23h 59m", "23ч 59м"),
+            (2 * 3600 + 30, "2h 0m", "2ч 0м"),
+            (35 * 60 + 30, "35m", "35м"),
+            (90, "1m", "1м"),
+            (30, "<1m", "<1м"),
+        ] {
+            let state = limits_state(Some((70.0, Some(seconds))), None);
+            let shown = row(&en, &state);
+            assert!(
+                shown.contains(&format!("70% left, resets in {en_left} │ week —")),
+                "{shown}"
+            );
+            let shown = row(&ru, &state);
+            assert!(
+                shown.contains(&format!("осталось 70%, сброс через {ru_left} │ неделя —")),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_get_shorter_before_the_model_and_the_context_do() {
+        let now = Instant::now();
+        let mut state = state_with_cache(now, Duration::from_secs(10));
+        state.context_max = Some(1_000_000);
+        state.effort = Some("xhigh".into());
+        state.limits = limits_state(
+            Some((70.0, Some(SESSION_LEFT))),
+            Some((25.0, Some(WEEK_LEFT))),
+        )
+        .limits;
+        let en = View::new(&Theme::default_theme());
+        let mut ru = View::new(&Theme::default_theme());
+        ru.set_language("ru");
+        // (width, the look that shows). The model and the context need 35 cells, so a look
+        // shows from that width plus its own width and the two margins of the row.
+        let pins = |ru: bool| -> Vec<(usize, u8)> {
+            if ru {
+                vec![
+                    (250, 1),
+                    (142, 1),
+                    (141, 2),
+                    (120, 2),
+                    (119, 3),
+                    (97, 3),
+                    (96, 4),
+                    (67, 4),
+                    (66, 4),
+                    (32, 4),
+                    (31, 5),
+                ]
+            } else {
+                vec![
+                    (250, 1),
+                    (128, 1),
+                    (127, 2),
+                    (110, 2),
+                    (109, 3),
+                    (95, 3),
+                    (94, 4),
+                    (61, 4),
+                    (60, 4),
+                    (26, 4),
+                    (25, 5),
+                ]
+            }
+        };
+        for (view, is_ru) in [(&en, false), (&ru, true)] {
+            for (width, tier) in pins(is_ru) {
+                let line = view.status_row(&state, "claude-opus-5-5", width, now);
+                let row = text(&line);
+                assert_eq!(limits_tier(&row, is_ru), tier, "{width}: {row:?}");
+                assert_eq!(row.width(), width, "{width}: {row:?}");
+                // The percents are never cut.
+                assert!(
+                    row.contains("70%") && row.contains("25%"),
+                    "{width}: {row:?}"
+                );
+                // The model and the context stay whole as long as a look can leave room.
+                let context_room = if is_ru { 67 } else { 61 };
+                if width >= context_room {
+                    assert!(
+                        row.contains("☤ claude-opus-5-5 xhigh")
+                            && (row.contains("~1.1k tok") || row.contains("~1.1k/1M")),
+                        "{width}: {row:?}"
+                    );
+                } else if width >= 60 {
+                    // Not even the shortest word fits: the context gives way, as it did.
+                    assert!(!row.contains("~1.1k"), "{width}: {row:?}");
+                }
+            }
+            // The look only gets shorter while the row narrows; both percents stay.
+            let mut last = 1;
+            for width in (40..=250).rev() {
+                let row = text(&view.status_row(&state, "claude-opus-5-5", width, now));
+                let tier = limits_tier(&row, is_ru);
+                assert!(tier >= last, "{width}: {row:?}");
+                assert_eq!(row.width(), width, "{width}: {row:?}");
+                assert!(
+                    row.contains("70%") && row.contains("25%"),
+                    "{width}: {row:?}"
+                );
+                last = tier;
+            }
+        }
+        // The key hints stay when there is room for them.
+        let wide = text(&en.status_row(&state, "claude-opus-5-5", 250, now));
+        assert!(wide.contains("/ commands · @ files"), "{wide:?}");
+    }
+
+    #[test]
+    fn clock_wait_follows_the_reset_countdown() {
+        let now = Instant::now();
+        let mut state = TuiState::default();
+        // The chat is an hour old to the second: its own clock changes in a minute.
+        state.chat_opened_at = now - Duration::from_secs(3600);
+        let near = |wait: Duration, seconds: f64| {
+            assert!(
+                (wait.as_secs_f64() - seconds).abs() < 1.0,
+                "{wait:?} is not about {seconds} s"
+            );
+            assert!(wait >= CLOCK_SLACK);
+        };
+        near(clock_wait(&state, now), 60.0);
+
+        // Hours and minutes change on the minute, so the wait ends there.
+        state.limits = limits_state(Some((70.0, Some(5 * 3600 + 10 * 60 + 20))), None).limits;
+        near(clock_wait(&state, now), 20.0);
+        // The nearer of the two windows decides.
+        state.limits = limits_state(
+            Some((70.0, Some(5 * 3600 + 10 * 60 + 40))),
+            Some((25.0, Some(8 * 3600 + 35 * 60 + 25))),
+        )
+        .limits;
+        near(clock_wait(&state, now), 25.0);
+        // Under a minute the text `<1m` holds until the reset passes: no wake each second.
+        state.limits = limits_state(Some((70.0, Some(25))), None).limits;
+        near(clock_wait(&state, now), 25.0);
+        // A far reset never asks for more wakes than the chat clock does.
+        state.limits = limits_state(
+            None,
+            Some((25.0, Some(3 * 86_400 + 4 * 3600 + 40 * 60 + 10))),
+        )
+        .limits;
+        near(clock_wait(&state, now), 60.0);
+        // A reset in the past, a window without a reset and a window without data wake nothing.
+        for window in [Some((70.0, Some(-60))), Some((70.0, None)), None] {
+            state.limits = limits_state(window, None).limits;
+            near(clock_wait(&state, now), 60.0);
+        }
+
+        // With a fixed wall clock the wait is exact: it ends at the change of the text.
+        use hermes_agent::account_usage::{Limits, Window};
+        let wall: DateTime<Utc> = "2030-01-01T09:00:00Z".parse().unwrap();
+        let ahead = |seconds: i64| Window {
+            remaining: 70.0,
+            reset: Some(wall + chrono::Duration::seconds(seconds)),
+        };
+        state.limits = Some(Limits {
+            session: Some(ahead(5 * 3600 + 10 * 60 + 20)),
+            week: Some(ahead(3 * 86_400 + 4 * 3600 + 40 * 60 + 10)),
+            stale: false,
+        });
+        assert_eq!(
+            clock_wait_at(&state, now, wall),
+            Duration::from_secs(20) + CLOCK_SLACK
+        );
+        // Above a day only the hours move, so the wait runs to the next full hour. At 24 hours
+        // and below the minutes move.
+        let wait = |seconds: u64| countdown_wait(Duration::from_secs(seconds));
+        assert_eq!(
+            wait(3 * 86_400 + 4 * 3600 + 40 * 60 + 10),
+            Duration::from_secs(2410) + CLOCK_SLACK
+        );
+        assert_eq!(wait(86_400 + 30), Duration::from_secs(30) + CLOCK_SLACK);
+        assert_eq!(wait(86_400), CLOCK_SLACK);
+        assert_eq!(
+            wait(2 * 3600 + 35 * 60 + 20),
+            Duration::from_secs(20) + CLOCK_SLACK
+        );
+        assert_eq!(wait(3600), CLOCK_SLACK);
+        assert_eq!(wait(59), Duration::from_secs(59) + CLOCK_SLACK);
+
+        // Walk the countdowns to their end: each wake lands on a new text, and the text does
+        // not change before it.
+        let view = View::new(&Theme::default_theme());
+        for (start, wakes) in [(90, Some(2)), (3600 + 20, None), (25 * 3600 + 30, None)] {
+            let reset = wall + chrono::Duration::seconds(start);
+            let (mut at, mut count) = (wall, 0);
+            while let Some(left) = reset_left(reset, at) {
+                let shown = view.countdown(left);
+                let wait = countdown_wait(left);
+                let early = at
+                    + chrono::Duration::from_std(wait - CLOCK_SLACK - Duration::from_millis(1))
+                        .unwrap();
+                assert_eq!(
+                    reset_left(reset, early).map(|l| view.countdown(l)),
+                    Some(shown.clone()),
+                    "{shown} woke late"
+                );
+                at += chrono::Duration::from_std(wait).unwrap();
+                assert_ne!(
+                    reset_left(reset, at).map(|l| view.countdown(l)),
+                    Some(shown.clone()),
+                    "{shown} woke early"
+                );
+                count += 1;
+            }
+            assert!(
+                wakes.is_none_or(|wakes| wakes == count),
+                "{start}: {count} wakes"
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_windows_are_independent() {
+        use hermes_agent::account_usage::Limits;
+        let view = View::new(&Theme::default_theme());
+        let mut state = TuiState::default();
+        let orange = ratatui::style::Color::Rgb(255, 140, 0);
+        for (left, percent, color, bold) in [
+            (50.0, "50%", view.palette.status, false),
+            (49.9, "49%", view.palette.colors.warning, false),
+            (25.0, "25%", view.palette.colors.warning, false),
+            (24.9, "24%", orange, false),
+            (5.0, "5%", orange, false),
+            (4.9, "4%", view.palette.colors.error, true),
+        ] {
+            let reset = (chrono::Utc::now() + chrono::Duration::seconds(SESSION_LEFT)).to_rfc3339();
+            state.limits = Some(Limits::from_payload(
+                "anthropic",
+                &serde_json::json!({
+                    "five_hour":{"utilization":100.0-left,"resets_at":reset},
+                    "seven_day":{"utilization":0}
+                }),
+            ));
+            let line = view.status_row(&state, "model", 250, Instant::now());
+            // The level of the 5 hour window colors its filled cells and its percent only.
+            let bars: Vec<_> = line
+                .spans
+                .iter()
+                .filter(|span| span.content.starts_with('▰'))
+                .collect();
+            assert_eq!(bars.len(), 2, "{}", text(&line));
+            let session = [bars[0], span_with(&line, percent)];
+            for span in session {
+                assert_eq!(span.style.fg, Some(color), "{left}: {}", text(&line));
+                assert_eq!(span.style.add_modifier.contains(Modifier::BOLD), bold);
+            }
+            // The week is full: it keeps the plain status color whatever the 5 hours say.
+            let week = [bars[1], span_with(&line, "100%")];
+            for span in week {
+                assert_eq!(span.style.fg, Some(view.palette.status), "{left}");
+                assert!(!span.style.add_modifier.contains(Modifier::BOLD));
+            }
+        }
+        state.limits.as_mut().unwrap().stale = true;
+        let row = text(&view.status_row(&state, "model", 250, Instant::now()));
+        assert!(
+            row.contains("week ▰▰▰▰▰▰▰▰▰▰ ~100%") && row.contains("~4% left"),
+            "{row}"
+        );
+        // A narrow row keeps both percents.
+        let row = text(&view.status_row(&state, "model", 40, Instant::now()));
+        assert!(row.contains("~100%") && row.contains("~4%"), "{row}");
+        let limits = Limits::from_payload(
+            "openai-codex",
+            &serde_json::json!({"rate_limit":{
+                "primary_window":{"limit_window_seconds":604800,"used_percent":100,"reset_at":1800000000},
+                "secondary_window":{"limit_window_seconds":18000,"used_percent":25}
+            }}),
+        );
+        assert_eq!(limits.session.unwrap().remaining, 75.0);
+        let week = limits.week.unwrap();
+        assert_eq!(week.remaining, 0.0);
+        assert_eq!(week.reset.unwrap().timestamp(), 1800000000);
+    }
+
+    #[test]
+    fn a_narrow_row_shortens_the_limits_and_keeps_both_percents() {
+        use hermes_agent::account_usage::Limits;
+        let view = View::new(&Theme::default_theme());
+        let state = limits_state(
+            Some((80.0, Some(SESSION_LEFT))),
+            Some((49.6, Some(86_400 + 4 * 3600 + 30))),
+        );
+        let row = |state: &TuiState, width| -> String {
+            let line = view.status_row(state, "model", width, Instant::now());
+            text(&line).trim_end().to_owned()
+        };
+
+        // 49.6 % is under 50 %: the number does not round up to 50.
+        let wide = view.status_row(&state, "model", 250, Instant::now());
+        assert!(
+            text(&wide).trim_end().ends_with(
+                "5 hours ▰▰▰▰▰▰▰▰▱▱ 80% left, resets in 2h 35m │ \
+                 week ▰▰▰▰▱▱▱▱▱▱ 49% left, resets in 1d 4h"
+            ),
+            "{}",
+            text(&wide)
+        );
+        assert_eq!(
+            span_with(&wide, "49%").style.fg,
+            Some(view.palette.colors.warning)
+        );
+        // Narrower: the bars get shorter, then the words, then the reset times go.
+        assert!(
+            row(&state, 100).ends_with(
+                "5 hours ▰▰▰▰▱ 80% left, reset 2h 35m │ week ▰▰▱▱▱ 49% left, reset 1d 4h"
+            ),
+            "{}",
+            row(&state, 100)
+        );
+        assert!(
+            row(&state, 80).ends_with("5h ▰▰▰▰▱ 80%, reset 2h 35m │ week ▰▰▱▱▱ 49%, reset 1d 4h"),
+            "{}",
+            row(&state, 80)
+        );
+        assert!(
+            row(&state, 50).ends_with("left: 5h 80% │ week 49%"),
+            "{}",
+            row(&state, 50)
+        );
+        // Narrowest: the percents stay, the word goes.
+        assert!(
+            row(&state, 20).ends_with(" 5h 80% │ week 49%"),
+            "{}",
+            row(&state, 20)
+        );
+
+        // An answer without a use and without a reset shows no number.
+        let mut state = TuiState::default();
+        state.limits = Some(Limits::from_payload(
+            "anthropic",
+            &serde_json::json!({"seven_day": {"utilization": "12"}, "five_hour": {"utilization": 140}}),
+        ));
+        assert!(
+            row(&state, 250).ends_with("5 hours ▱▱▱▱▱▱▱▱▱▱ 0% left │ week —"),
+            "{}",
+            row(&state, 250)
+        );
+    }
+
+    #[test]
+    fn the_free_context_follows_the_use_and_never_goes_under_zero() {
+        let view = View::new(&Theme::default_theme());
+        let now = Instant::now();
+        let mut state = state_with_cache(now, Duration::from_secs(10));
+        state.context_max = Some(2_000);
+        let row = |state: &TuiState| text(&view.status_row(state, "model", 200, now));
+        assert!(row(&state).contains("~910 free"), "{}", row(&state));
+
+        // After a compression the history is shorter.
+        state.usage.as_mut().unwrap().total_tokens = 300;
+        assert!(row(&state).contains("~1.7k free"), "{}", row(&state));
+        // The history is longer than the window.
+        state.usage.as_mut().unwrap().total_tokens = 5_000;
+        assert!(row(&state).contains("~0 free"), "{}", row(&state));
+        // A new chat has no use yet.
+        state.usage = None;
+        assert!(row(&state).contains("— free"), "{}", row(&state));
     }
 
     fn full_state(now: Instant) -> TuiState {
@@ -742,6 +1668,7 @@ mod tests {
         for part in [
             "☤ claude-opus-5-5 xhigh",
             "~1.1k/1M",
+            "free",
             "◎ 93%",
             "● live",
             "◷ 1.0s",
@@ -862,6 +1789,17 @@ mod tests {
             "{busy}"
         );
         assert!(busy.ends_with("Telegram updates ─"), "{busy}");
+    }
+
+    #[test]
+    fn the_row_names_the_urgent_mode() {
+        let view = View::new(&Theme::default_theme());
+        let mut state = TuiState::default();
+        assert!(!text(&view.title_rule(&state, 80)).contains("urgent_finalization"));
+        state.urgent = true;
+        let row = text(&view.title_rule(&state, 80));
+        assert!(row.contains("urgent_finalization"), "{row}");
+        assert_eq!(row.width(), 80, "{row}");
     }
 
     /// The screen of a frame, row by row.
@@ -991,7 +1929,8 @@ mod tests {
     #[test]
     fn every_bottom_row_is_as_wide_as_the_window_from_40_to_250_cells() {
         let mut view = View::new(&Theme::default_theme());
-        view.cwd = "/home/user/work/очень/глубокий/путь/к/рабочей/папке/проекта/project".into();
+        view.cwd =
+            "/home/user/code/очень/глубокий/путь/к/рабочей/папке/проекта/hermes-agent-rs".into();
         let now = Instant::now();
         let mut state = full_state(now);
         state.title = Some("Привет, нужен план для строки состояния и цели в терминале".into());

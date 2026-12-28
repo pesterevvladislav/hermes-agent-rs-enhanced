@@ -84,6 +84,30 @@ fn telegram_proxy(config: &GatewayConfig) -> crate::adapter::AdapterProxyConfig 
     }
 }
 
+/// The Telegram adapter of the bot process, built from the `telegram` platform block.
+#[cfg(feature = "telegram")]
+fn telegram_adapter(
+    config: &GatewayConfig,
+    platform_cfg: &hermes_config::PlatformConfig,
+    token: String,
+) -> Result<crate::platforms::telegram::TelegramAdapter, hermes_core::GatewayError> {
+    use crate::platforms::telegram::{TelegramAdapter, TelegramConfig};
+
+    let (parse_markdown, parse_html) = telegram_text_switches(platform_cfg);
+    let telegram_config = TelegramConfig {
+        token,
+        webhook_url: None,
+        polling: true,
+        proxy: telegram_proxy(config),
+        parse_markdown,
+        parse_html,
+        poll_timeout: 30,
+        bot_username: None,
+    };
+    let keep = std::env::var_os(crate::platforms::telegram::KEEP_WAITING_ENV).is_some();
+    Ok(TelegramAdapter::for_platform(telegram_config, platform_cfg)?.skip_waiting(!keep))
+}
+
 /// Register all platform adapters based on configuration.
 ///
 /// This function registers all enabled platform adapters from the configuration
@@ -176,23 +200,10 @@ pub async fn register_platforms(
                 if let Some(msg) = fatal_by_platform.remove("telegram") {
                     errors.push(("telegram".to_string(), msg));
                 } else if let Some(token) = hermes_config::platform_token_or_extra(platform_cfg) {
-                    use crate::platforms::telegram::{TelegramAdapter, TelegramConfig};
-
-                    let (parse_markdown, parse_html) = telegram_text_switches(platform_cfg);
-                    let telegram_config = TelegramConfig {
-                        token,
-                        webhook_url: None,
-                        polling: true,
-                        proxy: telegram_proxy(config),
-                        parse_markdown,
-                        parse_html,
-                        poll_timeout: 30,
-                        bot_username: None,
-                    };
                     // Buttons of a command approval: only listed users can press them.
-                    let lock = crate::platforms::telegram_lock::acquire(&telegram_config.token);
+                    let lock = crate::platforms::telegram_lock::acquire(&token);
                     let adapter = lock.and_then(|lock| {
-                        let adapter = TelegramAdapter::new(telegram_config)?
+                        let adapter = telegram_adapter(config, platform_cfg, token)?
                             .with_choice_users(
                                 platform_cfg
                                     .allowed_users
@@ -782,7 +793,7 @@ pub async fn register_platforms(
 
 #[cfg(all(test, feature = "telegram"))]
 mod tests {
-    use super::{telegram_proxy, telegram_text_switches};
+    use super::{telegram_adapter, telegram_proxy, telegram_text_switches};
     use hermes_config::{GatewayConfig, PlatformConfig};
     use serde_json::json;
 
@@ -796,6 +807,32 @@ mod tests {
         let proxy = telegram_proxy(&config);
         assert_eq!(proxy.http_proxy.as_deref(), Some("http://h:1"));
         assert_eq!(proxy.socks_proxy.as_deref(), Some("socks5://s:2"));
+    }
+
+    #[test]
+    fn the_bot_talks_to_the_bot_api_server_of_the_config() {
+        let adapter = |base_url: Option<&str>| {
+            let mut block = PlatformConfig::default();
+            if let Some(base_url) = base_url {
+                block.extra.insert("base_url".into(), json!(base_url));
+            }
+            telegram_adapter(&GatewayConfig::default(), &block, "123456:tok".into())
+        };
+        assert_eq!(
+            adapter(None).unwrap().api_base(),
+            "https://api.telegram.org/bot123456:tok"
+        );
+        assert_eq!(
+            adapter(Some("http://127.0.0.1:8081")).unwrap().api_base(),
+            "http://127.0.0.1:8081/bot123456:tok"
+        );
+        // The token never goes to an address that is not HTTP: the bot does not start.
+        let error = adapter(Some("ftp://example.com"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("base_url"), "{error}");
+        assert!(!error.contains("tok"), "{error}");
     }
 
     fn block(extra: &[(&str, bool)]) -> PlatformConfig {

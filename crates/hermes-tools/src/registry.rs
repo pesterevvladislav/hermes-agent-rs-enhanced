@@ -86,6 +86,8 @@ pub struct ToolRegistryInner {
     tools: HashMap<String, ToolEntry>,
     /// Tool and toolset names that `register` skips.
     disabled: std::collections::HashSet<String>,
+    /// The manager of the background processes, shared by all clones.
+    processes: Option<Arc<crate::tools::process_registry::ProcessManager>>,
     /// Global default max result size in characters.
     pub global_max_result_size_chars: usize,
 }
@@ -103,6 +105,7 @@ impl ToolRegistry {
             inner: Arc::new(Mutex::new(ToolRegistryInner {
                 tools: HashMap::new(),
                 disabled: Default::default(),
+                processes: None,
                 global_max_result_size_chars: DEFAULT_MAX_RESULT_SIZE,
             })),
         }
@@ -126,9 +129,21 @@ impl ToolRegistry {
             inner: Arc::new(Mutex::new(ToolRegistryInner {
                 tools: HashMap::new(),
                 disabled: Default::default(),
+                processes: None,
                 global_max_result_size_chars: max,
             })),
         }
+    }
+
+    /// Keep the manager of the background processes, for the code that hands them
+    /// over at a restart.
+    pub fn set_processes(&self, processes: Arc<crate::tools::process_registry::ProcessManager>) {
+        self.inner.lock().unwrap().processes = Some(processes);
+    }
+
+    /// The manager of the background processes, when the built-in tools made one.
+    pub fn processes(&self) -> Option<Arc<crate::tools::process_registry::ProcessManager>> {
+        self.inner.lock().unwrap().processes.clone()
     }
 
     /// Register a new tool.

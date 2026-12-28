@@ -72,8 +72,8 @@ pub async fn run_command(cmd: Command, timeout: Duration) -> CommandOutcome {
 /// Receives the bytes of one output stream as they arrive.
 pub type OutputSink<'a> = dyn FnMut(&[u8]) + Send + 'a;
 
-/// How long the pipes are read after SIGKILL.
-const DRAIN: Duration = Duration::from_millis(500);
+/// How long the pipes are read after the end of a process.
+pub const DRAIN: Duration = Duration::from_millis(500);
 
 async fn pump(pipe: Option<impl AsyncRead + Unpin>, sink: &mut OutputSink<'_>) -> io::Result<()> {
     let Some(mut pipe) = pipe else {
@@ -109,6 +109,7 @@ pub async fn run_command_streaming(
     #[cfg(unix)]
     new_session(&mut cmd);
     crate::secret_env::scrub_secret_env(&mut cmd);
+    crate::agent_mark::mark_agent_process(&mut cmd);
     // In a read-only scope (`/plan`) the kernel refuses every file write of the
     // command and of its children. No restriction means no command.
     if let Err(e) = crate::read_only::restrict(&mut cmd) {

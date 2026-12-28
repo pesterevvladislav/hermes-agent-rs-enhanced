@@ -461,13 +461,14 @@ async fn stalled_plain_answer_fails_within_the_limit() {
     }
 }
 
-#[tokio::test]
-async fn a_child_with_a_profile_asks_the_model_of_that_profile() {
-    let done =
-        r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#;
-    let (url, requests) = serve(vec![reply(&[done], End::Done)]).await;
-    let home = tempfile::tempdir().unwrap();
-    let profile = home.path().join("profiles/reviewer");
+/// The answer "done" of an OpenAI-compatible server.
+const DONE: &str =
+    r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#;
+
+/// Make the profile `name` below `home` and return its folder. The server at
+/// `url` serves its model `box:profile-model`.
+fn make_profile(home: &std::path::Path, name: &str, url: &str) -> std::path::PathBuf {
+    let profile = home.join("profiles").join(name);
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(
         profile.join("config.yaml"),
@@ -476,6 +477,14 @@ async fn a_child_with_a_profile_asks_the_model_of_that_profile() {
         ),
     )
     .unwrap();
+    profile
+}
+
+#[tokio::test]
+async fn a_child_with_a_profile_asks_the_model_of_that_profile() {
+    let (url, requests) = serve(vec![reply(&[DONE], End::Done)]).await;
+    let home = tempfile::tempdir().unwrap();
+    make_profile(home.path(), "reviewer", &url);
     let orchestrator = Arc::new(SubAgentOrchestrator::new(SubAgentOrchestratorConfig {
         parent_config: AgentConfig::default(),
         tool_registry: Arc::new(ToolRegistry::new()),
@@ -502,4 +511,278 @@ async fn a_child_with_a_profile_asks_the_model_of_that_profile() {
     let answer: Value = serde_json::from_str(&orchestrator.execute(child("nobody")).await).unwrap();
     assert_eq!(answer["status"], "failed", "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("does not exist"));
+}
+
+/// Sets `HERMES_HOME` until the value drops.
+struct ProcessHome {
+    previous: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessHome {
+    fn set(home: &std::path::Path) -> Self {
+        let lock = hermes_config::managed_gateway::test_lock::lock();
+        let previous = std::env::var_os("HERMES_HOME");
+        std::env::set_var("HERMES_HOME", home);
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for ProcessHome {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(home) => std::env::set_var("HERMES_HOME", home),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
+    }
+}
+
+const MASTER_SOUL: &str = "You are the master: delegate all work.";
+const CODER_SOUL: &str = "You are the coder: write the code yourself.";
+
+#[tokio::test]
+#[ignore = "requires a local Ollama server with qwen:latest"]
+async fn ollama_child_uses_profile_instead_of_master() {
+    let root = tempfile::tempdir().unwrap();
+    let master = root.path().join("profiles/master");
+    let coder = root.path().join("profiles/coder");
+    std::fs::create_dir_all(&master).unwrap();
+    std::fs::create_dir_all(&coder).unwrap();
+    std::fs::write(master.join("SOUL.md"), "The role code is MASTER_RED.").unwrap();
+    std::fs::write(coder.join("SOUL.md"), "The role code is CODER_BLUE.").unwrap();
+    std::fs::write(
+        coder.join("config.yaml"),
+        format!(
+            "model: 'ollama:qwen:latest'\nllm_providers:\n  ollama:\n    base_url: '{}'\n    num_ctx: 8192\n",
+            hermes_agent::ollama::DEFAULT_ROOT
+        ),
+    )
+    .unwrap();
+    let _home = ProcessHome::set(&master);
+    let parent = AgentLoop::new(
+        AgentConfig {
+            hermes_home: Some(master.display().to_string()),
+            skip_memory: true,
+            background_review_enabled: false,
+            ..Default::default()
+        },
+        Arc::new(ToolRegistry::new()),
+        Arc::new(generic("http://127.0.0.1:1")),
+    );
+    let orchestrator = Arc::new(SubAgentOrchestrator::from_parent(&parent, master));
+    let result = orchestrator
+        .execute(SubAgentRequest {
+            task: "Return your role code from your instructions. Output only the code.".into(),
+            profile: Some("coder".into()),
+            child_depth: 1,
+            max_depth: 4,
+            ..Default::default()
+        })
+        .await;
+    let answer: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(answer["status"], "completed", "{answer}");
+    let text = answer["result"].as_str().unwrap();
+    assert!(
+        text.contains("CODER_BLUE") && !text.contains("MASTER_RED"),
+        "{text}"
+    );
+}
+
+/// A child with the profile `coder`. Its master has the tools `terminal`,
+/// `delegate_task` and `subagents`, and a `SOUL.md` with [`MASTER_SOUL`].
+struct CoderChild {
+    /// The home of the master below the root home. Empty: the root home.
+    master_home: &'static str,
+    /// `SOUL.md` of the profile. `None`: the profile has no such file.
+    soul: Option<&'static str>,
+    /// More lines for the `config.yaml` of the profile.
+    config: &'static str,
+}
+
+impl CoderChild {
+    /// The system text and the tool names that the model of the child got.
+    async fn run(self) -> (String, Vec<String>) {
+        self.run_mode(false).await
+    }
+
+    async fn run_mode(self, background: bool) -> (String, Vec<String>) {
+        let (url, requests) = serve(vec![reply(&[DONE], End::Done)]).await;
+        let root = tempfile::tempdir().unwrap();
+        let master_home = root.path().join(self.master_home);
+        std::fs::create_dir_all(&master_home).unwrap();
+        std::fs::write(root.path().join("SOUL.md"), MASTER_SOUL).unwrap();
+        std::fs::write(master_home.join("SOUL.md"), MASTER_SOUL).unwrap();
+        let profile = make_profile(root.path(), "coder", &url);
+        if let Some(soul) = self.soul {
+            std::fs::write(profile.join("SOUL.md"), soul).unwrap();
+        }
+        let config = std::fs::read_to_string(profile.join("config.yaml")).unwrap();
+        std::fs::write(profile.join("config.yaml"), config + self.config).unwrap();
+        let _home = ProcessHome::set(&master_home);
+
+        let mut tools = ToolRegistry::new();
+        for name in ["terminal", "patch", "delegate_task", "subagents"] {
+            tools.register(
+                name,
+                hermes_core::ToolSchema::new(name, name, hermes_core::JsonSchema::new("object")),
+                Arc::new(|_| Ok(String::new())),
+            );
+        }
+        let master = AgentLoop::new(
+            AgentConfig {
+                hermes_home: Some(master_home.to_string_lossy().into_owned()),
+                skip_memory: true,
+                quiet_mode: true,
+                memory_nudge_interval: 0,
+                skill_creation_nudge_interval: 0,
+                background_review_enabled: false,
+                ..AgentConfig::default()
+            },
+            Arc::new(tools),
+            // The master's own server does not answer.
+            Arc::new(generic("http://127.0.0.1:1")),
+        );
+        let orchestrator = Arc::new(SubAgentOrchestrator::from_parent(&master, master_home));
+
+        let request = SubAgentRequest {
+            task: "look".into(),
+            profile: Some("coder".into()),
+            child_depth: 1,
+            max_depth: 4,
+            ..Default::default()
+        };
+        let answer = if background {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            orchestrator.set_finished_handler(Arc::new(move |child| {
+                tx.send(child.result).unwrap();
+            }));
+            orchestrator.spawn(request);
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            orchestrator.execute(request).await
+        };
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["status"], "completed", "{answer}");
+
+        let request = requests.lock().unwrap()[0].clone();
+        let system = request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|message| message["role"] == "system")
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !system.is_empty(),
+            "the child sent no system text: {request}"
+        );
+        let tools = request["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .map(str::to_owned)
+            .collect();
+        (system, tools)
+    }
+}
+
+#[tokio::test]
+async fn a_child_with_a_profile_gets_the_soul_of_that_profile() {
+    let (system, tools) = CoderChild {
+        master_home: "",
+        soul: Some(CODER_SOUL),
+        config: "",
+    }
+    .run()
+    .await;
+
+    assert!(system.contains(CODER_SOUL), "{system}");
+    assert!(!system.contains(MASTER_SOUL), "{system}");
+    assert!(tools.contains(&"patch".to_string()));
+    assert!(tools.contains(&"terminal".to_string()));
+    assert_eq!(tools.len(), 2);
+}
+
+#[tokio::test]
+async fn a_child_with_a_profile_soul_also_gets_the_sub_agent_rules() {
+    let (system, _) = CoderChild {
+        master_home: "",
+        soul: Some(CODER_SOUL),
+        config: "",
+    }
+    .run()
+    .await;
+
+    assert!(system.starts_with(CODER_SOUL), "{system}");
+    assert_eq!(system.matches("## Sub-agent\n").count(), 1, "{system}");
+    assert!(
+        system.contains("Do this task yourself with your own tools"),
+        "{system}"
+    );
+}
+
+#[tokio::test]
+async fn the_tool_list_of_a_profile_cannot_give_the_delegation_tools_back() {
+    let (_, tools) = CoderChild {
+        master_home: "",
+        soul: Some(CODER_SOUL),
+        config: "tools:\n  - terminal\n  - delegate_task\n  - subagents\n",
+    }
+    .run()
+    .await;
+
+    assert_eq!(tools, ["terminal"]);
+}
+
+#[tokio::test]
+async fn a_profile_without_a_soul_gives_the_child_the_built_in_text() {
+    for soul in [None, Some(" \n\t\n")] {
+        let (system, _) = CoderChild {
+            master_home: "",
+            soul,
+            config: "",
+        }
+        .run()
+        .await;
+
+        assert!(!system.contains(MASTER_SOUL), "{soul:?}: {system}");
+    }
+}
+
+#[tokio::test]
+async fn a_master_inside_a_profile_gives_the_child_the_soul_of_the_named_profile() {
+    let (system, tools) = CoderChild {
+        master_home: "profiles/master",
+        soul: Some(CODER_SOUL),
+        config: "",
+    }
+    .run()
+    .await;
+
+    assert!(system.contains(CODER_SOUL), "{system}");
+    assert!(!system.contains(MASTER_SOUL), "{system}");
+    assert!(tools.iter().any(|name| name == "patch"));
+}
+
+#[tokio::test]
+async fn background_profile_keeps_its_identity_and_patch() {
+    let (system, tools) = CoderChild {
+        master_home: "profiles/master",
+        soul: Some(CODER_SOUL),
+        config: "",
+    }
+    .run_mode(true)
+    .await;
+    assert!(system.contains(CODER_SOUL));
+    assert!(!system.contains(MASTER_SOUL));
+    assert!(tools.iter().any(|name| name == "patch"));
+    assert!(!tools.iter().any(|name| name == "delegate_task"));
 }

@@ -29,7 +29,7 @@ use hermes_intelligence::TOOL_CANCELLED_PREFIX;
 use crate::api_bridge::CodexProvider;
 use crate::budget;
 use crate::context::{
-    load_builtin_memory_snapshot, load_soul_md, resolve_personality, ContextManager,
+    load_builtin_memory_snapshot, resolve_personality, ContextManager, Identity,
     SystemPromptBuilder,
 };
 use crate::context_files::{load_hermes_context_files, load_workspace_context};
@@ -67,6 +67,21 @@ pub struct ToolEntry {
     pub schema: ToolSchema,
     /// A handler function: takes a JSON Value and returns the tool output string.
     pub handler: Arc<dyn Fn(Value) -> Result<String, ToolError> + Send + Sync>,
+    /// The same call as a future. The agent loop uses it, so a tool does not hold a thread.
+    pub async_handler: Option<AsyncHandler>,
+}
+
+pub type AsyncHandler = Arc<
+    dyn Fn(Value) -> futures::future::BoxFuture<'static, Result<String, ToolError>> + Send + Sync,
+>;
+
+impl ToolEntry {
+    pub async fn run(&self, params: Value) -> Result<String, ToolError> {
+        match &self.async_handler {
+            Some(handler) => handler(params).await,
+            None => (self.handler)(params),
+        }
+    }
 }
 
 impl std::fmt::Debug for ToolEntry {
@@ -134,8 +149,21 @@ impl ToolRegistry {
         schema: ToolSchema,
         handler: Arc<dyn Fn(Value) -> Result<String, ToolError> + Send + Sync>,
     ) {
-        self.tools
-            .insert(name.into(), ToolEntry { schema, handler });
+        self.tools.insert(
+            name.into(),
+            ToolEntry {
+                schema,
+                handler,
+                async_handler: None,
+            },
+        );
+    }
+
+    /// Give a registered tool the form that the agent loop can await.
+    pub fn set_async_handler(&mut self, name: &str, handler: AsyncHandler) {
+        if let Some(entry) = self.tools.get_mut(name) {
+            entry.async_handler = Some(handler);
+        }
     }
 
     /// Look up a tool by name.
@@ -308,7 +336,7 @@ Home: `{home}`. Files in it: `config.yaml` (settings), `auth/tokens.json` (OAuth
 The `hermes` command in PATH is another program: Python Hermes, with its own home `~/.hermes`. Do not use it to inspect or change yourself.\n\
 Subcommands: hermes, chat, serve, cloud, gateway, config, model, auth, tools, mcp, skills, plugins, sessions, memory, cron, acp, setup, doctor, status, logs, profile, backup, import, update, version, completion, uninstall, send\n\
 The commands `hermes-rs pm`, `hermes-rs desktop`, `hermes-rs dashboard` and `hermes-rs login` do not exist. Log in with `hermes-rs auth login <provider>`.\n\
-Send a Telegram message: `hermes-rs send --to telegram:<chat_id>[:<thread_id>] [-q] [text]` (text is read from stdin when omitted).\n\
+Send messages only with send_message. Never use shell commands or the Bot API for delivery.\n\
 {telegram_chat}\n\
 For details load the `hermes-agent` skill with skill_view.";
 
@@ -385,6 +413,30 @@ pub struct AgentConfig {
     /// HERMES_HOME path — used by memory plugins for config resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hermes_home: Option<String>,
+
+    /// Honor of the owner: facts of the turn, steps and their consequences. Off by default.
+    #[serde(default)]
+    pub honor_enabled: bool,
+
+    /// Stop the work when this share of the 5-hour window is left; `0` is off.
+    #[serde(default = "default_urgent_stop_at")]
+    pub urgent_stop_at: u32,
+
+    /// First step (no new sub-agent, one note) at this share; `0` is off.
+    #[serde(default = "default_urgent_warn_at")]
+    pub urgent_warn_at: u32,
+
+    /// Folder of the lessons; `None` is `<root home>/lessons`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub honor_lessons_dir: Option<String>,
+
+    /// Observe mode of honor: nothing is closed, ended or paused.
+    #[serde(default)]
+    pub honor_observe: bool,
+
+    /// Folder of the honor journals; `None` is the default system folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub honor_journals: Option<String>,
 
     /// Command hooks of the config and of the plugins.
     #[serde(skip)]
@@ -493,6 +545,11 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_system_prompt: Option<String>,
 
+    /// Whose identity text opens the system prompt. A sub-agent never gets the
+    /// `SOUL.md` of the agent that started it.
+    #[serde(default, skip_serializing_if = "Identity::is_home")]
+    pub identity: Identity,
+
     /// Progress ratio (0–1) at which Python emits a *caution* budget nudge (`_budget_caution_threshold`).
     #[serde(default = "default_budget_caution_threshold")]
     pub budget_caution_threshold: f64,
@@ -587,6 +644,14 @@ fn default_model() -> String {
 
 fn default_max_concurrent_delegates() -> u32 {
     1
+}
+
+fn default_urgent_stop_at() -> u32 {
+    crate::urgent::DEFAULT_STOP_AT
+}
+
+fn default_urgent_warn_at() -> u32 {
+    crate::urgent::DEFAULT_WARN_AT
 }
 
 fn default_memory_flush_interval() -> u32 {
@@ -692,6 +757,12 @@ impl Default for AgentConfig {
             memory_flush_interval: default_memory_flush_interval(),
             session_id: None,
             hermes_home: None,
+            honor_enabled: false,
+            urgent_stop_at: crate::urgent::DEFAULT_STOP_AT,
+            urgent_warn_at: crate::urgent::DEFAULT_WARN_AT,
+            honor_lessons_dir: None,
+            honor_observe: false,
+            honor_journals: None,
             telegram_home_channel: None,
             session_topic: None,
             skip_memory: false,
@@ -715,6 +786,7 @@ impl Default for AgentConfig {
             background_review_enabled: default_background_review_enabled(),
             background_review_metrics_enabled: default_background_review_metrics_enabled(),
             stored_system_prompt: None,
+            identity: Identity::Home,
             budget_caution_threshold: default_budget_caution_threshold(),
             budget_warning_threshold: default_budget_warning_threshold(),
             budget_pressure_enabled: default_budget_pressure_enabled(),
@@ -794,6 +866,8 @@ pub struct AgentCallbacks {
     pub on_stream_delta: Option<Box<dyn Fn(&str) + Send + Sync>>,
     /// Called after each completed LLM step (full response assembled).
     pub on_step_complete: Option<Box<dyn Fn(u32) + Send + Sync>>,
+    /// Called with each complete reply of the model, before its tool calls start.
+    pub on_reply: Option<Box<dyn Fn(&Message) + Send + Sync>>,
     /// Called when background memory/skill review completes or fails.
     ///
     /// Payload is a user-friendly summary string suitable for direct UI output.
@@ -883,6 +957,8 @@ fn classify_failure(error: &AgentError) -> ErrorClass {
         AgentError::RateLimited { .. } => ErrorClass::RateLimit,
         AgentError::AuthFailed(_) => ErrorClass::Auth,
         AgentError::ContextTooLong => ErrorClass::ContextOverflow,
+        // The words of the explanation must not make it a retry
+        AgentError::Refused { .. } => ErrorClass::Fatal,
         // A broken connection or a server that stopped answering
         AgentError::Timeout(_) | AgentError::Io(_) => ErrorClass::Retryable,
         _ => classify_error(&error.to_string()),
@@ -1060,7 +1136,7 @@ const PARALLEL_SAFE_TOOLS: &[&str] = &[
 
 /// Stamp the message of this turn with the time it was sent. A message keeps
 /// its first stamp, so the request start stays the same between turns.
-fn stamp_turn_message(messages: &mut [Message]) {
+pub fn stamp_turn_message(messages: &mut [Message]) {
     if let Some(m) = messages.iter_mut().rfind(|m| m.role == MessageRole::User) {
         m.sent_at.get_or_insert_with(|| {
             chrono::Local::now()
@@ -1071,28 +1147,56 @@ fn stamp_turn_message(messages: &mut [Message]) {
 }
 
 /// Put into the text what the model reads only there: the send time of a user
-/// message, and the thoughts of an interrupted answer (unsigned, so no provider
-/// replays them as a thought).
-fn render_session_fields(message: &mut Message) {
-    if let Some(sent_at) = message.sent_at.take().filter(|s| !s.is_empty()) {
-        if let Some(content) = message.content.as_mut() {
-            *content = format!("[{sent_at}] {content}");
+/// message, and what came before an interrupted answer (unsigned, so no provider
+/// replays it as a thought). `claude_like` models get a short note of the last step
+/// instead of the raw thought: a conversation that still holds it can be declined again.
+fn render_session_fields(messages: &mut [Message], claude_like: bool) {
+    for i in 0..messages.len() {
+        if let Some(sent_at) = messages[i].sent_at.take().filter(|s| !s.is_empty()) {
+            if let Some(content) = messages[i].content.as_mut() {
+                *content = format!("[{sent_at}] {content}");
+            }
         }
-    }
-    if message.finish_reason.as_deref() == Some("interrupted")
-        && message.reasoning_signature.is_none()
-    {
-        if let Some(thought) = message
+        let unsigned_interrupted = messages[i].finish_reason.as_deref() == Some("interrupted")
+            && messages[i].reasoning_signature.is_none();
+        if !unsigned_interrupted {
+            continue;
+        }
+        let Some(thought) = messages[i]
             .reasoning_content
             .take()
             .filter(|t| !t.trim().is_empty())
-        {
-            let text = message.content.take().unwrap_or_default();
-            message.content = Some(format!(
-                "[Reasoning before the interrupt]\n{}\n[End of reasoning]\n{text}",
+        else {
+            continue;
+        };
+        let note = if claude_like {
+            interrupted_step_note(&messages[..i])
+        } else {
+            format!(
+                "[Reasoning before the interrupt]\n{}\n[End of reasoning]\n",
                 thought.trim()
-            ));
-        }
+            )
+        };
+        let text = messages[i].content.take().unwrap_or_default();
+        messages[i].content = Some(format!("{note}{text}"));
+    }
+}
+
+/// What the turn did last, before its answer was interrupted, taken from its own tool
+/// calls and never from the private thought.
+fn interrupted_step_note(turn_so_far: &[Message]) -> String {
+    let last_call = turn_so_far
+        .iter()
+        .rev()
+        .take_while(|m| m.role != MessageRole::User)
+        .find_map(|m| m.tool_calls.as_ref()?.last());
+    match last_call {
+        Some(call) => format!(
+            "[Before the interrupt: {} {}]\n",
+            call.function.name,
+            tool_call_log_text(call)
+        ),
+        None => "[The answer was interrupted before it had any text]\n".to_string(),
     }
 }
 
@@ -1142,7 +1246,7 @@ pub const PLANNING_BLOCKED_TOOLS: &[&str] = &[
 ];
 
 /// Tools that a turn must refuse to run, and the mode that named them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolBlock {
     /// Mode shown to the model, e.g. "plan".
     pub mode: String,
@@ -1150,15 +1254,26 @@ pub struct ToolBlock {
     /// Commands that the tools of this turn start (terminal, execute_code,
     /// process_registry) cannot write files: the kernel refuses it.
     pub read_only_commands: bool,
+    /// A mode that opens a short list of tools and refuses all others.
+    pub only: Option<OpenTools>,
+}
+
+/// The tools that a mode leaves open; the write tools only for one file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OpenTools {
+    pub tools: Vec<String>,
+    pub writable_file: std::path::PathBuf,
 }
 
 impl ToolBlock {
     /// The tool result text for a blocked call, `None` when `tool` may run.
     pub fn refusal(&self, tool: &str) -> Option<String> {
-        self.tools
-            .iter()
-            .any(|blocked| blocked == tool)
-            .then(|| format!("{tool} is not available in {} mode", self.mode))
+        let listed = self.tools.iter().any(|blocked| blocked == tool);
+        let closed = self
+            .only
+            .as_ref()
+            .is_some_and(|open| !open.tools.iter().any(|name| name == tool));
+        (listed || closed).then(|| format!("{tool} is not available in {} mode", self.mode))
     }
 }
 
@@ -1226,10 +1341,26 @@ pub struct AgentLoop {
     /// Files of the current turn, kept for `/rollback`. Shared with the children.
     pub(crate) checkpoints: Arc<Mutex<Option<Arc<Checkpoints>>>>,
     /// The chat session; without it `config.session_id` (a sub-agent has one).
-    pub(crate) session: Mutex<Option<String>>,
+    pub(crate) session: Arc<Mutex<Option<String>>>,
+    /// The history of the running turn, see [`AgentLoop::watch_history`].
+    history: tokio::sync::watch::Sender<Vec<Message>>,
+    /// Honor runtime, built on first use; `None` inside while the feature is off.
+    pub(crate) honor: Arc<std::sync::OnceLock<Option<Arc<crate::honor_runtime::HonorRuntime>>>>,
+    /// The caller says that the next turn starts with text that the owner typed (a key press
+    /// or a message of an authorized chat sender). Consumed when the turn starts.
+    pub(crate) owner_typed: Arc<std::sync::atomic::AtomicBool>,
+    /// The watch of the 5-hour window: the stop at the limit and its mode.
+    pub(crate) urgent: Arc<crate::urgent::UrgentGuard>,
+    /// The fallback that asks the account for the window when the provider has no header.
+    pub(crate) window_probe: Option<WindowProbe>,
 }
 
-/// What the loop knows about the tokens of its requests so far.
+/// Asks the account how much of the window is left. It never fails a turn: no answer is `None`.
+pub type WindowProbe = Arc<
+    dyn Fn() -> futures::future::BoxFuture<'static, Option<hermes_core::SubscriptionWindow>>
+        + Send
+        + Sync,
+>;
 #[derive(Debug, Default)]
 pub(crate) struct UsageLedger {
     last: Option<UsageStats>,
@@ -1290,6 +1421,24 @@ struct TurnRuntimeRoute {
     route_label: Option<String>,
     routing_reason: Option<String>,
     signature: TurnRouteSignature,
+}
+
+/// The folder where a command without `workdir` runs.
+pub(crate) fn working_folder() -> std::path::PathBuf {
+    std::env::var("TERMINAL_CWD")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        })
+}
+
+/// The block of a system prompt that names the working folder.
+fn working_directory_block(folder: &std::path::Path) -> String {
+    format!(
+        "## Working directory\n{}\nA command and a relative path start in this folder. Use this exact path for the project unless the task names another one.",
+        folder.display()
+    )
 }
 
 impl AgentLoop {
@@ -1397,6 +1546,29 @@ impl AgentLoop {
     fn take_interrupt_error(&self) -> AgentError {
         AgentError::Interrupted {
             message: self.interrupt.take_interrupt_graceful().flatten(),
+        }
+    }
+
+    /// Keep the private thought of an interrupted answer on disk, for a human: a request to
+    /// a Claude model does not hold it.
+    fn save_interrupted_thought(&self, thought: &str) {
+        let session = self.logged_session();
+        if session.is_empty() {
+            return;
+        }
+        let home = match self.config.hermes_home.as_deref() {
+            Some(home) => std::path::PathBuf::from(home),
+            None => hermes_config::hermes_home(),
+        };
+        let path = home
+            .join("interrupted")
+            .join(format!("{}.md", session.replace('/', "_")));
+        let entry = format!(
+            "## {}\n\n{thought}\n\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z")
+        );
+        if let Err(error) = hermes_core::private_file::append_private(&path, entry.as_bytes()) {
+            tracing::warn!(session = %session, file = %path.display(), %error, "the thought of the interrupted answer was not saved");
         }
     }
 
@@ -1512,6 +1684,10 @@ impl AgentLoop {
         tool_registry: Arc<ToolRegistry>,
         llm_provider: Arc<dyn LlmProvider>,
     ) -> Self {
+        let urgent = Arc::new(crate::urgent::UrgentGuard::new(
+            config.urgent_stop_at,
+            config.urgent_warn_at,
+        ));
         Self {
             config,
             tool_registry,
@@ -1533,7 +1709,12 @@ impl AgentLoop {
             tool_block: Arc::new(Mutex::new(None)),
             parent_tool_block: Arc::new(Mutex::new(None)),
             checkpoints: Arc::default(),
-            session: Mutex::default(),
+            session: Arc::default(),
+            history: tokio::sync::watch::channel(Vec::new()).0,
+            honor: Arc::default(),
+            owner_typed: Arc::default(),
+            urgent,
+            window_probe: None,
         }
     }
 
@@ -1544,6 +1725,10 @@ impl AgentLoop {
         llm_provider: Arc<dyn LlmProvider>,
         interrupt: InterruptController,
     ) -> Self {
+        let urgent = Arc::new(crate::urgent::UrgentGuard::new(
+            config.urgent_stop_at,
+            config.urgent_warn_at,
+        ));
         Self {
             config,
             tool_registry,
@@ -1565,7 +1750,258 @@ impl AgentLoop {
             tool_block: Arc::new(Mutex::new(None)),
             parent_tool_block: Arc::new(Mutex::new(None)),
             checkpoints: Arc::default(),
-            session: Mutex::default(),
+            session: Arc::default(),
+            history: tokio::sync::watch::channel(Vec::new()).0,
+            honor: Arc::default(),
+            owner_typed: Arc::default(),
+            urgent,
+            window_probe: None,
+        }
+    }
+
+    /// The honor runtime; `None` while `honor_enabled` is off or the store cannot be read.
+    fn honor(&self) -> Option<&Arc<crate::honor_runtime::HonorRuntime>> {
+        if !self.config.honor_enabled {
+            return None;
+        }
+        self.honor
+            .get_or_init(|| {
+                let home = self
+                    .config
+                    .hermes_home
+                    .as_ref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(hermes_config::hermes_home);
+                let effort = self
+                    .config
+                    .extra_body
+                    .as_ref()
+                    .and_then(|body| body.get("reasoning_effort"))
+                    .and_then(Value::as_str);
+                crate::honor_runtime::HonorRuntime::open(
+                    true,
+                    home,
+                    self.config
+                        .honor_journals
+                        .as_ref()
+                        .map(std::path::PathBuf::from),
+                    crate::honor::Effort::from_sent(effort),
+                )
+                .map(|runtime| {
+                    Arc::new(runtime.with_lessons(
+                        self.config.honor_lessons_dir.as_deref(),
+                        self.config.honor_observe,
+                    ))
+                })
+            })
+            .as_ref()
+    }
+
+    /// A closed honor step still lets `write_file` and `patch` write inside the lessons folder,
+    /// else the debt of a lesson could never be paid. Any other block and any other path stays
+    /// refused.
+    fn lesson_write_allowed(&self, block: Option<&ToolBlock>, tool: &str, args: &str) -> bool {
+        if block.is_none_or(|block| block.mode != crate::honor_runtime::honor_block().mode) {
+            return false;
+        }
+        if !matches!(tool, "write_file" | "patch") {
+            return false;
+        }
+        let Some(honor) = self.honor() else {
+            return false;
+        };
+        let Ok(Value::Object(params)) = serde_json::from_str::<Value>(args) else {
+            return false;
+        };
+        params
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| crate::honor_lessons::path_inside(honor.lessons_dir(), path))
+    }
+
+    /// The session of the honor facts; empty means no facts.
+    fn honor_session(&self) -> String {
+        self.logged_session()
+    }
+
+    /// Records the new message of the owner and returns the text of the crossed steps.
+    fn honor_start(&self, user_text: Option<&str>) -> Option<String> {
+        let owner_typed = self
+            .owner_typed
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let honor = self.honor()?;
+        let session = self.honor_session();
+        if session.is_empty() || self.config.quiet_mode && !session.contains("::") {
+            return None;
+        }
+        // Bans are read only from text that the caller marked as typed by the owner
+        // (`set_owner_typed`); cron, HTTP, ACP, goal steps and child reports never are.
+        let typed = owner_typed.then_some(user_text).flatten().filter(|text| {
+            !self.config.quiet_mode
+                && self.delegate_depth == 0
+                && !session.contains("::")
+                && !crate::honor_rules::is_machine_text(text)
+        });
+        honor.start_turn(&session, typed)
+    }
+
+    /// Mark the next turn as started by text that the owner typed. The mark is used once.
+    pub fn set_owner_typed(&self, typed: bool) {
+        self.owner_typed
+            .store(typed, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A tool result. At the last negative step the turn ends and the goal is paused.
+    fn honor_tool_result(&self, name: &str, args: &str, result: &ToolResult) {
+        let Some(honor) = self.honor() else { return };
+        let session = self.honor_session();
+        if session.is_empty() {
+            return;
+        }
+        let outcome = crate::honor_rules::classify(
+            name,
+            &result.content,
+            result.is_error,
+            is_cancelled_tool_result(result),
+        );
+        let obs = crate::honor_rules::ToolObservation {
+            tool: name,
+            args,
+            content: &result.content,
+            outcome,
+        };
+        if honor.observe_tool(&session, &obs) {
+            self.interrupt.interrupt(None);
+        }
+    }
+
+    /// A lesson that is close to this call goes to the end of its result, once per lesson and
+    /// session. An error result stays as it is.
+    fn honor_lesson_reminder(&self, name: &str, args: &str, result: &mut ToolResult) {
+        if result.is_error {
+            return;
+        }
+        let Some(honor) = self.honor() else { return };
+        let session = self.honor_session();
+        if session.is_empty() {
+            return;
+        }
+        if let Some(text) = honor.lesson_reminder(&session, name, args) {
+            result.content.push_str("\n\n");
+            result.content.push_str(&text);
+        }
+    }
+
+    fn honor_end_turn(&self) {
+        if let Some(honor) = self.honor() {
+            let session = self.honor_session();
+            honor.end_turn(&session);
+        }
+    }
+
+    /// Whether honor is on for this loop.
+    pub fn honor_enabled(&self) -> bool {
+        self.config.honor_enabled
+    }
+
+    /// Whether honor paused the goal of this chat. The terminal front end reads it after a turn.
+    pub fn honor_goal_paused(&self) -> bool {
+        let Some(honor) = self.honor() else {
+            return false;
+        };
+        crate::honor_runtime::goal_paused(honor.home(), &self.honor_session()).unwrap_or(false)
+    }
+
+    /// The owner resumes the goal that honor paused. Needs the owner proof.
+    pub fn honor_owner_resumes_goal(&self, proof: &crate::honor_rules::OwnerProof) -> bool {
+        let Some(honor) = self.honor() else {
+            return false;
+        };
+        let session = self.honor_session();
+        let done = crate::honor_runtime::owner_resumes_goal(proof, honor.home(), &session).is_ok();
+        honor.drop_gate(&session);
+        done
+    }
+
+    /// An explicit command of the owner: `points` is the whole weight of one new fact.
+    /// Returns the weight, `None` while the feature is off.
+    pub fn honor_owner_verdict(
+        &self,
+        proof: &crate::honor_rules::OwnerProof,
+        points: i32,
+    ) -> Option<i32> {
+        let session = self.honor_session();
+        Some(self.honor()?.owner_command(proof, &session, points))
+    }
+
+    /// Open debts, recorded lessons and the number of repeats of this session.
+    pub fn honor_study(
+        &self,
+    ) -> Option<(
+        Vec<crate::honor_lessons::Debt>,
+        Vec<crate::honor_lessons::Debt>,
+        usize,
+    )> {
+        Some(self.honor()?.study(&self.honor_session()))
+    }
+
+    /// The last recorded lesson of this session with its "Right:" line, for the quiz.
+    pub fn honor_quiz_pick(&self) -> Option<(crate::honor_lessons::Debt, String)> {
+        self.honor()?.quiz_pick(&self.honor_session())
+    }
+
+    /// The folder of the lessons.
+    pub fn honor_lessons_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.honor()?.lessons_dir().to_path_buf())
+    }
+
+    /// A check that the owner ran himself: its command, the text it printed and whether it
+    /// failed. Returns the weight that it earned (0 when nothing), `None` while the feature is
+    /// off.
+    pub fn honor_owner_check(
+        &self,
+        proof: &crate::honor_rules::OwnerProof,
+        command: &str,
+        content: &str,
+        failed: bool,
+    ) -> Option<i32> {
+        let session = self.honor_session();
+        if session.is_empty() {
+            return None;
+        }
+        Some(
+            self.honor()?
+                .owner_check(proof, &session, command, content, failed),
+        )
+    }
+
+    /// The session score for the indicator; `None` while the feature is off or has no data.
+    pub fn honor_session_score(&self) -> Option<i32> {
+        let session = self.honor_session();
+        self.honor()?.session_score(&session)
+    }
+
+    /// The long-term score and the session score for the indicator, from one read.
+    pub fn honor_marks(&self) -> Option<(i32, Option<i32>)> {
+        let summary = self.honor_summary()?;
+        Some((summary.session, summary.starting))
+    }
+
+    /// The numbers that `/honor` shows.
+    pub fn honor_summary(&self) -> Option<crate::honor_runtime::HonorSummary> {
+        let session = self.honor_session();
+        self.honor()?.summary(&session)
+    }
+
+    /// A changed reasoning effort goes to the honor history. A no-op while the feature is off.
+    pub fn honor_effort_changed(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        reason: crate::honor_store::EffortChangeReason,
+    ) {
+        if let Some(honor) = self.honor() {
+            honor.record_effort_change(from, to, reason);
         }
     }
 
@@ -1605,17 +2041,138 @@ impl AgentLoop {
     /// The block that is active now, copied for one tool batch. The write ban
     /// of the parent (`/plan` while this child runs) comes first.
     fn active_tool_block(&self) -> Option<ToolBlock> {
+        // The mode of the limit stop is the strictest: it replaces every other block.
+        if let Some(urgent) = self.urgent.block() {
+            return Some(urgent);
+        }
         let read = |slot: &Mutex<Option<ToolBlock>>| {
             slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
         };
-        read(&self.parent_tool_block)
+        let chosen = read(&self.parent_tool_block)
             .filter(|block| block.read_only_commands)
-            .or_else(|| read(&self.tool_block))
+            .or_else(|| read(&self.tool_block));
+        match (chosen, self.honor_tool_block()) {
+            // A planning block already refuses the writes; another block takes the honor tools
+            // too, so that it cannot hide the honor block.
+            (Some(mut block), Some(honor)) => {
+                if !block.read_only_commands {
+                    for tool in honor.tools {
+                        if !block.tools.contains(&tool) {
+                            block.tools.push(tool);
+                        }
+                    }
+                }
+                Some(block)
+            }
+            (Some(block), None) => Some(block),
+            (None, honor) => honor,
+        }
+    }
+
+    /// The block of a negative honor step; the planning block of the turn always comes first.
+    /// A sub-agent session extends the session of its parent (`parent::child`), so a child
+    /// obeys the block of the root session for its whole life.
+    fn honor_tool_block(&self) -> Option<ToolBlock> {
+        let honor = self.honor()?;
+        let session = self.honor_session();
+        if session.is_empty() {
+            return None;
+        }
+        let root = session.split("::").next().unwrap_or(&session);
+        (honor.writes_closed(&session) || (root != session && honor.writes_closed(root)))
+            .then(crate::honor_runtime::honor_block)
     }
 
     /// The chat session of the turns from now on; tools keep their state per session.
     pub fn set_session(&self, session: &str) {
         *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.to_string());
+    }
+
+    /// The history after each step of the turns from now on. Every tool call in it has its
+    /// result, so it can be saved and sent again when the turn fails later.
+    pub fn watch_history(&self) -> tokio::sync::watch::Receiver<Vec<Message>> {
+        self.history.subscribe()
+    }
+
+    fn publish_history(&self, ctx: &ContextManager, persist_user_idx: Option<usize>) {
+        // Nobody watches a sub-agent: no copy of its history then.
+        if self.history.receiver_count() > 0 {
+            self.history
+                .send_replace(self.messages_for_persisted_result(ctx, persist_user_idx));
+        }
+    }
+
+    /// The name of the chat in the log.
+    pub fn logged_session(&self) -> String {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.config.session_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Writes the start of `turn` and how it ended into the log.
+    async fn logged_turn(
+        &self,
+        messages: usize,
+        user_message: String,
+        turn: impl std::future::Future<Output = Result<AgentResult, AgentError>> + Send,
+    ) -> Result<AgentResult, AgentError> {
+        let session = self.logged_session();
+        let started = Instant::now();
+        tracing::info!(
+            session = %session,
+            model = %self.extract_provider_and_model(&self.config.model).1,
+            messages,
+            "turn started"
+        );
+        // The log holds each text whole and as it is: nothing is cut or redacted.
+        tracing::info!(session = %session, text = %user_message, "user message");
+        let result = turn.await;
+        self.honor_end_turn();
+        self.urgent.end_turn();
+        let ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok(done) => tracing::info!(
+                session = %session,
+                requests = done.total_turns,
+                finished = done.finished_naturally,
+                interrupted = done.interrupted,
+                tool_errors = done.tool_errors.len(),
+                ms,
+                "turn ended"
+            ),
+            // The failed request wrote the whole error already, with its request id.
+            Err(_) => tracing::warn!(session = %session, ms, "turn failed"),
+        }
+        result
+    }
+
+    /// The model name of a response as the log shows it: without the provider of the configured
+    /// model. A server answers with a bare id, and that id can have a `:` of its own.
+    fn logged_model<'a>(&self, model: &'a str) -> &'a str {
+        let (provider, _) = self.extract_provider_and_model(&self.config.model);
+        model
+            .strip_prefix(provider.as_str())
+            .and_then(|rest| rest.strip_prefix(':'))
+            .unwrap_or(model)
+    }
+
+    fn log_response(&self, response: &LlmResponse, elapsed: Duration) {
+        let usage = response.usage.clone().unwrap_or_default();
+        tracing::info!(
+            session = %self.logged_session(),
+            model = %self.logged_model(&response.model),
+            finish_reason = response.finish_reason.as_deref().unwrap_or("none"),
+            input_tokens = usage.prompt_tokens,
+            output_tokens = usage.completion_tokens,
+            cached_tokens = usage.cache_read_tokens,
+            ms = elapsed.as_millis() as u64,
+            reasoning = %response.message.reasoning_content.as_deref().unwrap_or_default(),
+            text = %response.message.content.as_deref().unwrap_or_default(),
+            "LLM response"
+        );
     }
 
     /// Keep the files that the turn starting now changes, so that `/rollback` can
@@ -1801,7 +2358,46 @@ impl AgentLoop {
 
     /// Start-of-run hooks: `on_session_start` for a new chat, `on_user_message`
     /// for a new message of the user. Their context goes after that message.
-    async fn fire_start_hooks(&self, ctx: &mut ContextManager, restored_system: bool) {
+    async fn fire_start_hooks(
+        &self,
+        ctx: &mut ContextManager,
+        restored_system: bool,
+    ) -> Result<(), AgentError> {
+        let end = ctx.get_messages().len();
+        self.fire_user_hooks(ctx, restored_system).await;
+        let Some(user) = ctx
+            .get_messages_mut()
+            .get_mut(end.saturating_sub(1))
+            .filter(|m| m.role == MessageRole::User)
+        else {
+            return Ok(());
+        };
+        let owner_text = user.content.clone();
+        let session =
+            hermes_core::session_scope::current_session().unwrap_or_else(|| self.logged_session());
+        let extra = serde_json::json!({"message":user.content,"session_id":session,"model":self.config.model});
+        let answer = tokio::select! {
+            answer = self.config.hooks.fire(HookType::PreLlmCall, None, &Value::Null, &session, extra) => answer,
+            // A stopped turn does not wait for the hook and takes no text from it.
+            _ = self.interrupt.cancelled() => return Ok(()),
+        };
+        if let Some(reason) = answer.block {
+            return Err(AgentError::Config(format!("pre_llm_call: {reason}")));
+        }
+        for text in answer.context {
+            let content = user.content.get_or_insert_default();
+            content.push_str("\n\n");
+            content.push_str(&text);
+        }
+        if let Some(text) = self.honor_start(owner_text.as_deref()) {
+            let content = user.content.get_or_insert_default();
+            content.push_str("\n\n");
+            content.push_str(&text);
+        }
+        Ok(())
+    }
+
+    async fn fire_user_hooks(&self, ctx: &mut ContextManager, restored_system: bool) {
         // Children and background reviews have no user.
         if self.config.quiet_mode {
             return;
@@ -2125,12 +2721,7 @@ impl AgentLoop {
     }
 
     fn context_files_prompt(&self) -> Option<String> {
-        let cwd = std::env::var("TERMINAL_CWD")
-            .ok()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-            });
+        let cwd = working_folder();
 
         let mut sections = Vec::new();
         if let Some(workspace) = load_workspace_context(&cwd) {
@@ -2190,6 +2781,23 @@ impl AgentLoop {
             return None;
         }
         self.client_for(fallback, &self.config.model)
+    }
+
+    /// The fallback model for the one try after a declined request. `None` when none is set or
+    /// when the refusal is about the request itself.
+    fn fallback_after_refusal(
+        &self,
+        refusal: &AgentError,
+        failed_model: &str,
+    ) -> Option<(Arc<dyn LlmProvider>, String)> {
+        if !refusal.may_ask_another_model() {
+            return None;
+        }
+        let next = self.fallback_client(failed_model)?;
+        let note = format!("{refusal}. Trying fallback: {}", next.1);
+        tracing::warn!("{note}");
+        self.emit_status("lifecycle", &note);
+        Some(next)
     }
 
     /// The client and model id for a `provider:model` of the config, next to the
@@ -2665,6 +3273,7 @@ impl AgentLoop {
                 model: model_name.into(),
                 base_url,
                 order: Vec::new(),
+                session_id: self.config.session_id.clone().unwrap_or_default(),
             }));
         };
         let mode = api_mode.unwrap_or(&self.config.api_mode);
@@ -2786,7 +3395,15 @@ impl AgentLoop {
         // Repair tool pairs on every request, not only after compression: a
         // result without its call is an HTTP 400 on Anthropic.
         let mut messages = crate::compression::sanitize_tool_pairs(ctx.get_messages().to_vec());
-        messages.iter_mut().for_each(render_session_fields);
+        // The fallback model gets the same messages as the main one.
+        let claude_like = [
+            Some(self.config.model.as_str()),
+            self.config.retry.fallback_model.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|model| model.to_ascii_lowercase().contains("claude"));
+        render_session_fields(&mut messages, claude_like);
         if let Some(ephemeral) = self
             .config
             .ephemeral_system_prompt
@@ -2863,13 +3480,18 @@ impl AgentLoop {
         let home_channel = self.config.telegram_home_channel.as_deref();
         let telegram_chat = match (telegram_session, topic, home_channel) {
             (true, Some(topic), _) => format!(
-                "This is a Telegram chat: your answer already goes to the chat the user writes from, so no send is needed for it. The topic of this session is `{topic}`: send there only, with the send_message tool (channel) or with `hermes-rs send`."
+                "This is a Telegram chat: your answer already goes to the chat the user writes from, so no send is needed for it. The topic of this session is `{topic}`: send there only, with the send_message tool (channel)."
             ),
             (true, None, _) => "This is a Telegram chat: your answer already goes to the chat the user writes from, so no send is needed for it. This session has no topic: never send to the root of a private chat. To send to another chat ask for the address, never invent one.".to_string(),
-            (false, _, Some(id)) => format!(
-                "The user's own Telegram chat is `telegram:{id}`: send there with the send_message tool (channel) or with `hermes-rs send`."
+            // Only a private chat has a positive id. A topic keeps the reports of one session
+            // together, and the command spares the model a search for a thread id.
+            (false, _, Some(id)) if id.parse::<i64>().is_ok_and(|id| id > 0) => format!(
+                "This is not a Telegram session: send nothing to Telegram unless the user asks for it. Standing instructions of the profile count as such a request. The user's private Telegram chat is `telegram:{id}`. For the first report call send_message with platform telegram, recipient {id}, new_topic (short title) and message. Keep the returned channel for all later reports and children. What the user writes in that topic arrives in this session as a message that starts with `[Telegram]`: your final answer to it goes to the topic by itself, do not send it again. Never search for a thread id and never call the Bot API yourself. When the tool fails, tell the user its error."
             ),
-            (false, _, None) => "No Telegram chat of the user is configured (platforms.telegram.home_channel): ask for the address, never invent one.".to_string(),
+            (false, _, Some(id)) => format!(
+                "The user's own Telegram chat is `telegram:{id}`: send there with the send_message tool (channel)."
+            ),
+            (false, _, None) => "No Telegram chat of the user is configured (platforms.telegram.home_channel). For a Telegram report requested by the user or by their standing profile instructions, use the address supplied in those instructions or in the conversation. If none is supplied, ask for the address and never invent one. What the user writes in the topic of this session arrives here as a message that starts with `[Telegram]`: your final answer to it goes to the topic by itself, do not send it again.".to_string(),
         };
         HERMES_RS_SELF_GUIDANCE
             .replace("{home}", &home.display().to_string())
@@ -2888,13 +3510,19 @@ impl AgentLoop {
         tool_schemas: &[ToolSchema],
         model_for_prompt: &str,
     ) -> String {
-        let soul = load_soul_md();
-        let mut builder = SystemPromptBuilder::new().with_personality(soul.as_deref());
+        let identity = self.config.identity.load();
+        let mut builder = SystemPromptBuilder::new().with_personality(identity.text.as_deref());
         if let Some(base) = self.config.system_prompt.as_deref() {
             builder = builder.with_system_message(base);
         }
         // After SOUL.md and the configured system message so these facts win over them.
         builder = builder.with_block(&self.hermes_rs_self_guidance());
+        // A sub-agent starts with one message: no chat tells it where the project is.
+        if !self.config.identity.is_home() {
+            builder = builder
+                .with_block(crate::context::SUB_AGENT_RULES)
+                .with_block(&working_directory_block(&working_folder()));
+        }
         let tool_names: HashSet<&str> = tool_schemas.iter().map(|t| t.name.as_str()).collect();
         let mut tool_guidance = Vec::new();
         if tool_names.contains("memory") {
@@ -3024,16 +3652,18 @@ impl AgentLoop {
             model: self.config.model.clone(),
             tool_names,
         };
+        let build = || {
+            let prompt = self.build_system_prompt(task_hint, tool_schemas, &self.config.model);
+            tracing::info!(session = %self.logged_session(), text = %prompt, "system prompt built");
+            prompt
+        };
         let Ok(mut cached) = self.session_system_prompt.lock() else {
-            return (
-                self.build_system_prompt(task_hint, tool_schemas, &self.config.model),
-                false,
-            );
+            return (build(), false);
         };
         if let Some(hit) = cached.as_ref().filter(|hit| hit.key == key) {
             return (hit.prompt.clone(), false);
         }
-        let prompt = self.build_system_prompt(task_hint, tool_schemas, &self.config.model);
+        let prompt = build();
         *cached = Some(CachedSystemPrompt {
             key,
             prompt: prompt.clone(),
@@ -3305,7 +3935,7 @@ impl AgentLoop {
         match compressed {
             Ok(outcome) if outcome.compacted => {
                 let note = outcome.note();
-                tracing::info!("{note}");
+                tracing::info!(session = %self.logged_session(), "{note}");
                 *ctx.get_messages_mut() = outcome.messages;
                 *persist_user_idx =
                     kept_user.and_then(|m| ctx.get_messages().iter().rposition(|c| *c == m));
@@ -3622,6 +4252,22 @@ impl AgentLoop {
                     if matches!(e, AgentError::AuthFailed(_)) {
                         return Err(e);
                     }
+                    if matches!(e, AgentError::Refused { .. }) {
+                        let Some((client, fallback)) = self.fallback_after_refusal(&e, model)
+                        else {
+                            return Err(e);
+                        };
+                        return client
+                            .chat_completion(
+                                &api_messages,
+                                tool_schemas,
+                                self.config.max_tokens,
+                                self.config.temperature,
+                                Some(&fallback),
+                                default_extra_body.as_ref(),
+                            )
+                            .await;
+                    }
 
                     match class {
                         ErrorClass::Auth | ErrorClass::Fatal => {
@@ -3837,6 +4483,12 @@ impl AgentLoop {
                 )
                 .await;
             let Err(err) = &result else { return result };
+            if fallback.is_none() && matches!(err, AgentError::Refused { .. }) {
+                fallback = self.fallback_after_refusal(err, active_model);
+                if fallback.is_some() {
+                    continue;
+                }
+            }
             let err_str = err.to_string();
             let retryable = matches!(
                 classify_failure(err),
@@ -4132,6 +4784,19 @@ impl AgentLoop {
         messages: Vec<Message>,
         tools: Option<Vec<ToolSchema>>,
     ) -> Result<AgentResult, AgentError> {
+        self.logged_turn(
+            messages.len(),
+            last_user_text(&messages),
+            self.plain_turn(messages, tools),
+        )
+        .await
+    }
+
+    async fn plain_turn(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolSchema>>,
+    ) -> Result<AgentResult, AgentError> {
         let mut ctx = ContextManager::default_budget();
         let mut tool_errors: Vec<hermes_core::ToolErrorRecord> = Vec::new();
         let session_id = self.config.session_id.as_deref().unwrap_or("");
@@ -4176,7 +4841,7 @@ impl AgentLoop {
         }
         stamp_turn_message(ctx.get_messages_mut());
         self.hydrate_todo_store(&ctx);
-        self.fire_start_hooks(&mut ctx, restored_system).await;
+        self.fire_start_hooks(&mut ctx, restored_system).await?;
 
         let mut persist_user_idx = if self.config.persist_user_message.is_some() {
             ctx.get_messages()
@@ -4253,8 +4918,27 @@ impl AgentLoop {
                 ));
             }
 
+            // The program watches the subscription window between two model requests. A
+            // sub-agent at the stop ends here, without a model request.
+            if let Some(left) = self.urgent_check(&mut ctx).await {
+                let error = Self::urgent_child_end(&mut ctx, left);
+                let mut result = self.finalize_agent_result(
+                    &ctx,
+                    total_turns,
+                    &tool_errors,
+                    accumulated_usage,
+                    session_cost_usd,
+                    session_started_hooks_fired,
+                    persist_user_idx,
+                    false,
+                    false,
+                );
+                result.error = Some(error);
+                return Ok(result);
+            }
             // `/steer` pre-API drain — inject into last tool result before the next LLM call.
             self.pre_api_apply_pending_steer(&mut ctx);
+            self.publish_history(&ctx, persist_user_idx);
 
             if total_turns >= self.config.max_turns {
                 tracing::warn!(
@@ -4378,7 +5062,7 @@ impl AgentLoop {
                     }
                     Err(e) => {
                         if !(self.config.compression_enabled
-                            && classify_error(&e.to_string()) == ErrorClass::ContextOverflow)
+                            && classify_failure(&e) == ErrorClass::ContextOverflow)
                         {
                             return Err(e);
                         }
@@ -4400,11 +5084,7 @@ impl AgentLoop {
                         }
                     }
                 };
-                tracing::info!(
-                    model = %r.model,
-                    finish_reason = r.finish_reason.as_deref().unwrap_or("none"),
-                    "LLM response"
-                );
+                self.log_response(&r, request_start.elapsed());
                 if let Some(ref u) = r.usage {
                     turn_usage_acc = Some(merge_usage(turn_usage_acc, u));
                     self.note_prompt_usage(
@@ -4555,6 +5235,9 @@ impl AgentLoop {
             if let Some(ref cb) = self.callbacks.on_step_complete {
                 cb(total_turns);
             }
+            if let Some(ref cb) = self.callbacks.on_reply {
+                cb(&assistant_msg);
+            }
 
             // If no tool calls, the agent is done
             let tool_calls = match tool_calls {
@@ -4596,7 +5279,12 @@ impl AgentLoop {
                     // Final memory sync
                     let (u, a) = extract_last_user_assistant(ctx.get_messages());
                     self.memory_sync(&u, &a, session_id);
-                    self.spawn_background_review(total_turns, &ctx, review_memory_at_end);
+                    self.spawn_background_review(
+                        total_turns,
+                        &ctx,
+                        review_memory_at_end,
+                        &tool_schemas,
+                    );
                     let mut result = self.finalize_agent_result(
                         &ctx,
                         total_turns,
@@ -4863,12 +5551,23 @@ impl AgentLoop {
         tools: Option<Vec<ToolSchema>>,
         on_chunk: Option<Box<dyn Fn(StreamChunk) + Send + Sync>>,
     ) -> Result<AgentResult, AgentError> {
-        let on_chunk = match on_chunk {
-            Some(cb) => cb,
-            None => {
-                return self.run(messages, tools).await;
-            }
+        let Some(on_chunk) = on_chunk else {
+            return self.run(messages, tools).await;
         };
+        self.logged_turn(
+            messages.len(),
+            last_user_text(&messages),
+            self.streamed_turn(messages, tools, on_chunk),
+        )
+        .await
+    }
+
+    async fn streamed_turn(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolSchema>>,
+        on_chunk: Box<dyn Fn(StreamChunk) + Send + Sync>,
+    ) -> Result<AgentResult, AgentError> {
         let stream_mute = Arc::new(AtomicBool::new(false));
         let stream_needs_break = Arc::new(AtomicBool::new(false));
         let raw_emit = on_chunk;
@@ -4955,7 +5654,7 @@ impl AgentLoop {
         }
         stamp_turn_message(ctx.get_messages_mut());
         self.hydrate_todo_store(&ctx);
-        self.fire_start_hooks(&mut ctx, restored_system).await;
+        self.fire_start_hooks(&mut ctx, restored_system).await?;
 
         let mut persist_user_idx = if self.config.persist_user_message.is_some() {
             ctx.get_messages()
@@ -5031,8 +5730,27 @@ impl AgentLoop {
                 ));
             }
 
+            // The program watches the subscription window between two model requests. A
+            // sub-agent at the stop ends here, without a model request.
+            if let Some(left) = self.urgent_check(&mut ctx).await {
+                let error = Self::urgent_child_end(&mut ctx, left);
+                let mut result = self.finalize_agent_result(
+                    &ctx,
+                    total_turns,
+                    &tool_errors,
+                    accumulated_usage,
+                    session_cost_usd,
+                    session_started_hooks_fired,
+                    persist_user_idx,
+                    false,
+                    false,
+                );
+                result.error = Some(error);
+                return Ok(result);
+            }
             // `/steer` pre-API drain — inject into last tool result before the next LLM call.
             self.pre_api_apply_pending_steer(&mut ctx);
+            self.publish_history(&ctx, persist_user_idx);
 
             if total_turns >= self.config.max_turns {
                 tracing::warn!(
@@ -5188,6 +5906,17 @@ impl AgentLoop {
                                     session_cost_usd += cost;
                                 }
                             }
+                            if partial.message.reasoning_signature.is_none() {
+                                if let Some(thought) = partial
+                                    .message
+                                    .reasoning_content
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                {
+                                    self.save_interrupted_thought(thought);
+                                }
+                            }
                             // An empty partial would be an invalid empty assistant message.
                             // Thoughts alone are kept: they go to the model as text.
                             if Self::assistant_visible_text(&partial.message)
@@ -5219,7 +5948,7 @@ impl AgentLoop {
                         }
                         Err(e) => {
                             if !(self.config.compression_enabled
-                                && classify_error(&e.to_string()) == ErrorClass::ContextOverflow)
+                                && classify_failure(&e) == ErrorClass::ContextOverflow)
                             {
                                 return Err(e);
                             }
@@ -5244,11 +5973,7 @@ impl AgentLoop {
                 };
                 inner_attempt = inner_attempt.saturating_add(1);
 
-                tracing::info!(
-                    model = %r.model,
-                    finish_reason = r.finish_reason.as_deref().unwrap_or("none"),
-                    "LLM response"
-                );
+                self.log_response(&r, request_start.elapsed());
                 if let Some(ref u) = r.usage {
                     turn_usage_acc = Some(merge_usage(turn_usage_acc, u));
                     self.note_prompt_usage(
@@ -5415,6 +6140,9 @@ impl AgentLoop {
             if let Some(ref cb) = self.callbacks.on_step_complete {
                 cb(total_turns);
             }
+            if let Some(ref cb) = self.callbacks.on_reply {
+                cb(&assistant_msg);
+            }
 
             let tool_calls: Vec<ToolCall> = tool_calls
                 .unwrap_or_default()
@@ -5457,7 +6185,12 @@ impl AgentLoop {
                 );
                 let (u, a) = extract_last_user_assistant(ctx.get_messages());
                 self.memory_sync(&u, &a, session_id);
-                self.spawn_background_review(total_turns, &ctx, review_memory_at_end);
+                self.spawn_background_review(
+                    total_turns,
+                    &ctx,
+                    review_memory_at_end,
+                    &tool_schemas,
+                );
                 if stream_mute.swap(false, Ordering::AcqRel) {
                     on_chunk(StreamChunk {
                         delta: Some(hermes_core::StreamDelta {
@@ -6094,6 +6827,7 @@ impl AgentLoop {
              what was accomplished and any remaining tasks.",
         ));
         let api_messages = self.messages_for_api_call(ctx);
+        let (_, request_model) = self.extract_provider_and_model(&self.config.model);
         let response = self
             .llm_provider
             .chat_completion(
@@ -6101,7 +6835,7 @@ impl AgentLoop {
                 &[],
                 self.config.max_tokens,
                 self.config.temperature,
-                Some(self.config.model.as_str()),
+                Some(request_model),
                 self.extra_body_for_api_mode(&self.config.api_mode).as_ref(),
             )
             .await
@@ -6144,13 +6878,7 @@ impl AgentLoop {
         // scoped again inside each tool task. A sub-agent runs in a task of its own
         // without a chat, so it has none to pass on.
         let approval_chat = hermes_core::approval_chat::current_approval_chat();
-        let session = self
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .or_else(|| self.config.session_id.clone())
-            .unwrap_or_default();
+        let session = self.logged_session();
 
         // Collects every result of the batch; each one is reported as it comes in.
         let mut results = BatchResults {
@@ -6173,6 +6901,33 @@ impl AgentLoop {
                 interrupted = !self.collect_tool_calls(&mut join_set, &mut results).await;
             }
             results.call_started = Instant::now();
+            // At the start of the call: the log shows what a turn does while it still runs.
+            if !self.interrupt.is_interrupted() {
+                tracing::info!(
+                    session = %session,
+                    tool = %tc.function.name,
+                    args = ?tool_call_log_text(tc),
+                    arguments = %tc.function.arguments,
+                    "tool call"
+                );
+            } else {
+                tracing::info!(
+                    session = %session,
+                    tool = %tc.function.name,
+                    arguments = %tc.function.arguments,
+                    "tool call not started"
+                );
+            }
+            if tc.function.name == crate::urgent::TOOL {
+                // An interrupted turn does not end the mode.
+                let result = if self.interrupt.is_interrupted() {
+                    cancelled_tool_result(tc)
+                } else {
+                    self.urgent_finalization_call(tc)
+                };
+                results.push(result);
+                continue;
+            }
             if let Some(orch) = orchestrator.as_ref() {
                 if matches!(tc.function.name.as_str(), "subagents" | "delegate_task") {
                     let result = self
@@ -6203,7 +6958,8 @@ impl AgentLoop {
             // arguments or an unknown-tool text cannot hide the refusal.
             if let Some(refusal) = tool_block
                 .as_ref()
-                .and_then(|block| block.refusal(&tool_name))
+                .and_then(|block| block.refusal_for_call(&tool_name, &raw_args))
+                .filter(|_| !self.lesson_write_allowed(tool_block.as_ref(), &tool_name, &raw_args))
             {
                 results.push(ToolResult::err(&tool_call_id, refusal));
                 continue;
@@ -6304,8 +7060,12 @@ impl AgentLoop {
 
                         // Execute the handler
                         let tool_input = params.clone();
-                        let mut result = match (entry.handler)(params) {
-                            Ok(output) => ToolResult::ok(&tool_call_id, output),
+                        let mut result = match entry.run(params).await {
+                            // A read-only command cannot save what it sent: this process does it.
+                            Ok(output) => ToolResult::ok(
+                                &tool_call_id,
+                                hermes_tools::topic_store::save_notes(output),
+                            ),
                             Err(e) => {
                                 if let (Some(checkpoints), Some(record)) = (&checkpoints, &saved) {
                                     checkpoints.discard(record);
@@ -6426,8 +7186,16 @@ impl AgentLoop {
     ) -> ToolResult {
         // The block comes first: a refused `delegate_task` must not be parsed,
         // counted against the depth limit or started.
-        if let Some(refusal) = tool_block.and_then(|block| block.refusal(&tc.function.name)) {
+        if let Some(refusal) = tool_block
+            .and_then(|block| block.refusal_for_call(&tc.function.name, &tc.function.arguments))
+        {
             return ToolResult::err(&tc.id, refusal);
+        }
+        if tc.function.name == "delegate_task" {
+            // The first step of the window watch: no new sub-agent, and the reason says why.
+            if let Some(reason) = self.urgent.spawn_refusal(chrono::Utc::now().timestamp()) {
+                return ToolResult::err(&tc.id, reason);
+            }
         }
         if tc.function.name == "subagents" {
             let params: Value = serde_json::from_str(&tc.function.arguments).unwrap_or_default();
@@ -6572,7 +7340,13 @@ impl AgentLoop {
     }
 
     /// Metrics (always) + optional Python-style memory/skill review LLM pass on session end.
-    fn spawn_background_review(&self, turn: u32, ctx: &ContextManager, review_memory_at_end: bool) {
+    fn spawn_background_review(
+        &self,
+        turn: u32,
+        ctx: &ContextManager,
+        review_memory_at_end: bool,
+        schemas: &[ToolSchema],
+    ) {
         self.emit_background_review_metrics(turn, ctx);
         // The review agent is a fresh `AgentLoop` without the tool block, so it
         // could call `skill_manage` or `memory` on the history of a planning
@@ -6616,6 +7390,16 @@ impl AgentLoop {
         review.sent_at = Some(String::new());
         hist.push(review);
         let mut cfg = self.config.clone();
+        if hist.first().is_some_and(|m| m.role == MessageRole::System) {
+            cfg.stored_system_prompt = hist.remove(0).content;
+        }
+        let session = format!(
+            "{}{}",
+            hermes_core::session_topic::REVIEW_PREFIX,
+            self.logged_session()
+        );
+        cfg.session_id = Some(session.clone());
+        cfg.hooks = cfg.hooks.for_review();
         cfg.background_review_enabled = false;
         cfg.background_review_metrics_enabled = false;
         cfg.memory_nudge_interval = 0;
@@ -6624,11 +7408,13 @@ impl AgentLoop {
         cfg.quiet_mode = true;
         cfg.max_turns = cfg.max_turns.min(8);
         let tools = self.tool_registry.clone();
+        let schemas = schemas.to_vec();
         let provider = self.llm_provider.clone();
         let review_cb = self.callbacks.background_review_callback.clone();
         tokio::spawn(async move {
             let agent = AgentLoop::new(cfg, tools, provider);
-            match agent.run(hist, None).await {
+            agent.set_session(&session);
+            match agent.run(hist, Some(schemas)).await {
                 Ok(result) => {
                     if let Some(cb) = review_cb.as_ref() {
                         if let Some(summary) = summarize_background_review_result(&result.messages)
@@ -6841,7 +7627,7 @@ fn merge_usage(existing: Option<UsageStats>, new: &UsageStats) -> UsageStats {
 
 /// Requests of one `delegate_task` call: `tasks[]` (batch, each with its own
 /// context, toolset, model and role) or the single `task`.
-fn delegation_requests(
+pub(crate) fn delegation_requests(
     params: &Value,
     child_depth: u32,
     max_depth: u32,
@@ -6866,8 +7652,14 @@ fn delegation_requests(
                 (Some(role), None) => Some(format!("Role: {role}")),
                 (None, context) => context,
             };
+            // One line; a title of spaces is no title.
+            let title = text(item, "title")
+                .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|title| !title.is_empty());
             Ok(crate::sub_agent_orchestrator::SubAgentRequest {
                 task,
+                title,
+                role: text(item, "role").filter(|role| !role.trim().is_empty()),
                 context,
                 toolset: text(item, "toolset").or_else(|| text(params, "toolset")),
                 model: text(item, "model").or_else(|| text(params, "model")),
@@ -6879,9 +7671,32 @@ fn delegation_requests(
                 reasoning_effort: text(item, "reasoning_effort")
                     .or_else(|| text(params, "reasoning_effort")),
                 tool_block: None,
+                history: None,
+                started_at: None,
             })
         })
         .collect()
+}
+
+/// The text of the newest user message: what the turn that starts now was asked.
+fn last_user_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == MessageRole::User)
+        .and_then(|message| message.content.clone())
+        .unwrap_or_default()
+}
+
+/// Longest short form of a call or of an error in the log, in characters. The
+/// fields `arguments` and `result` hold the whole text.
+const LOGGED_CHARS: usize = 300;
+
+/// What the log says about a call: its main argument on one line, as the model wrote it.
+fn tool_call_log_text(tc: &ToolCall) -> String {
+    let args: Value = serde_json::from_str(&tc.function.arguments).unwrap_or_default();
+    hermes_intelligence::display::build_tool_preview(&tc.function.name, &args, LOGGED_CHARS)
+        .unwrap_or_default()
 }
 
 /// Result for a call that was not finished when the interrupt came.
@@ -6915,10 +7730,10 @@ fn counted_tool_failures(
         let tool = tool_calls
             .iter()
             .find(|tc| tc.id == result.tool_call_id)
-            .map(|tc| tc.function.name.as_str());
+            .map(|tc| (tc.function.name.as_str(), tc.function.arguments.as_str()));
         block
             .zip(tool)
-            .and_then(|(block, tool)| block.refusal(tool))
+            .and_then(|(block, (tool, args))| block.refusal_for_call(tool, args))
             .is_some_and(|text| text == result.content)
     };
     results
@@ -6947,20 +7762,52 @@ impl BatchResults<'_> {
         self.push_timed(result, elapsed);
     }
 
-    fn push_timed(&mut self, result: ToolResult, elapsed: Duration) {
+    fn push_timed(&mut self, mut result: ToolResult, elapsed: Duration) {
         if let Some(tc) = self
             .tool_calls
             .iter()
             .find(|tc| tc.id == result.tool_call_id)
         {
-            if result.is_error && !is_cancelled_tool_result(&result) {
+            let failure = if result.is_error {
+                Some(result.content.clone())
+            } else {
+                hermes_intelligence::display::reported_error(&tc.function.name, &result.content)
+            };
+            if failure.is_none() {
+                self.agent
+                    .urgent_note_write(&tc.function.name, &tc.function.arguments);
+            }
+            let error = failure
+                .as_deref()
+                .map(|text| hermes_intelligence::display::cut_chars(text, LOGGED_CHARS));
+            if let Some(error) = failure.filter(|_| !is_cancelled_tool_result(&result)) {
                 // Record the error but we still add the result to context
                 self.tool_errors.push(hermes_core::ToolErrorRecord {
                     tool_name: tc.function.name.clone(),
-                    error: result.content.clone(),
+                    error,
                     turn: self.turn,
                 });
             }
+            let exit_code =
+                hermes_intelligence::display::failed_exit_code(&tc.function.name, &result.content);
+            tracing::info!(
+                session = %self.agent.logged_session(),
+                tool = %tc.function.name,
+                is_error = error.is_some() || exit_code.is_some(),
+                exit_code,
+                ms = elapsed.as_millis() as u64,
+                chars = result.content.chars().count(),
+                error,
+                result = %result.content,
+                "tool result"
+            );
+            self.agent
+                .honor_tool_result(&tc.function.name, &tc.function.arguments, &result);
+            self.agent.honor_lesson_reminder(
+                &tc.function.name,
+                &tc.function.arguments,
+                &mut result,
+            );
             if let Some(ref cb) = self.agent.callbacks.on_tool_complete {
                 cb(&ToolDone {
                     call_id: &tc.id,
@@ -6979,8 +7826,16 @@ impl BatchResults<'_> {
     }
 }
 
+mod urgent_loop;
+
+#[cfg(test)]
+mod urgent_tests;
+
 #[cfg(test)]
 mod tool_interrupt_tests;
+
+#[cfg(test)]
+mod honor_tests;
 
 #[cfg(test)]
 pub(crate) mod stream_interrupt_tests;
@@ -8158,7 +9013,7 @@ mod tests {
     fn test_system_prompt_names_the_telegram_chat_of_the_user() {
         let config = AgentConfig {
             hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
-            telegram_home_channel: Some("123456789".to_string()),
+            telegram_home_channel: Some("1234567890".to_string()),
             ..AgentConfig::default()
         };
         // SOUL.md comes from the process-wide home: hold it fixed between the two builds.
@@ -8167,9 +9022,7 @@ mod tests {
         let agent = self_guidance_agent(config);
         let prompt = agent.build_system_prompt("", &[], "gpt-4o");
 
-        assert!(prompt.contains(
-            "The user's own Telegram chat is `telegram:123456789`: send there with the send_message tool (channel) or with `hermes-rs send`."
-        ));
+        assert!(prompt.contains("The user's private Telegram chat is `telegram:1234567890`"));
         assert!(
             !prompt.contains("{telegram_chat}"),
             "placeholder must be replaced"
@@ -8183,8 +9036,8 @@ mod tests {
     fn test_system_prompt_for_a_telegram_session_names_only_its_topic() {
         let config = AgentConfig {
             hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
-            telegram_home_channel: Some("123456789".to_string()),
-            session_topic: Some("telegram:123456789:77".to_string()),
+            telegram_home_channel: Some("1234567890".to_string()),
+            session_topic: Some("telegram:1234567890:77".to_string()),
             platform: Some("telegram".to_string()),
             ..AgentConfig::default()
         };
@@ -8197,8 +9050,8 @@ mod tests {
             "your answer already goes to the chat the user writes from, so no send is needed for it."
         ));
         assert!(prompt
-            .contains("The topic of this session is `telegram:123456789:77`: send there only"));
-        assert!(!prompt.contains("telegram:123456789`"), "the chat root");
+            .contains("The topic of this session is `telegram:1234567890:77`: send there only"));
+        assert!(!prompt.contains("telegram:1234567890`"), "the chat root");
         assert!(!prompt.contains("The user's own Telegram chat"));
         assert!(!prompt.contains("{telegram_chat}"));
         // The text depends on the config only: the cached prompt start stays the same.
@@ -8207,7 +9060,7 @@ mod tests {
         // Without a topic: the same first sentence, no address of a chat root.
         let config = AgentConfig {
             hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
-            telegram_home_channel: Some("123456789".to_string()),
+            telegram_home_channel: Some("1234567890".to_string()),
             session_topic: Some(String::new()),
             platform: Some("telegram".to_string()),
             ..AgentConfig::default()
@@ -8215,23 +9068,34 @@ mod tests {
         let prompt = self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o");
         assert!(prompt.contains("so no send is needed for it."));
         assert!(prompt.contains("never send to the root of a private chat"));
-        assert!(!prompt.contains("telegram:123456789"));
+        assert!(!prompt.contains("telegram:1234567890"));
         assert!(!prompt.contains("No Telegram chat of the user is configured"));
     }
 
     #[test]
-    fn test_system_prompt_of_a_cli_session_keeps_the_users_own_chat_text() {
-        let config = AgentConfig {
-            hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
-            telegram_home_channel: Some("123456789".to_string()),
-            platform: Some("cli".to_string()),
-            ..AgentConfig::default()
+    fn test_system_prompt_of_a_cli_session_gives_the_command_for_a_new_topic() {
+        let prompt_for = |home_channel: &str| {
+            let config = AgentConfig {
+                hermes_home: Some("/srv/hermes-rs-test-home".to_string()),
+                telegram_home_channel: Some(home_channel.to_string()),
+                platform: Some("cli".to_string()),
+                ..AgentConfig::default()
+            };
+            self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o")
         };
-        let prompt = self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o");
-        assert!(prompt.contains(
-            "The user's own Telegram chat is `telegram:123456789`: send there with the send_message tool (channel) or with `hermes-rs send`."
-        ));
+        let prompt = prompt_for("1234567890");
+        assert!(prompt.contains("send nothing to Telegram unless the user asks for it"));
+        assert!(prompt.contains("recipient 1234567890, new_topic"));
         assert!(!prompt.contains("no send is needed for it"));
+        assert!(prompt.contains("Standing instructions of the profile count as such a request"));
+        assert!(prompt.contains("What the user writes in that topic arrives in this session"));
+
+        // Only a private chat has the command: a group keeps its plain address.
+        let prompt = prompt_for("-1001234567890");
+        assert!(prompt.contains(
+            "The user's own Telegram chat is `telegram:-1001234567890`: send there with the send_message tool (channel)."
+        ));
+        assert!(!prompt.contains("telegram:-1001234567890 --new-topic"));
     }
 
     #[test]
@@ -8243,9 +9107,12 @@ mod tests {
         let prompt = self_guidance_agent(config).build_system_prompt("", &[], "gpt-4o");
 
         assert!(prompt.contains(
-            "No Telegram chat of the user is configured (platforms.telegram.home_channel): ask for the address, never invent one."
+            "No Telegram chat of the user is configured (platforms.telegram.home_channel)."
         ));
+        assert!(prompt.contains("use the address supplied in those instructions"));
+        assert!(prompt.contains("If none is supplied, ask for the address"));
         assert!(!prompt.contains("The user's own Telegram chat"));
+        assert!(!prompt.contains("The user's private Telegram chat"));
         assert!(
             !prompt.contains("{telegram_chat}"),
             "placeholder must be replaced"

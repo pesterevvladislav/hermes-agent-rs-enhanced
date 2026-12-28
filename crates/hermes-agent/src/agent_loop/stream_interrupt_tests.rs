@@ -211,7 +211,7 @@ fn collecting_sink() -> (
 }
 
 /// A real answer of the Anthropic API. The request id stands at its end.
-const REJECTED: &str = r#"API error 400 Bad Request: {"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"},"request_id":"req_000000000000000000000000"}"#;
+const REJECTED: &str = r#"API error 400 Bad Request: {"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"},"request_id":"req_example0001"}"#;
 
 thread_local! {
     /// Log lines of this thread. Each test runs on its own thread.
@@ -254,7 +254,7 @@ pub(crate) async fn logged<T>(turn: impl std::future::Future<Output = T>) -> (T,
 fn assert_rejection_logged(log: &str) {
     let rows: Vec<&str> = log
         .lines()
-        .filter(|row| row.contains("req_000000000000000000000000"))
+        .filter(|row| row.contains("req_example0001"))
         .collect();
     assert_eq!(rows.len(), 1, "log:\n{log}");
     assert!(rows[0].contains("test-model"), "no model: {}", rows[0]);
@@ -444,6 +444,86 @@ async fn thoughts_of_an_interrupted_answer_reach_the_next_request() {
         }),
         "the thought of the interrupted answer is not in the request"
     );
+}
+
+/// A Claude model gets the last step of the turn, not the thought. The thought stays in a
+/// file for the owner.
+#[tokio::test]
+async fn a_claude_model_gets_the_last_step_and_not_the_thought() {
+    let main: fn(&mut AgentConfig) = |c| c.model = "claude-test".into();
+    let fallback: fn(&mut AgentConfig) = |c| c.retry.fallback_model = Some("claude-test".into());
+    for tune in [main, fallback] {
+        let r = rig(
+            FakeProvider::new(
+                Chat::Hang,
+                Box::new(|n| {
+                    if n == 1 {
+                        futures::stream::iter(vec![Ok(thinking_chunk("check the lock first"))])
+                            .chain(futures::stream::pending())
+                            .boxed()
+                    } else {
+                        chunks(vec![Ok(text_chunk("done")), Ok(stop_chunk())])
+                    }
+                }),
+            ),
+            |c| {
+                tune(c);
+                c.session_id = Some("chat-1".into());
+            },
+        );
+        let mut call = Message::assistant("");
+        call.tool_calls = Some(vec![hermes_core::ToolCall {
+            id: "call_1".into(),
+            function: hermes_core::FunctionCall {
+                name: "terminal".into(),
+                arguments: r#"{"command":"cargo test"}"#.into(),
+            },
+        }]);
+        interrupt_later(&r.agent, 150);
+        let first = tokio::time::timeout(
+            END_WITHIN,
+            r.agent.run_stream(
+                vec![
+                    Message::user("hi"),
+                    call,
+                    Message::tool_result("call_1", "ok"),
+                ],
+                None,
+                noop_sink(),
+            ),
+        )
+        .await
+        .expect("an interrupt must end the stream")
+        .expect("an interrupt is a result, not an error");
+        assert!(first.interrupted);
+
+        let mut history = first.messages;
+        history.push(Message::user("go on"));
+        tokio::time::timeout(END_WITHIN, r.agent.run_stream(history, None, noop_sink()))
+            .await
+            .expect("the second turn ends")
+            .expect("the second turn works");
+
+        let seen = r.provider.seen.lock().expect("seen lock").last().cloned();
+        let request = seen.expect("a request");
+        let texts: Vec<&str> = request
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("check the lock first")),
+            "the thought is in the request: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("[Before the interrupt: terminal cargo test]")),
+            "no note about the last step: {texts:?}"
+        );
+        let kept = std::fs::read_to_string(r._home.path().join("interrupted/chat-1.md"))
+            .expect("the file with the thought");
+        assert!(kept.contains("check the lock first"), "{kept}");
+    }
 }
 
 #[tokio::test]

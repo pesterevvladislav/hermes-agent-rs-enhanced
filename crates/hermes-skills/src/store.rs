@@ -60,10 +60,37 @@ pub struct FileSkillStore {
     skills_dir: PathBuf,
 }
 
+/// Roots of the stores of this process. The write guard of the file tools checks all of them.
+static ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 impl FileSkillStore {
     /// Create a new store rooted at `skills_dir`.
     pub fn new(skills_dir: PathBuf) -> Self {
+        let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if !roots.contains(&skills_dir) {
+            roots.push(skills_dir.clone());
+        }
         Self { skills_dir }
+    }
+
+    /// The skills folder of a configured home (`-C DIR`), else the default one.
+    pub fn dir_in(home: Option<&str>) -> PathBuf {
+        home.map_or_else(Self::default_dir, |home| {
+            std::path::Path::new(home).join("skills")
+        })
+    }
+
+    /// Every skills folder of this process: the default one and those of the stores.
+    pub fn known_dirs() -> Vec<PathBuf> {
+        let mut dirs = vec![Self::default_dir()];
+        dirs.extend(
+            ROOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
+        dirs
     }
 
     /// Return the default skills directory: `<hermes home>/skills/`.

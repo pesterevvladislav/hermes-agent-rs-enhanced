@@ -237,6 +237,7 @@ fn plan_block() -> ToolBlock {
             .map(|t| t.to_string())
             .collect(),
         read_only_commands: false,
+        only: None,
     }
 }
 
@@ -675,6 +676,7 @@ async fn child_of_a_blocked_turn_inherits_the_block() {
         mode: "plan".into(),
         tools: vec!["write_file".into()],
         read_only_commands: false,
+        only: None,
     });
     run_turn(&agent, false).await.expect("run");
 
@@ -794,6 +796,7 @@ async fn child_of_a_flagged_turn_runs_its_tools_in_the_read_only_scope() {
         mode: "plan".into(),
         tools: vec!["write_file".into()],
         read_only_commands: true,
+        only: None,
     });
     run_turn(&agent, false).await.expect("run");
 

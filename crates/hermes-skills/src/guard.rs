@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, OnceLock};
 
 use hermes_core::types::Skill;
-use hermes_intelligence::redact::Redactor;
+use hermes_intelligence::redact::mask_secrets;
 
 use crate::skill::SkillError;
 
@@ -100,28 +100,6 @@ static COMPILED_LOCAL_URLS: LazyLock<Vec<Regex>> = LazyLock::new(|| compile(LOCA
 // Refusal record
 // ---------------------------------------------------------------------------
 
-/// The value of `password = ...` and its like, however short.
-static ASSIGNED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key)["']?\s*[:=]\s*["']?)[^\s"']+"#,
-    )
-    .expect("a valid pattern")
-});
-
-fn mask(text: &str) -> String {
-    let mut redactor = Redactor::new();
-    // Addresses and e-mails stay: they can be the reason of the refusal.
-    redactor.patterns.retain(|pattern| {
-        matches!(
-            pattern.name.as_str(),
-            "api_key" | "auth_token" | "url_password" | "telegram_bot_token"
-        )
-    });
-    ASSIGNED_SECRET
-        .replace_all(&redactor.redact(text), "${1}***")
-        .into_owned()
-}
-
 static RECORD_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Records every later refusal of this process in `dir`. The program calls it once at
@@ -182,8 +160,8 @@ impl SkillGuard {
             "request: write skill '{}'\nreason: {reason}\nrule: {rule}\nline {}: {}\nmatch: {}",
             skill.name,
             content[..start].matches('\n').count() + 1,
-            mask(&content[line_start..line_end]),
-            mask(&content[start..end]),
+            mask_secrets(&content[line_start..line_end]),
+            mask_secrets(&content[start..end]),
         );
         let record = self
             .record(&report)

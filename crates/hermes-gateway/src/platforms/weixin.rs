@@ -1035,6 +1035,7 @@ impl WeChatAdapter {
                 Some(msg_id)
             },
             is_dm: chat_type == "dm",
+            reply_to_message_id: None,
         };
         if let Some(tx) = inner.inbound_tx.read().await.clone() {
             tokio::spawn(async move {

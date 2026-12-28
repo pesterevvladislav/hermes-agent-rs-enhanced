@@ -97,7 +97,7 @@ impl ToolHandler for TranscriptionHandler {
             .map_err(|e| ToolError::ExecutionFailed(format!("Cannot read audio file: {e}")))?;
 
         let fmt = audio_extension_format(path);
-        let client = reqwest::Client::new();
+        let client = crate::net::shared_client();
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(format!("audio.{fmt}"))
             .mime_str(&format!("audio/{fmt}"))

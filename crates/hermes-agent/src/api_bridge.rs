@@ -12,7 +12,6 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,7 +49,7 @@ impl CodexProvider {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: api_key.into(),
             model: "codex-mini-latest".to_string(),
-            client: Client::new(),
+            client: hermes_tools::net::shared_client(),
             subscription: false,
             key_cmd: None,
             key_timeout: Duration::ZERO,
@@ -148,44 +147,7 @@ impl CodexProvider {
                 Ok(self.api_key.clone())
             };
         };
-        let argv = shlex::split(command)
-            .filter(|args| !args.is_empty())
-            .ok_or_else(|| AgentError::Config("Invalid provider key_cmd".into()))?;
-        let output = tokio::time::timeout(
-            self.key_timeout,
-            tokio::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| AgentError::Timeout("Provider key_cmd timed out".into()))?
-        .map_err(|e| AgentError::AuthFailed(format!("Could not run provider key_cmd: {e}")))?;
-        if !output.status.success() {
-            return Err(AgentError::AuthFailed(format!(
-                "Provider key_cmd exited with {}",
-                output.status
-            )));
-        }
-        let output = std::str::from_utf8(&output.stdout)
-            .map_err(|_| AgentError::AuthFailed("Provider key_cmd returned invalid UTF-8".into()))?
-            .trim();
-        let token = if output.starts_with('{') {
-            serde_json::from_str::<Value>(output)
-                .ok()
-                .and_then(|value| value.get("access_token")?.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        } else {
-            output.to_owned()
-        };
-        if token.trim().is_empty() {
-            return Err(AgentError::AuthFailed(
-                "Provider key_cmd returned no access token".into(),
-            ));
-        }
-        Ok(token)
+        return crate::agent_builder::run_key_cmd(command, self.key_timeout).await;
     }
 
     fn request(&self, api_key: &str, body: &Value) -> reqwest::RequestBuilder {
@@ -234,6 +196,12 @@ impl CodexProvider {
                     input.push(serde_json::json!({
                         "role": "system",
                         "content": msg.content.as_deref().unwrap_or("")
+                    }));
+                }
+                MessageRole::User if !msg.images.is_empty() => {
+                    input.push(serde_json::json!({
+                        "role": "user",
+                        "content": crate::images::responses_content(msg.content.as_deref(), &msg.images)
                     }));
                 }
                 MessageRole::User => {
@@ -387,6 +355,7 @@ impl CodexProvider {
             cache_control: None,
             reasoning_signature: None,
             sent_at: None,
+            images: Vec::new(),
             finish_reason: None,
         };
 
@@ -408,6 +377,8 @@ impl CodexProvider {
         extra_body: Option<&Value>,
     ) -> Value {
         let model = model.unwrap_or(&self.model);
+        let messages = crate::images::visible_to(messages, model);
+        let messages = &messages[..];
         let mut input = Self::convert_input(messages);
         let mut body = serde_json::json!({"model": model});
         if !tools.is_empty() {
@@ -792,6 +763,34 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn responses_input_holds_the_picture_once_as_a_data_url() {
+        use base64::Engine;
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(tmp.path());
+        let attachment = crate::images::store_bytes(tmp.path(), crate::images::tiny_png()).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(crate::images::tiny_png());
+        let mut message = Message::user("what is this");
+        message.images = vec![attachment];
+        let input = Value::Array(CodexProvider::convert_input(&[message]));
+        assert_eq!(input.to_string().matches(&data).count(), 1);
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            input[0]["content"][1]["image_url"],
+            format!("data:image/png;base64,{data}")
+        );
+    }
+
+    #[test]
+    fn responses_input_without_a_picture_is_unchanged() {
+        let input = CodexProvider::convert_input(&[Message::user("hi")]);
+        assert_eq!(
+            input,
+            vec![serde_json::json!({"role": "user", "content": "hi"})]
+        );
+    }
+
     async fn responses_server(
         status: &'static str,
         body: &'static str,
@@ -1066,6 +1065,7 @@ mod tests {
                 cache_control: None,
                 reasoning_signature: None,
                 sent_at: None,
+                images: Vec::new(),
                 finish_reason: None,
             },
             Message::tool_result("call_1", "file contents"),

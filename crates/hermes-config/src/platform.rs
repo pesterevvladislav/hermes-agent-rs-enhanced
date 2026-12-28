@@ -91,6 +91,14 @@ impl Default for PlatformConfig {
 }
 
 impl PlatformConfig {
+    /// The value of the on/off key `key` of this block. `default`: the key is not set.
+    pub fn switch(&self, key: &str, default: bool) -> bool {
+        self.extra
+            .get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(default)
+    }
+
     /// Deep-merge a JSON overlay into this configuration.
     ///
     /// Values present in `overlay` take precedence; missing keys in the

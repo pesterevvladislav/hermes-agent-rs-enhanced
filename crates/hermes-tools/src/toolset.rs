@@ -55,7 +55,7 @@ pub const TOOLSET_DELEGATION: &[&str] = &["delegate_task"];
 /// Cron job management tools.
 pub const TOOLSET_CRONJOB: &[&str] = &["cronjob"];
 /// Cross-platform messaging tools.
-pub const TOOLSET_MESSAGING: &[&str] = &["send_message"];
+pub const TOOLSET_MESSAGING: &[&str] = &["send_message", "read_topic"];
 /// Home Assistant integration tools.
 pub const TOOLSET_HOMEASSISTANT: &[&str] = &[
     "ha_list_entities",
@@ -230,6 +230,7 @@ impl ToolsetManager {
                 "clarify",
                 "code_execution",
                 "delegation",
+                "messaging",
             ]
             .into_iter()
             .map(String::from)
@@ -492,6 +493,7 @@ mod tests {
     fn test_hermes_cli_toolset() {
         let manager = ToolsetManager::new(empty_registry());
         let tools = manager.resolve_toolset_unfiltered("hermes-cli").unwrap();
+        assert!(tools.iter().any(|name| name == "send_message"));
         // Should include tools from web, terminal, file, etc.
         assert!(tools.contains(&"web_search".to_string()));
         assert!(tools.contains(&"terminal".to_string()));

@@ -12,10 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
-use crate::credential_guard::CredentialGuard;
-
 /// A file written into the skills folder meets the content rules of
 /// `skill_manage`, or the model could go around them with `write_file`.
+fn check_skill_writes(path: &str, content: &str) -> Result<(), ToolError> {
+    FileSkillStore::known_dirs()
+        .iter()
+        .try_for_each(|skills| check_skill_write(skills, path, content))
+}
+
 fn check_skill_write(skills: &Path, path: &str, content: &str) -> Result<(), ToolError> {
     let real = |path: &Path| {
         // The file can be new: resolve the deepest folder that exists.
@@ -137,7 +141,7 @@ impl ToolHandler for ReadFileHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidParams("Missing 'path' parameter".into()))?;
 
-        CredentialGuard::new().check_read_access(Path::new(path))?;
+        crate::guarded_files::check_read_access(Path::new(path))?;
 
         let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(1);
         let limit = params
@@ -218,8 +222,8 @@ impl ToolHandler for WriteFileHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidParams("Missing 'content' parameter".into()))?;
 
-        CredentialGuard::new().check_write_access(Path::new(path), content)?;
-        check_skill_write(&FileSkillStore::default_dir(), path, content)?;
+        crate::guarded_files::check_write_access(Path::new(path), content)?;
+        check_skill_writes(path, content)?;
         check_unchanged(path)?;
 
         self.backend
@@ -311,8 +315,8 @@ impl ToolHandler for PatchHandler {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        CredentialGuard::new().check_write_access(Path::new(path), new_string)?;
-        check_skill_write(&FileSkillStore::default_dir(), path, new_string)?;
+        crate::guarded_files::check_write_access(Path::new(path), new_string)?;
+        check_skill_writes(path, new_string)?;
         check_unchanged(path)?;
 
         let result = self

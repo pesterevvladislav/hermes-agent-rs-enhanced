@@ -191,6 +191,7 @@ impl Redactor {
             reasoning_signature: message.reasoning_signature.clone(),
             finish_reason: message.finish_reason.clone(),
             sent_at: message.sent_at.clone(),
+            images: message.images.clone(),
         }
     }
 
@@ -210,6 +211,37 @@ impl Default for Redactor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The value of `password = ...`, of `--password ...` and of `Authorization: Basic ...`,
+/// however short.
+static ASSIGNED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)((?:password|passwd|pwd|pass|secret|token|api[_-]?key|access[_-]?key)["']?\s*[:=]\s*["']?"#,
+        r#"|--[\w-]*(?:password|passwd|pass|secret|token|api-?key)\s+["']?"#,
+        r#"|\bauthorization["']?\s*:\s*(?:basic|bearer)\s+)[^\s"']+"#,
+    ))
+    .expect("a valid pattern")
+});
+
+/// Patterns of [`Redactor`] that match a secret. The others match personal data.
+static SECRET_REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
+    let mut redactor = Redactor::new();
+    redactor.patterns.retain(|pattern| {
+        matches!(
+            pattern.name.as_str(),
+            "api_key" | "auth_token" | "url_password" | "telegram_bot_token"
+        )
+    });
+    redactor
+});
+
+/// Hides keys, tokens and passwords in `text`. Addresses, e-mails and chat ids stay: a
+/// record of a command or of a refusal is of no use without them.
+pub fn mask_secrets(text: &str) -> String {
+    ASSIGNED_SECRET
+        .replace_all(&SECRET_REDACTOR.redact(text), "${1}***")
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -331,6 +363,37 @@ mod tests {
         let result = redactor.redact(text);
         assert!(result.contains("[REDACTED_ID]"));
         assert!(!result.contains("CUSTOM-12345"));
+    }
+
+    #[test]
+    fn mask_secrets_hides_the_secrets_of_a_command() {
+        for (text, masked) in [
+            ("DB_PASS=abc ./run", "DB_PASS=*** ./run"),
+            ("export API_TOKEN='abc' x", "export API_TOKEN='***' x"),
+            (
+                "AWS_SECRET_ACCESS_KEY=abc aws s3 ls",
+                "AWS_SECRET_ACCESS_KEY=*** aws s3 ls",
+            ),
+            ("mysql --password abc -h db", "mysql --password *** -h db"),
+            ("tool --api-key abc run", "tool --api-key *** run"),
+            (
+                "curl -H 'Authorization: Basic dXNlcg==' host",
+                "curl -H 'Authorization: Basic ***' host",
+            ),
+        ] {
+            assert_eq!(mask_secrets(text), masked);
+        }
+    }
+
+    #[test]
+    fn mask_secrets_keeps_addresses_and_chat_ids() {
+        for text in [
+            "ssh user@example.com ls /srv/app",
+            "hermes-rs send --to telegram:1234567890:42 hi",
+            "curl http://192.168.1.100:8080/status",
+        ] {
+            assert_eq!(mask_secrets(text), text);
+        }
     }
 
     #[test]

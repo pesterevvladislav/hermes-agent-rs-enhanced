@@ -5,10 +5,86 @@
 //! [`SESSION_TOPIC_ENV`].
 
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
 
 /// `telegram:CHAT:THREAD`. Empty: the agent works for a Telegram chat without a topic. Not set:
 /// no Telegram session, for example the shell of the user.
 pub const SESSION_TOPIC_ENV: &str = "HERMES_RS_SESSION_TOPIC";
+
+/// The chat whose agent runs a command: the JSON of [`SessionChat`]. Not set: no agent.
+pub const SESSION_CHAT_ENV: &str = "HERMES_RS_SESSION_CHAT";
+
+/// Between the id of a chat and the id of its sub-agent in a session id.
+const CHILD_SEPARATOR: &str = "::";
+
+/// Starts the session id of the background review of a chat.
+pub const REVIEW_PREFIX: &str = "review-";
+
+/// The chat whose agent runs a command. `hermes-rs send` learns here who writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionChat {
+    /// The session of the call. A sub-agent has `<chat>::<sub-agent>`.
+    pub session: String,
+    /// The home of the profile. `None`: the default home.
+    #[serde(default)]
+    pub home: Option<PathBuf>,
+    /// The work folder of the chat, not of the command.
+    pub cwd: PathBuf,
+    /// The chat is in Telegram: the gateway serves it, no terminal.
+    #[serde(default)]
+    pub telegram: bool,
+    /// Set when the command cannot write files: it prints what it would save after this key, and
+    /// the agent process saves it. The text of a file cannot hold the key of a running process.
+    #[serde(default)]
+    pub note_key: Option<String>,
+}
+
+impl SessionChat {
+    /// The chat of the running tool call.
+    pub fn current() -> Option<Self> {
+        static NOTE_KEY: OnceLock<String> = OnceLock::new();
+        Some(Self {
+            session: crate::session_scope::current_session()?,
+            home: std::env::var_os("HERMES_HOME").map(PathBuf::from),
+            cwd: std::env::current_dir().ok()?,
+            telegram: current_session_topic().is_some(),
+            note_key: crate::read_only::commands_are_read_only().then(|| {
+                NOTE_KEY
+                    .get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+                    .clone()
+            }),
+        })
+    }
+
+    /// The chat of the agent that started this process.
+    pub fn from_env() -> Option<Self> {
+        serde_json::from_str(&std::env::var(SESSION_CHAT_ENV).ok()?).ok()
+    }
+
+    /// The id of the chat. A sub-agent and the background review work for this chat.
+    pub fn chat_id(&self) -> &str {
+        chat_of_session(&self.session)
+    }
+
+    /// The id of the sub-agent that makes the call.
+    pub fn child_id(&self) -> Option<&str> {
+        self.session
+            .rsplit_once(CHILD_SEPARATOR)
+            .map(|(_, child)| child)
+    }
+}
+
+/// The chat that a session works for: a sub-agent is `chat::child`, the background review is
+/// `review-chat`. The session of the chat itself comes back unchanged.
+pub fn chat_of_session(session: &str) -> &str {
+    let chat = session
+        .split_once(CHILD_SEPARATOR)
+        .map_or(session, |(chat, _)| chat);
+    chat.strip_prefix(REVIEW_PREFIX).unwrap_or(chat)
+}
 
 tokio::task_local! {
     /// Set by the agent loop around each tool call; the values are those of the variable.
@@ -81,6 +157,33 @@ mod tests {
     #[test]
     fn the_shell_of_the_user_sends_where_it_wants() {
         assert_eq!(send_address("42", None).unwrap(), "42");
+    }
+
+    #[tokio::test]
+    async fn a_command_of_a_sub_agent_names_its_chat() {
+        assert_eq!(SessionChat::current(), None);
+        let seen = crate::session_scope::SESSION
+            .scope("chat-1::subagent-2".into(), async {
+                SessionChat::current().unwrap()
+            })
+            .await;
+        assert_eq!(seen.chat_id(), "chat-1");
+        assert_eq!(seen.child_id(), Some("subagent-2"));
+        assert_eq!(seen.note_key, None);
+        assert!(!seen.telegram);
+        assert_eq!(seen.cwd, std::env::current_dir().unwrap());
+
+        let planning = crate::read_only::READ_ONLY_COMMANDS
+            .scope(
+                true,
+                crate::session_scope::SESSION.scope("review-chat-1".into(), async {
+                    SessionChat::current().unwrap()
+                }),
+            )
+            .await;
+        assert_eq!(planning.chat_id(), "chat-1");
+        assert_eq!(planning.child_id(), None);
+        assert!(planning.note_key.is_some_and(|key| key.len() == 32));
     }
 
     #[test]

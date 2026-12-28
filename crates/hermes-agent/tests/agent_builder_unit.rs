@@ -70,7 +70,7 @@ fn build_agent_config_takes_the_telegram_home_channel_from_the_platform_block() 
     cfg.platforms.insert(
         "telegram".to_string(),
         hermes_config::PlatformConfig {
-            home_channel: Some("123456789".to_string()),
+            home_channel: Some("1234567890".to_string()),
             ..Default::default()
         },
     );
@@ -78,7 +78,7 @@ fn build_agent_config_takes_the_telegram_home_channel_from_the_platform_block() 
         build_agent_config(&cfg, model, None)
             .telegram_home_channel
             .as_deref(),
-        Some("123456789")
+        Some("1234567890")
     );
 }
 
@@ -118,6 +118,34 @@ fn build_agent_config_treats_a_blank_home_channel_as_absent() {
             "{written:?}"
         );
     }
+}
+
+/// Without a home chat the only person who may use the bot is the user. Two people, a group
+/// or a name give no address: the agent must not guess whose chat it is.
+#[test]
+fn build_agent_config_takes_the_only_allowed_user_when_no_home_chat_is_set() {
+    let chat = |home: Option<&str>, allowed: &[&str]| {
+        let mut cfg = GatewayConfig::default();
+        cfg.platforms.insert(
+            "telegram".to_string(),
+            hermes_config::PlatformConfig {
+                home_channel: home.map(str::to_string),
+                allowed_users: allowed.iter().map(|id| id.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        build_agent_config(&cfg, "openai:gpt-4o-mini", None).telegram_home_channel
+    };
+    assert_eq!(chat(None, &["123456789"]).as_deref(), Some("123456789"));
+    assert_eq!(
+        chat(Some(" "), &["123456789"]).as_deref(),
+        Some("123456789")
+    );
+    assert_eq!(chat(Some("77"), &["123456789"]).as_deref(), Some("77"));
+    assert_eq!(chat(None, &["123456789", "5"]), None);
+    assert_eq!(chat(None, &["-100123"]), None);
+    assert_eq!(chat(None, &["*"]), None);
+    assert_eq!(chat(None, &[]), None);
 }
 
 #[test]

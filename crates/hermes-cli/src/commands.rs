@@ -62,6 +62,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/stop",
         "Stop current agent execution, or /stop <id> for one subagent",
     ),
+    (
+        "/restart",
+        "Restart hermes-rs and go on with this chat",
+    ),
     ("/agents", "List subagents"),
     (
         "/goal",
@@ -84,6 +88,12 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/verbose", "Hide or show the tool rows"),
     ("/yolo", "Toggle auto-approve mode"),
     ("/reasoning", "Toggle reasoning display"),
+    (
+        "/honor",
+        "Honor of the agent: on, off, +10, -10",
+    ),
+    ("/study", "Lesson debts and recorded lessons: /study [quiz]"),
+    ("/score", "Alias of /honor"),
     ("/paste", "Attach the picture in the clipboard"),
     ("/image", "Attach a picture file: /image <path>"),
     (
@@ -185,12 +195,7 @@ pub fn help_for(cmd: &str) -> Option<&'static str> {
 /// prompt stay those of the first folder (a new chat reads them again).
 fn change_folder(app: &mut App, path: &str) {
     if !path.is_empty() {
-        let target = match path.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => dirs::home_dir()
-                .unwrap_or_default()
-                .join(rest.trim_start_matches('/')),
-            _ => std::path::PathBuf::from(path),
-        };
+        let target = user_path(path);
         if let Err(e) = std::env::set_current_dir(&target) {
             app.output(&format!("[Cannot change the folder to {path}: {e}]"));
             return;
@@ -213,11 +218,85 @@ fn change_folder(app: &mut App, path: &str) {
     app.output(&format!("[Working folder: {folder}]"));
 }
 
+/// `/honor`: the owner commands about honor. Every change needs the owner proof, which only
+/// a line typed in the terminal makes.
+pub(crate) fn honor_command(app: &mut App, args: &[&str]) {
+    if let [word @ ("on" | "off")] = args {
+        honor_switch(app, *word == "on");
+        return;
+    }
+    let proof = app.owner_proof();
+    let reply = crate::honor_ui::run(&app.agent, app.config.honor.enabled, proof.as_ref(), args);
+    app.output(&reply.text);
+}
+
+/// `/honor on` and `/honor off`: saves `honor.enabled` and, in the terminal, builds the agent
+/// again so that the switch works at once. A chat of the gateway works after a restart.
+fn honor_switch(app: &mut App, on: bool) {
+    if app.owner_proof().is_none() {
+        app.output(&crate::i18n::active_text("honor.refused", &[]));
+        return;
+    }
+    let in_chat = app.honor_ui.chat;
+    apply_honor_switch(app, on, in_chat);
+}
+
+/// The part of `/honor on|off` after the check of the owner.
+fn apply_honor_switch(app: &mut App, on: bool, in_chat: bool) {
+    let path = app.home().join("config.yaml");
+    let saved =
+        hermes_config::set_config_bool(&path, "honor", "enabled", on).map_err(|e| e.to_string());
+    if let Err(e) = saved {
+        app.output(&format!("Could not save honor.enabled: {e}"));
+        return;
+    }
+    Arc::make_mut(&mut app.config).honor.enabled = on;
+    if in_chat {
+        app.output(&crate::i18n::active_text("honor.afterRestart", &[]));
+        return;
+    }
+    app.rebuild_agent();
+    app.output(&crate::i18n::active_text(
+        if on { "honor.nowOn" } else { "honor.nowOff" },
+        &[],
+    ));
+}
+
+/// `/study`: open lesson debts, recorded lessons and repeats; `/study quiz` asks the agent one
+/// question as a normal turn. Nothing is graded and no honor is given.
+pub(crate) fn study_command(app: &mut App, args: &[&str]) -> CommandResult {
+    if !app.config.honor.enabled {
+        app.output(&crate::i18n::active_text("honor.off", &[]));
+        return CommandResult::Handled;
+    }
+    if args.first() == Some(&"quiz") {
+        return match crate::honor_ui::quiz_question(&app.agent) {
+            Some(pair) => {
+                app.honor_ui.quiz = Some(pair);
+                CommandResult::NeedsAgent
+            }
+            None => {
+                app.output(&crate::i18n::active_text("study.none", &[]));
+                CommandResult::Handled
+            }
+        };
+    }
+    let text = crate::honor_ui::study_text(&app.agent);
+    app.output(&text);
+    CommandResult::Handled
+}
+
 pub async fn handle_slash_command(
     app: &mut App,
     cmd: &str,
     args: &[&str],
 ) -> Result<CommandResult, AgentError> {
+    tracing::info!(
+        session = %app.session_id,
+        command = %cmd,
+        args = %args.join(" "),
+        "slash command"
+    );
     let cmd = match resolve_command(cmd) {
         Resolved::Command(full) => full,
         Resolved::Ambiguous(candidates) => {
@@ -361,6 +440,14 @@ pub async fn handle_slash_command(
         "/compress" => handle_compress_command(app).await,
         "/usage" => handle_usage_command(app).await,
         "/stop" => handle_stop_command(app, args),
+        "/restart" => {
+            let cut = args == ["cut"];
+            let queue = std::mem::take(&mut app.restart_queue);
+            if let Err(text) = crate::restart::prepare(app, cut, queue).await {
+                app.output(&format!("Restart refused: {text}"));
+            }
+            Ok(CommandResult::Handled)
+        }
         "/agents" => handle_agents_command(app).await,
         "/goal" => {
             app.goal_command(&args.join(" "));
@@ -381,6 +468,11 @@ pub async fn handle_slash_command(
         "/verbose" => handle_verbose_command(app),
         "/yolo" => handle_yolo_command(app),
         "/reasoning" => handle_reasoning_command(app, args),
+        "/honor" | "/score" => {
+            honor_command(app, args);
+            Ok(CommandResult::Handled)
+        }
+        "/study" => Ok(study_command(app, args)),
         "/policy" => handle_policy_command(app, args),
         "/help" => {
             print_help(app);
@@ -416,7 +508,13 @@ async fn handle_model_command(app: &mut App, args: &[&str]) -> Result<CommandRes
     let models = crate::model_catalog::models(&app.config, &app.current_model).await;
     let Some(handle) = app.stream_handle.clone() else {
         app.output(&format!("Current model: {}", app.current_model));
-        app.output(&models.join("\n"));
+        app.output(
+            &models
+                .iter()
+                .map(|m| m.label.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         return Ok(CommandResult::Handled);
     };
 
@@ -469,16 +567,19 @@ fn apply_model_pick(app: &mut App, picked: Option<String>) -> Result<(), AgentEr
 }
 
 /// Picker rows for every model the configuration knows about, current marked `*`.
-fn model_choices(app: &App, models: Vec<String>) -> Vec<(String, String)> {
+fn model_choices(
+    app: &App,
+    models: Vec<crate::model_catalog::ModelOption>,
+) -> Vec<(String, String)> {
     models
         .into_iter()
         .map(|model| {
-            let marker = if model == app.current_model {
+            let marker = if model.id == app.current_model {
                 "*"
             } else {
                 "●"
             };
-            (format!("{} {}", marker, model), model)
+            (format!("{} {}", marker, model.label), model.id)
         })
         .collect()
 }
@@ -631,6 +732,11 @@ fn handle_config_command(app: &mut App, args: &[&str]) -> Result<CommandResult, 
                     }
                 }
             }
+            // The app of a chat lives for one command: a change here would be lost.
+            "set" if app.said.is_some() => app.output(
+                "A chat cannot set a config key: use /model or /personality, or edit the config \
+                 file.",
+            ),
             "set" => {
                 if args.len() < 3 {
                     app.output("Usage: /config set <key> <value>");
@@ -926,9 +1032,9 @@ mod usage_tests {
     }
 }
 
-/// Rows for `/agents`: one per lineage record, newest first.
-fn agent_rows(dir: &std::path::Path) -> Vec<(String, String)> {
-    crate::tui::subagents::read_lineage(dir)
+/// Rows for `/agents`: one per lineage record of the chat, newest first.
+fn agent_rows(dir: &std::path::Path, chat_id: &str) -> Vec<(String, String)> {
+    crate::tui::subagents::read_chat_lineage(dir, chat_id)
         .into_iter()
         .map(|row| {
             (
@@ -951,13 +1057,14 @@ fn agents_title(records: &[crate::tui::subagents::SubagentRow]) -> String {
 }
 
 async fn handle_agents_command(app: &mut App) -> Result<CommandResult, AgentError> {
-    let records = crate::tui::subagents::read_lineage(&app.home().join("subagents"));
+    let dir = app.home().join("subagents");
+    let records = crate::tui::subagents::read_chat_lineage(&dir, &app.session_id);
     if records.is_empty() {
         app.output("No subagents yet.");
         return Ok(CommandResult::Handled);
     }
     let title = agents_title(&records);
-    let rows = agent_rows(&app.home().join("subagents"));
+    let rows = agent_rows(&dir, &app.session_id);
     pick_and_show(app, &title, rows).await
 }
 
@@ -1124,25 +1231,70 @@ pub(crate) fn export_session(
     messages: &[hermes_core::Message],
     translator: &crate::i18n::Translator,
 ) -> Result<(std::path::PathBuf, String), AgentError> {
-    let path = if args.is_empty() {
-        let filename = format!("{session_id}.md");
-        if std::path::Path::new(&filename).file_name() != Some(std::ffi::OsStr::new(&filename)) {
-            return Err(AgentError::Config(
-                translator.text("export.invalidSessionId", &[]),
-            ));
-        }
-        let dir = home.join("exports");
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            AgentError::Io(translator.text("export.createDirFailed", &[&e.to_string()]))
-        })?;
-        dir.join(filename)
-    } else {
-        std::path::PathBuf::from(args.join(" "))
+    use std::io::Write as _;
+
+    let failed = |e: std::io::Error| {
+        AgentError::Io(translator.text("export.writeFailed", &[&e.to_string()]))
     };
-    std::fs::write(&path, export_markdown(messages))
-        .map_err(|e| AgentError::Io(translator.text("export.writeFailed", &[&e.to_string()])))?;
-    let said = translator.text("export.saved", &[&path.to_string_lossy()]);
+    let exists = |path: &std::path::Path| {
+        AgentError::Config(translator.text("export.exists", &[&path.to_string_lossy()]))
+    };
+    if messages
+        .iter()
+        .all(|message| message.role == hermes_core::MessageRole::System)
+    {
+        return Err(AgentError::Config(translator.text("export.empty", &[])));
+    }
+    let markdown = export_markdown(messages);
+    if !args.is_empty() {
+        let path = user_path(&args.join(" "));
+        // `create_new` refuses a file, a folder and a link that are there: the export never
+        // writes over a file of the user and never through a link.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => exists(&path),
+                _ => failed(e),
+            })?;
+        file.write_all(markdown.as_bytes()).map_err(failed)?;
+        let said = translator.text("export.saved", &[&path.to_string_lossy()]);
+        return Ok((path, said));
+    }
+    let filename = format!("{session_id}.md");
+    if std::path::Path::new(&filename).file_name() != Some(std::ffi::OsStr::new(&filename)) {
+        return Err(AgentError::Config(
+            translator.text("export.invalidSessionId", &[]),
+        ));
+    }
+    let dir = home.join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        AgentError::Io(translator.text("export.createDirFailed", &[&e.to_string()]))
+    })?;
+    let path = dir.join(filename);
+    if path.is_symlink() {
+        return Err(exists(&path));
+    }
+    // The file of the earlier export of this chat is replaced, and the line says so.
+    let key = if path.exists() {
+        "export.replaced"
+    } else {
+        "export.saved"
+    };
+    std::fs::write(&path, markdown).map_err(failed)?;
+    let said = translator.text(key, &[&path.to_string_lossy()]);
     Ok((path, said))
+}
+
+/// A path that the user typed: `~` and `~/…` are in the home folder.
+fn user_path(path: &str) -> std::path::PathBuf {
+    match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => dirs::home_dir()
+            .unwrap_or_default()
+            .join(rest.trim_start_matches('/')),
+        _ => std::path::PathBuf::from(path),
+    }
 }
 
 fn handle_export_command(
@@ -1194,7 +1346,7 @@ fn session_json(app: &App) -> Result<String, AgentError> {
             model: &app.current_model,
             personality: app.current_personality.as_deref(),
             title: app.title.as_deref(),
-            goal: app.goal.as_ref(),
+            goal: app.goal.as_ref().or(app.goal_set_aside.as_ref()),
             active_plan: app.active_plan.as_ref(),
             messages: &app.messages,
             owner: None,
@@ -1328,6 +1480,25 @@ fn claim_session_file(app: &mut App, dir: &std::path::Path) {
     }
 }
 
+/// Save the chat into `<sessions>/<session_id>.json` and tell a failure to the caller.
+pub(crate) fn save_chat(app: &mut App) -> Result<(), AgentError> {
+    if app.messages.is_empty() {
+        return Ok(());
+    }
+    let sessions_dir = app.sessions_dir.clone();
+    claim_session_file(app, &sessions_dir);
+    if !valid_session_name(&app.session_id) {
+        return Err(AgentError::Config(format!(
+            "invalid session id '{}'",
+            app.session_id
+        )));
+    }
+    let path = sessions_dir.join(format!("{}.json", app.session_id));
+    write_session_file(app, &path)?;
+    app.session_stamp = file_stamp(&path);
+    Ok(())
+}
+
 /// Save the chat after a turn into `<sessions>/<session_id>.json`. A failure
 /// never ends the turn: it is logged, and the user sees one status line.
 pub(crate) fn autosave_session(app: &mut App) {
@@ -1377,7 +1548,7 @@ fn save_session_file(
             model: &app.current_model,
             personality: app.current_personality.as_deref(),
             title: app.title.as_deref(),
-            goal: app.goal.as_ref(),
+            goal: app.goal.as_ref().or(app.goal_set_aside.as_ref()),
             active_plan: app.active_plan.as_ref(),
             messages: &app.messages,
             owner: None,
@@ -1482,17 +1653,46 @@ pub(crate) struct LoadedSession {
     pub stamp: Option<FileStamp>,
     /// The name of the file, without `.json`.
     pub name: String,
+    /// Declined turns at the end of the file that were left out.
+    pub declined: usize,
 }
 
 impl LoadedSession {
     /// The line that tells the chat what it got.
     pub(crate) fn report(&self) -> String {
-        format!(
+        let mut said = format!(
             "Loaded session '{}' ({} messages)",
             self.name,
             self.messages.len()
-        )
+        );
+        if self.declined > 0 {
+            said.push('\n');
+            said.push_str(&crate::i18n::active_text(
+                "session.declinedTurnsDropped",
+                &[&self.declined.to_string()],
+            ));
+        }
+        said
     }
+}
+
+/// Take the declined turns off the end of a chat and count them: a chat that ends with them is
+/// declined again. One that has an answer after it was accepted and stays.
+fn drop_declined_tail(messages: &mut Vec<hermes_core::Message>) -> usize {
+    use hermes_core::MessageRole::{Assistant, User};
+    let mut dropped = 0;
+    while messages.last().is_some_and(|m| {
+        m.role == Assistant
+            && m.finish_reason.as_deref() == Some("refusal")
+            && m.content.as_deref().unwrap_or_default().trim().is_empty()
+    }) {
+        messages.pop();
+        if messages.last().is_some_and(|m| m.role == User) {
+            messages.pop();
+        }
+        dropped += 1;
+    }
+    dropped
 }
 
 /// The result of [`read_session_file`].
@@ -1528,11 +1728,12 @@ pub(crate) fn read_session_file(
     let data: serde_json::Value = serde_json::from_str(&content)
         .map_err(|e| AgentError::Config(format!("Failed to parse session: {}", e)))?;
 
-    let Some(messages) = parse_session_messages(&data)? else {
+    let Some(mut messages) = parse_session_messages(&data)? else {
         return Ok(SessionRead::Refused(
             "Session file has no messages array.".to_owned(),
         ));
     };
+    let declined = drop_declined_tail(&mut messages);
     let goal = data.get("goal").cloned().unwrap_or(serde_json::Value::Null);
     // Parsed before anything is assigned, so a broken plan entry leaves the chat untouched.
     let active_plan = data
@@ -1569,6 +1770,7 @@ pub(crate) fn read_session_file(
         id,
         stamp,
         name: name.to_owned(),
+        declined,
     })))
 }
 
@@ -1591,6 +1793,10 @@ fn load_session_file(
     app.active_plan = loaded.active_plan;
     app.title = loaded.title;
     app.messages = loaded.messages;
+    if app.session_id != loaded.id {
+        app.orchestrator.registry().leave_chat();
+        app.agent.urgent().start_chat();
+    }
     app.session_id = loaded.id;
     app.session_stamp = loaded.stamp;
     // The summary, prompt size and system prompt belong to the previous chat.
@@ -2078,9 +2284,21 @@ pub async fn handle_cli_chat(
     query: Option<String>,
     preload_skill: Option<String>,
     yolo: bool,
+    from_topic: bool,
 ) -> Result<(), hermes_core::AgentError> {
     use hermes_config::load_config;
     use hermes_core::MessageRole;
+
+    // The chat of `--from-topic` keeps its id: its tools and sub-agents write to its topic.
+    let session_id = match (from_topic, &cli.resume) {
+        (false, _) => uuid::Uuid::new_v4().to_string(),
+        (true, Some(id)) => id.clone(),
+        (true, None) => {
+            return Err(hermes_core::AgentError::Config(
+                "--from-topic needs --resume=ID".to_string(),
+            ))
+        }
+    };
 
     // Notes go to stderr: stdout holds the answer alone, for scripts.
     if yolo {
@@ -2100,7 +2318,6 @@ pub async fn handle_cli_chat(
     let current_model = config.model.clone().unwrap_or_else(|| "gpt-4o".to_string());
 
     let tool_registry = chat_tools(&config, cli.toolsets.as_deref()).await?;
-    let session_id = uuid::Uuid::new_v4().to_string();
     let agent = chat_agent(
         &config,
         &tool_registry,
@@ -2108,6 +2325,12 @@ pub async fn handle_cli_chat(
         &session_id,
         hermes_agent::InterruptController::new(),
     );
+    if from_topic {
+        // The text comes from the topic store: no argument of the process holds it.
+        let run = |messages| agent.run(messages, None);
+        return crate::tui::closed_chat::run_from_topic(&config, &session_id, &current_model, run)
+            .await;
+    }
 
     match query {
         Some(q) => {
@@ -2148,7 +2371,8 @@ async fn chat_tools(
 
     let tool_registry = Arc::new(hermes_tools::ToolRegistry::new());
     let terminal_backend: Arc<dyn hermes_core::TerminalBackend> = Arc::new(LocalBackend::default());
-    let skill_store = Arc::new(FileSkillStore::new(FileSkillStore::default_dir()));
+    let skills_dir = FileSkillStore::dir_in(config.home_dir.as_deref());
+    let skill_store = Arc::new(FileSkillStore::new(skills_dir));
     let skill_provider: Arc<dyn hermes_core::SkillProvider> =
         Arc::new(SkillManager::new(skill_store));
     tool_registry.disable(&config.tools_config.disabled);
@@ -2186,6 +2410,7 @@ pub(crate) fn chat_agent(
         hermes_agent::agent_builder::build_session_provider(config, model, session_id),
         interrupt,
     );
+    agent.set_session(session_id);
     let orchestrator = Arc::new(
         hermes_agent::sub_agent_orchestrator::SubAgentOrchestrator::from_parent(
             &agent,
@@ -4199,6 +4424,15 @@ pub async fn handle_cli_mcp(
     Ok(())
 }
 
+/// A deleted chat owns no Telegram topic: a message in its topic starts no chat under its id.
+fn release_topics(session_id: &str) {
+    let released = hermes_tools::topic_store::TopicStore::open(&hermes_config::hermes_home())
+        .and_then(|store| store.release(session_id));
+    if let Err(error) = released {
+        eprintln!("The Telegram topic of '{session_id}' still names it: {error}");
+    }
+}
+
 /// Handle `hermes sessions [action] [--id ...] [--name ...]`.
 pub async fn handle_cli_sessions(
     action: Option<String>,
@@ -4262,6 +4496,7 @@ pub async fn handle_cli_sessions(
             if path.exists() {
                 std::fs::remove_file(&path)
                     .map_err(|e| hermes_core::AgentError::Io(e.to_string()))?;
+                release_topics(&session_id);
                 println!("Session '{}' deleted.", session_id);
             } else {
                 println!("Session '{}' not found.", session_id);
@@ -4319,6 +4554,7 @@ pub async fn handle_cli_sessions(
                         if modified < cutoff {
                             if std::fs::remove_file(&path).is_ok() {
                                 let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                                release_topics(&name);
                                 println!("  Pruned: {}", name);
                                 pruned += 1;
                             }
@@ -6113,15 +6349,16 @@ pub async fn handle_cli_codex_models(
 /// Handle `hermes clipboard [action]`.
 pub async fn handle_cli_clipboard(action: Option<String>) -> Result<(), hermes_core::AgentError> {
     match action.as_deref().unwrap_or("copy") {
+        // The shell command has no conversation to copy from or to paste into.
         "copy" => {
-            println!("Clipboard: copy");
-            println!("Copied last assistant response to system clipboard.");
-            println!("(Clipboard integration requires a running interactive session)");
+            return Err(hermes_core::AgentError::Config(
+                "Nothing was copied: no session is open. Use /copy in a session.".into(),
+            ));
         }
         "paste" => {
-            println!("Clipboard: paste");
-            println!("Pasting clipboard content as next user message.");
-            println!("(Clipboard integration requires a running interactive session)");
+            return Err(hermes_core::AgentError::Config(
+                "Nothing was pasted: no session is open. Use /paste in a session.".into(),
+            ));
         }
         "history" => {
             println!("Clipboard History");
@@ -6306,6 +6543,7 @@ pub(crate) fn planning_block(mode: &str) -> hermes_agent::agent_loop::ToolBlock 
             .collect(),
         // `/sync` and `/review` may run tests to check an item; only `/plan` bans writes.
         read_only_commands: false,
+        only: None,
     }
 }
 
@@ -6316,22 +6554,25 @@ pub(crate) fn planning_block(mode: &str) -> hermes_agent::agent_loop::ToolBlock 
 async fn planning_turn(
     app: &mut App,
     prompt: String,
+    images: Vec<hermes_core::ImageAttachment>,
     read_only_commands: bool,
 ) -> Result<Option<String>, AgentError> {
-    let goal = app.goal.take();
+    app.goal_set_aside = app.goal.take();
     let guard = app.agent.block_tools(hermes_agent::agent_loop::ToolBlock {
         read_only_commands,
         ..planning_block("plan")
     });
-    app.messages.push(hermes_core::Message::user(prompt));
+    let mut message = hermes_core::Message::user(prompt);
+    message.images = images;
+    app.messages.push(message);
     let result = app.run_agent().await;
     drop(guard);
-    app.goal = goal;
+    app.goal = app.goal_set_aside.take();
     // Ctrl+Enter hands the turn to a queued text: the goal stays active, as in a plain turn.
     if (result.is_err() || !app.last_turn_finished) && !app.last_turn_handed_over {
         app.pause_goal("Planning turn ended before completion");
     }
-    // The saves inside the turn ran without the goal: save again now that it is back.
+    // The saves inside the turn ran before the goal could be paused.
     autosave_session(app);
     result?;
     if !app.last_turn_finished {
@@ -6430,13 +6671,18 @@ async fn plan_flow(
     cwd: &Path,
     ui: Option<&dyn PlanUi>,
 ) -> Result<(), AgentError> {
+    // A picture chip of the task is no text: the prompt and the file name read `[Image #N]`,
+    // and the pictures go with the first request of the plan only.
+    let (task, mut pictures) = crate::tui::images::split_pictures(task);
+    let task = task.as_str();
     let path = cwd
         .join(PLAN_DIR)
         .join(plan::file_name(task, chrono::Local::now()));
     let mut remark: Option<String> = None;
     loop {
         let prompt = plan_prompt(task, &path, remark.as_deref());
-        let Some(answer) = planning_turn(app, prompt, true).await? else {
+        let Some(answer) = planning_turn(app, prompt, std::mem::take(&mut pictures), true).await?
+        else {
             app.output(&plan_text(app, "plan.notFinished", &[]));
             return Ok(());
         };
@@ -6682,7 +6928,7 @@ pub(crate) async fn sync_flow(app: &mut App, cwd: &Path) -> Result<(), AgentErro
     // The row numbers of the answer belong to this list, not to the file after the turn.
     let prompt_items = plan::items(&markdown);
     let prompt = sync_prompt(&active.path, &prompt_items, &git);
-    let Some(answer) = planning_turn(app, prompt, false).await? else {
+    let Some(answer) = planning_turn(app, prompt, Vec::new(), false).await? else {
         app.output(&plan_text(app, "plan.notFinished", &[]));
         return Ok(());
     };
@@ -7216,6 +7462,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn honor_on_and_off_are_saved_and_work_at_once() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HERMES_HOME", home.path());
+        let path = home.path().join("config.yaml");
+        std::fs::write(&path, "display:\n  respect_gitignore: false\n").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut app = test_app();
+        app.sessions_dir = home.path().join("sessions");
+        // Without the proof of the owner nothing changes.
+        honor_command(&mut app, &["on"]);
+        assert!(!app.config.honor.enabled);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        app.honor_ui.owner_input = true;
+        app.honor_ui.chat = true;
+        honor_command(&mut app, &["on"]);
+        assert!(app.config.honor.enabled);
+        assert!(
+            !app.agent.honor_enabled(),
+            "a chat works after a restart of the bot"
+        );
+        let saved = hermes_config::load_user_config_file(&path).unwrap();
+        assert!(saved.honor.enabled);
+        assert!(!saved.display.respect_gitignore, "other keys stay");
+        // A terminal builds the agent again at once. The proof of the terminal is not given to
+        // a test that an agent runs, so the step after the proof runs by itself.
+        app.honor_ui.chat = false;
+        apply_honor_switch(&mut app, true, false);
+        assert!(
+            app.agent.honor_enabled(),
+            "the agent is built again at once"
+        );
+        apply_honor_switch(&mut app, false, false);
+        assert!(!app.config.honor.enabled);
+        assert!(!app.agent.honor_enabled());
+        assert!(
+            !hermes_config::load_user_config_file(&path)
+                .unwrap()
+                .honor
+                .enabled
+        );
+        std::env::remove_var("HERMES_HOME");
+    }
+
+    /// The tools of a chat without a screen mark a Telegram text and record its topic by the
+    /// session of the call.
+    #[tokio::test]
+    async fn an_agent_without_a_screen_knows_its_chat() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HERMES_HOME", home.path());
+        let agent = chat_agent(
+            &hermes_config::GatewayConfig::default(),
+            &hermes_tools::ToolRegistry::new(),
+            "ollama:m",
+            "chat-1",
+            hermes_agent::InterruptController::new(),
+        );
+        std::env::remove_var("HERMES_HOME");
+        assert_eq!(agent.logged_session(), "chat-1");
+    }
+
+    #[test]
     fn a_backup_restores_chats_and_config_into_an_empty_home() {
         let dir = tempfile::tempdir().unwrap();
         let (home, restored) = (dir.path().join("home"), dir.path().join("restored"));
@@ -7295,17 +7604,53 @@ mod tests {
         std::fs::write(
             dir.path().join("a.json"),
             format!(
-                r#"{{"sub_agent_id":"sa-1","task":"find bug","status":"completed","depth":1,"started_at":"{now}","ended_at":"{now}"}}"#
+                r#"{{"sub_agent_id":"sa-1","parent_session_id":"chat-a","task":"find bug","status":"completed","depth":1,"started_at":"{now}","ended_at":"{now}"}}"#
             ),
         )
         .unwrap();
-        let rows = agent_rows(dir.path());
+        let rows = agent_rows(dir.path(), "chat-a");
         assert_eq!(rows.len(), 1);
         assert!(rows[0].0.contains("sa-1"), "{rows:?}");
         assert!(rows[0].1.contains("find bug"), "{rows:?}");
-        assert!(agent_rows(&dir.path().join("missing")).is_empty());
-        let records = crate::tui::subagents::read_lineage(dir.path());
+        assert!(agent_rows(&dir.path().join("missing"), "chat-a").is_empty());
+        let records = crate::tui::subagents::read_chat_lineage(dir.path(), "chat-a");
         assert_eq!(agents_title(&records), "Subagents: 0 active / 1 total");
+    }
+
+    #[test]
+    fn the_agents_command_counts_only_the_open_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        // The records are old: /agents lists the records of the chat whatever their time.
+        let write = |id: &str, parent: Option<&str>, status: &str| {
+            let mut value = serde_json::json!({
+                "sub_agent_id": id,
+                "task": format!("task of {id}"),
+                "status": status,
+                "depth": 1,
+                "started_at": "2026-12-17T10:00:00Z",
+            });
+            if let Some(parent) = parent {
+                value["parent_session_id"] = parent.into();
+            }
+            std::fs::write(dir.path().join(format!("{id}.json")), value.to_string()).unwrap();
+        };
+        write("own-live", Some("chat-1"), "started");
+        write("own-done", Some("chat-1"), "completed");
+        write("own-nested", Some("chat-1::own-live"), "started");
+        write("other-live", Some("chat-2"), "started");
+        write("other-nested", Some("chat-2::other-live"), "started");
+        // `chat-1` is a plain prefix of `chat-10`.
+        write("prefix", Some("chat-10"), "started");
+        write("orphan", None, "started");
+
+        let records = crate::tui::subagents::read_chat_lineage(dir.path(), "chat-1");
+        assert_eq!(agents_title(&records), "Subagents: 2 active / 3 total");
+        let rows = agent_rows(dir.path(), "chat-1");
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().all(|row| row.0.contains("own-")), "{rows:?}");
+        let other = crate::tui::subagents::read_chat_lineage(dir.path(), "chat-2");
+        assert_eq!(agents_title(&other), "Subagents: 2 active / 2 total");
+        assert!(agent_rows(dir.path(), "chat-3").is_empty());
     }
 
     #[test]
@@ -7445,6 +7790,7 @@ mod tests {
             tool_registry: Arc::new(hermes_tools::ToolRegistry::new()),
             messages: Vec::new(),
             goal: None,
+            restored: None,
             session_id: "test-session".to_string(),
             running: true,
             current_model: "test-model".to_string(),
@@ -7464,6 +7810,12 @@ mod tests {
             active_plan: None,
             last_turn_finished: false,
             last_turn_handed_over: false,
+            honor_ui: Default::default(),
+            goal_set_aside: None,
+            restart: None,
+            restart_queue: Vec::new(),
+            cli: None,
+            goal_pictures: Vec::new(),
         }
     }
 
@@ -7777,6 +8129,87 @@ mod tests {
         );
     }
 
+    /// `/export` writes one new file. It never writes over a file of the user and never
+    /// reports an empty file as an export.
+    #[test]
+    fn export_keeps_old_files_and_refuses_an_empty_chat() {
+        let home = tempfile::tempdir().unwrap();
+        let translator = crate::i18n::Translator::new("");
+        let chat = [hermes_core::Message::user("Hello")];
+        let export = |args: &[&str], messages: &[hermes_core::Message]| {
+            export_session("test-session", args, home.path(), messages, &translator)
+        };
+        let at = |name: &str| home.path().join(name);
+        let text = |name: &str| at(name).to_string_lossy().into_owned();
+        let files = || std::fs::read_dir(home.path()).unwrap().count();
+
+        // A path with spaces is one file.
+        let (path, said) = export(&[&text("my"), "chat.md"], &chat).unwrap();
+        assert_eq!(path, at("my chat.md"));
+        assert!(said.contains("my chat.md"), "{said}");
+        assert_eq!(files(), 1);
+
+        // A chat without messages.
+        assert!(export(&[&text("empty.md")], &[]).is_err());
+        assert!(export(&[], &[]).is_err());
+        assert_eq!(files(), 1, "no file and no exports folder");
+
+        // A file that is there stays as it is.
+        std::fs::write(at("notes.md"), "notes").unwrap();
+        assert!(export(&[&text("notes.md")], &chat).is_err());
+        assert_eq!(std::fs::read_to_string(at("notes.md")).unwrap(), "notes");
+
+        // A folder, a folder that is not there, a link to a file and a link to nothing.
+        assert!(export(&[&text("")], &chat).is_err());
+        assert!(export(&[&text("none/chat.md")], &chat).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::write(at(".env"), "KEY=1").unwrap();
+            std::os::unix::fs::symlink(at(".env"), at("link.md")).unwrap();
+            std::os::unix::fs::symlink(at("nothing"), at("loose.md")).unwrap();
+            assert!(export(&[&text("link.md")], &chat).is_err());
+            assert!(export(&[&text("loose.md")], &chat).is_err());
+            assert_eq!(std::fs::read_to_string(at(".env")).unwrap(), "KEY=1");
+            assert!(!at("nothing").exists());
+            assert_eq!(files(), 5);
+        }
+
+        // The export without a path replaces the earlier export of this chat and says so.
+        let (path, first) = export(&[], &chat).unwrap();
+        let (_, second) = export(&[], &chat).unwrap();
+        assert_ne!(first, second, "the second line tells of the replaced file");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(at(".env"), &path).unwrap();
+            assert!(export(&[], &chat).is_err());
+            assert_eq!(std::fs::read_to_string(at(".env")).unwrap(), "KEY=1");
+        }
+
+        // `~` is the home folder, not a file with this name.
+        assert!(export(&["~"], &chat).is_err());
+        assert!(!std::path::Path::new("~").exists());
+    }
+
+    #[tokio::test]
+    async fn a_refused_export_leaves_the_chat_at_work() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.messages.push(hermes_core::Message::user("Hello"));
+        let missing = home.path().join("none/chat.md");
+
+        assert!(
+            handle_slash_command(&mut app, "/export", &[missing.to_str().unwrap()])
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            handle_slash_command(&mut app, "/status", &[]).await,
+            Ok(CommandResult::Handled)
+        ));
+        assert_eq!(app.messages.len(), 1);
+    }
+
     fn temp_sessions_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("hermes-p2-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7818,11 +8251,31 @@ mod tests {
 
         let choices = model_choices(
             &app,
-            crate::model_catalog::configured(&app.config, &app.current_model),
+            crate::model_catalog::configured(&app.config, &app.current_model)
+                .into_iter()
+                .map(|id| crate::model_catalog::ModelOption {
+                    label: id.clone(),
+                    id,
+                })
+                .collect(),
         );
         assert!(choices.contains(&("* test-model".to_owned(), "test-model".to_owned())));
         assert!(choices.contains(&("● beta:two".to_owned(), "beta:two".to_owned())));
         assert!(choices.contains(&("● beta:three".to_owned(), "beta:three".to_owned())));
+        let custom_choices = model_choices(
+            &app,
+            vec![crate::model_catalog::ModelOption {
+                id: "custom:opencode-console:x".into(),
+                label: "[Бесплатно] x".into(),
+            }],
+        );
+        assert_eq!(
+            custom_choices,
+            vec![(
+                "● [Бесплатно] x".to_string(),
+                "custom:opencode-console:x".to_string()
+            )]
+        );
     }
 
     #[test]
@@ -8085,6 +8538,45 @@ mod tests {
             system_text(&requests[1]).contains("second prompt"),
             "the loaded chat kept the system prompt of the old chat"
         );
+    }
+
+    #[test]
+    fn a_chat_that_ends_with_declined_turns_loads_without_them() {
+        let declined = || {
+            let mut answer = hermes_core::Message::assistant("");
+            answer.finish_reason = Some("refusal".into());
+            answer
+        };
+        let user = hermes_core::Message::user;
+        let mut saved = test_app();
+        saved.session_id = "old".into();
+        saved.messages = vec![
+            user("one"),
+            declined(),
+            user("two"),
+            hermes_core::Message::assistant("answer"),
+            user("three"),
+            declined(),
+            user("four"),
+            declined(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.json");
+        write_session_file(&saved, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let SessionRead::Loaded(loaded) = read_session_file(dir.path(), "old").unwrap() else {
+            panic!("the chat must load");
+        };
+        let texts: Vec<_> = loaded
+            .messages
+            .iter()
+            .map(|m| m.content.as_deref().unwrap_or_default())
+            .collect();
+        // The model answered after the first refusal, so that part was accepted.
+        assert_eq!(texts, ["one", "", "two", "answer"]);
+        assert!(loaded.report().contains("(2)"), "{}", loaded.report());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// Write a session file as `/save` does, `age` seconds old.
@@ -8994,6 +9486,33 @@ mod tests {
             3,
             "the failed review does not loop"
         );
+    }
+
+    #[tokio::test]
+    async fn a_plan_with_a_chip_sends_the_picture_and_no_marker() {
+        let image = hermes_core::ImageAttachment {
+            path: "/images/bbbb.png".into(),
+            media_type: "image/png".into(),
+        };
+        let marker = crate::tui::images::register_attachment(&image);
+        let mut env = simple_env(vec![text("a question first")]);
+
+        plan_command(
+            &mut env.app,
+            &["add", marker.as_str(), "here"],
+            &env.cwd,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let request = env.provider.requests().remove(0);
+        let user = request
+            .iter()
+            .find(|m| m.role == hermes_core::MessageRole::User)
+            .unwrap();
+        assert_eq!(user.images.len(), 1);
+        assert!(!user.content.as_deref().unwrap().contains('\u{27E6}'));
     }
 
     #[tokio::test]
@@ -10260,6 +10779,34 @@ mod tests {
         assert_eq!(saved_goal(&env.app)["objective"], "keep going");
     }
 
+    #[tokio::test]
+    async fn the_goal_is_in_the_session_file_while_a_planning_turn_runs() {
+        let mut registry = hermes_agent::agent_loop::ToolRegistry::new();
+        registry.register(
+            "noop",
+            tool_schema("noop"),
+            Arc::new(|_| Ok("ok".to_owned())),
+        );
+        let mut env = plan_env(
+            tempfile::tempdir().unwrap(),
+            vec![PlanReply::Call("noop", "{}".to_owned()), PlanReply::Hang],
+            registry,
+            None,
+        );
+        env.app.goal_command("-- keep going");
+
+        // The turn is dropped in its second request, like in a killed process.
+        let killed = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            plan_command(&mut env.app, &["migrate"], &env.cwd, None),
+        )
+        .await;
+
+        assert!(killed.is_err(), "the second request must hang");
+        assert_eq!(env.provider.requests().len(), 2);
+        assert_eq!(saved_goal(&env.app)["objective"], "keep going");
+    }
+
     /// A planning turn that hangs until it gets `interrupt` after 50 ms.
     async fn interrupted_sync(interrupt: fn(&hermes_agent::InterruptController)) -> PlanEnv {
         let mut env = simple_env(vec![PlanReply::Hang]);
@@ -10703,5 +11250,13 @@ mod tests {
             sent_messages(&mut rx),
             ["The plan matches the repository; nothing changed."]
         );
+    }
+
+    #[tokio::test]
+    async fn the_shell_clipboard_command_reports_no_copy_that_did_not_happen() {
+        for action in ["copy", "paste"] {
+            let done = handle_cli_clipboard(Some(action.to_owned())).await;
+            assert!(done.is_err(), "{action}");
+        }
     }
 }

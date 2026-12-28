@@ -6,7 +6,7 @@
 
 [Nous Research](https://nousresearch.com) の [Hermes Agent](https://github.com/NousResearch/hermes-agent) を Rust で書き直したプロダクション版。
 
-`110,000行超の Rust` · `1,428 テスト` · `17 クレート` · `~16MB バイナリ`
+`110,000行超の Rust` · `3,600+ テスト` · `19 クレート` · `~16MB バイナリ`
 
 **[English](./README.md)** · **[中文](./README_ZH.md)** · **[日本語](./README_JA.md)** · **[한국어](./README_KO.md)**
 
@@ -119,12 +119,18 @@ cargo install --git https://github.com/Lumio-Research/hermes-agent-rs hermes-cli
 docker run --rm -it -v ~/.hermes:/root/.hermes ghcr.io/lumio-research/hermes-agent-rs
 ```
 
+## 既知のリスク
+
+1. **ラッパーコマンドに対する "Always Allow" は許可の範囲が広くなります。** ルールはコマンド行の先頭部分です。`bash -c '…'` は `bash`、`sudo -n …` は `sudo`、`env A=1 …` は `env`、`timeout 60 …` は `timeout 60` として保存されます。以後、そのフォルダーでは同じ先頭を持つコマンドが確認なしで実行されます。サブエージェントや cron ジョブも同じです。`approval.deny` の拒否ルールと組み込みの禁止は引き続き有効です。ボタンを押す前にカードの内容を確認してください。`approval.allow_permanent: false` でボタンを非表示にできます。
+2. **`admin_users` を設定しないと、ボットの利用を許可されたすべてのユーザーがボットを任意のフォルダーへ移動できます。** `/cd PATH` はすべてのチャットでボットの作業フォルダーを変更します。`/export NAME` の書き込み先は `<home>/exports` だけです。複数人で使う場合は `admin_users` を設定してください。
+3. **Python Hermes の `MEDIA:/path` 行は解釈されません。** その行はチャットにそのままテキストとして残ります。エージェントはファイルを `send_message`（`file` または `files`）で送信します。
+
 ## コントリビュート
 
 コントリビュート歓迎。提出前にテストを実行してください：
 
 ```bash
-cargo test --workspace        # 1,428 テスト
+cargo test --workspace        # テスト
 cargo clippy --workspace      # リント
 cargo fmt --all --check       # フォーマット
 ```
@@ -133,6 +139,6 @@ cargo fmt --all --check       # フォーマット
 
 ## ライセンス
 
-MIT — [LICENSE](LICENSE) を参照。
+Unlicense — [LICENSE](LICENSE) を参照。
 
 [Nous Research](https://nousresearch.com) の [Hermes Agent](https://github.com/NousResearch/hermes-agent) に基づく。

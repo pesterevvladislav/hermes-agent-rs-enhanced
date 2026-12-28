@@ -11,7 +11,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-pub const ANTHROPIC_OAUTH_BETAS: &str = "claude-code-20250219,oauth-2025-04-20";
+pub const ANTHROPIC_OAUTH_BETAS: &str = concat!(
+    "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,",
+    "context-management-2025-06-27,per-turn-control-2026-07-01,",
+    "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,",
+    "advisor-tool-2026-03-01,thinking-token-count-2026-05-13,",
+    "advanced-tool-use-2025-11-20,effort-2025-11-24,fallback-credit-2026-06-01,",
+    "dangerous-tool-use-2026-09-03,afk-mode-2026-01-31,extended-cache-ttl-2025-04-11"
+);
 pub const CODEX_URL: &str = "https://chatgpt.com/backend-api/codex";
 
 #[derive(Clone, Serialize, Deserialize)]

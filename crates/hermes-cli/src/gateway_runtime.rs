@@ -15,6 +15,7 @@ use hermes_agent::steer::SteerChannel;
 use hermes_agent::sub_agent_orchestrator::{
     ChildRegistry, FinishedChild, FinishedHandler, SubAgentOrchestrator,
 };
+use hermes_agent::urgent::{Report, UrgentGuard};
 use hermes_agent::{AgentCallbacks, AgentLoop, InterruptController};
 use hermes_config::GatewayConfig;
 use hermes_core::approval_chat::{current_approval_chat, ApprovalChat, APPROVAL_CHAT};
@@ -30,7 +31,7 @@ use hermes_gateway::gateway::{
 use hermes_gateway::stream::TurnReporter;
 use hermes_gateway::turn_control::TurnControl;
 use hermes_gateway::{DmManager, Gateway, SessionManager};
-use hermes_intelligence::display::{cut_chars, tool_row};
+use hermes_intelligence::display::{cut_chars, masked_tool_row};
 use hermes_skills::{FileSkillStore, SkillManager};
 use hermes_tools::tools::clarify::{clarify_reply, register_clarify, ClarifyBackend, Question};
 use hermes_tools::ToolRegistry;
@@ -521,29 +522,105 @@ impl ClarifyBackend for ChatClarify {
 /// Longest task in the message that tells the chat about a finished child, in characters.
 const FINISHED_TASK_CHARS: usize = 200;
 
+/// First line of that message.
+const FINISHED_HEAD: &str = "[Background sub-agent finished]";
+
 /// The sub-agent registries of the chat sessions, by session key. A background child outlives
 /// the turn that started it, and a later turn of the chat lists it and reads it: so a
-/// registry belongs to the session, not to the agent of one turn.
-#[derive(Default)]
+/// registry belongs to the session, not to the agent of one turn. The watch of the window
+/// (`UrgentGuard`) belongs to the session for the same reason: each turn builds a new agent,
+/// and a guard of the agent would stop the chat again in each turn.
 pub struct SessionChildren {
     registries: Mutex<HashMap<String, Arc<ChildRegistry>>>,
+    /// The watch of each chat with the start time of the session it watches: `/new` and an
+    /// idle reset start another session, which gets a new watch.
+    guards: Mutex<HashMap<String, (DateTime<Utc>, Arc<UrgentGuard>)>>,
+    /// The steps of the watch, as in `limits` of the config; `0` turns a step off.
+    stop_at: u32,
+    warn_at: u32,
+}
+
+impl Default for SessionChildren {
+    fn default() -> Self {
+        Self::with_limits(
+            hermes_agent::urgent::DEFAULT_STOP_AT,
+            hermes_agent::urgent::DEFAULT_WARN_AT,
+        )
+    }
 }
 
 impl SessionChildren {
-    /// What the agent of a turn of the session `key` needs: the registry of the session, and
-    /// `on_finished` for the children that end.
+    fn with_limits(stop_at: u32, warn_at: u32) -> Self {
+        Self {
+            registries: Mutex::default(),
+            guards: Mutex::default(),
+            stop_at,
+            warn_at,
+        }
+    }
+
+    /// `turn_in` for a session whose start time does not matter to the test.
+    #[cfg(test)]
     fn turn(&self, key: &str, on_finished: FinishedHandler) -> TurnChildren {
-        let registry = self
-            .registries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key.to_string())
-            .or_default()
-            .clone();
+        self.turn_in(key, DateTime::default(), on_finished)
+    }
+
+    /// What the agent of a turn of the session `key` needs: the registry and the watch of the
+    /// session, and `on_finished` for the children that end. `started` is the time when the
+    /// session began: another time means a new conversation and a new watch.
+    fn turn_in(
+        &self,
+        key: &str,
+        started: DateTime<Utc>,
+        on_finished: FinishedHandler,
+    ) -> TurnChildren {
+        let mut registries = self.registries.lock().unwrap_or_else(|e| e.into_inner());
+        // A turn holds its registry. One that no turn holds and that has no child says nothing.
+        registries.retain(|_, r| Arc::strong_count(r) > 1 || !r.is_idle());
+        let registry = registries.entry(key.to_string()).or_default().clone();
+        let guard = {
+            let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Utc::now().timestamp();
+            // A watch that no turn holds, that has not stopped the chat, sees no window and
+            // holds no recorded write says nothing.
+            guards.retain(|_, (_, g)| {
+                Arc::strong_count(g) > 1
+                    || g.is_stopped()
+                    || g.current(now).is_some()
+                    || !g.changed_files().is_empty()
+            });
+            let entry = guards.entry(key.to_string()).or_insert_with(|| {
+                (
+                    started,
+                    Arc::new(UrgentGuard::new(self.stop_at, self.warn_at)),
+                )
+            });
+            if entry.0 != started {
+                // The old guard may hold a report that nobody has shown (the turn was
+                // interrupted, then a new conversation began): the new guard gets it. The
+                // end of a window is no news for a new conversation.
+                let fresh = Arc::new(UrgentGuard::new(self.stop_at, self.warn_at));
+                if let Some(report @ (Report::Finished(_) | Report::Unfinished(_))) =
+                    entry.1.take_report()
+                {
+                    fresh.leave_report(report);
+                }
+                *entry = (started, fresh);
+            }
+            entry.1.clone()
+        };
         TurnChildren {
             registry,
+            guard,
             on_finished,
         }
+    }
+
+    /// Whether the window stopped the chat `key` and the stop still holds.
+    fn urgent_stopped(&self, key: &str) -> bool {
+        let guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now().timestamp();
+        guards.get(key).is_some_and(|(_, guard)| guard.holds(now))
     }
 
     /// How many children of all sessions run now.
@@ -565,10 +642,29 @@ impl SessionChildren {
     }
 }
 
+/// The CLI commands of the chats (the goals) are run by `gateway_slash`, and `/stop` of a chat
+/// stops the children of its session too. Gives the registries of those children.
+fn wire_chat_commands(gateway: &Arc<Gateway>, config: &Arc<GatewayConfig>) -> Arc<SessionChildren> {
+    let children = Arc::new(SessionChildren::with_limits(
+        config.limits.stop_at,
+        config.limits.warn_at,
+    ));
+    let stopping = children.clone();
+    let watching = children.clone();
+    crate::gateway_slash::install(
+        gateway,
+        config,
+        Arc::new(move |key| stopping.stop(key)),
+        Arc::new(move |key| watching.urgent_stopped(key)),
+    );
+    children
+}
+
 /// What a chat turn gives its agent so that background children outlive the turn.
 #[derive(Clone)]
 pub struct TurnChildren {
     registry: Arc<ChildRegistry>,
+    guard: Arc<UrgentGuard>,
     on_finished: FinishedHandler,
 }
 
@@ -582,7 +678,7 @@ pub struct TurnLinks {
 
 /// The text of the message that puts the result of a finished child into the chat of its
 /// session. The agent reads it as a message of the user and answers in the chat.
-fn finished_message(child: &FinishedChild) -> String {
+pub(crate) fn finished_message(child: &FinishedChild) -> String {
     let task: String = child
         .task
         .replace('\n', " ")
@@ -590,9 +686,24 @@ fn finished_message(child: &FinishedChild) -> String {
         .take(FINISHED_TASK_CHARS)
         .collect();
     format!(
-        "[Background sub-agent finished]\nid: {}\ntask: {}\nresult:\n{}",
+        "{FINISHED_HEAD}\nid: {}\ntask: {}\nresult:\n{}",
         child.id, task, child.result
     )
+}
+
+/// The tasks in a text made of [`finished_message`]s. Empty for any other text.
+pub(crate) fn finished_tasks(text: &str) -> Vec<&str> {
+    let mut tasks = Vec::new();
+    if text.starts_with(FINISHED_HEAD) {
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if line == FINISHED_HEAD {
+                // The task stands after the id.
+                tasks.extend(lines.nth(1).and_then(|line| line.strip_prefix("task: ")));
+            }
+        }
+    }
+    tasks
 }
 
 /// The handler that puts the result of a finished child into the chat that it was started
@@ -616,6 +727,7 @@ fn finished_handler(
             text: finished_message(&child),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         if !gateway.deliver_internal(message) {
             tracing::debug!(id = %child.id, "the bot stops: the result of a child was not delivered");
@@ -634,7 +746,7 @@ fn chat_row(
     is_error: bool,
     elapsed: Option<Duration>,
 ) -> String {
-    let mut row = tool_row(name, args, result, is_error);
+    let mut row = masked_tool_row(name, args, result, is_error);
     row.detail = cut_chars(&row.detail, ROW_DETAIL_MAX_CHARS);
     row.plain(elapsed)
 }
@@ -721,12 +833,14 @@ pub async fn run_turn(
     links: TurnLinks,
 ) -> Result<String, AgentError> {
     let model = config.model.clone().unwrap_or_else(|| "gpt-4o".to_string());
-    let session_id = Uuid::new_v4().to_string();
+    let chat = hermes_core::approval_chat::current_approval_chat();
+    let session_id = provider_session_id(links.gateway.as_deref(), chat.as_ref()).await;
     let registry = chat_registry(config, links.gateway).await;
     let tools = Arc::new(bridge_session_tools(&registry, config, &model, &session_id));
-    let chat = hermes_core::approval_chat::current_approval_chat();
+    let mut turn_config = chat_agent_config(config, &model);
+    turn_config.session_id = Some(session_id.clone());
     let (agent, interrupt) = turn_agent(
-        chat_agent_config(config, &model),
+        turn_config,
         tools,
         build_session_provider(config, &model, &session_id),
         &control,
@@ -739,7 +853,7 @@ pub async fn run_turn(
     }
     // `/rollback files` of the chat puts back what this turn changes.
     if config.terminal.backend == hermes_config::TerminalBackendType::Local {
-        if let (Some(chat), Some(home)) = (chat, &config.home_dir) {
+        if let (Some(chat), Some(home)) = (chat.as_ref(), &config.home_dir) {
             agent.checkpoint_turn(hermes_core::checkpoints::Checkpoints::new(
                 home.as_ref(),
                 &chat.session_key,
@@ -747,7 +861,115 @@ pub async fn run_turn(
             ));
         }
     }
+    // The text of a sender who counts as the owner may cost a ban; any other turn never does.
+    agent.set_owner_typed(control.owner_typed());
+    let mut messages = messages;
+    attach_turn_photos(&mut messages, &model, &control, chat.as_ref());
     run_agent(agent, interrupt, messages, on_text, control).await
+}
+
+/// `attach_saved_photos` for a turn, and the changed user message goes to the history of the
+/// chat: with the picture and the short text it replaces the saved note, so every later
+/// request sends the same first message, also after a restart of the gateway.
+fn attach_turn_photos(
+    messages: &mut [Message],
+    model: &str,
+    control: &TurnControl,
+    chat: Option<&hermes_core::approval_chat::ApprovalChat>,
+) {
+    let changed = attach_saved_photos(messages, model, chat);
+    let Some(message) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.role == MessageRole::User)
+        .filter(|m| changed || !m.images.is_empty())
+    else {
+        return;
+    };
+    // The send time is part of the message that the history keeps: later requests then read the
+    // same text as this one. The agent keeps a stamp that is already there.
+    hermes_agent::agent_loop::stamp_turn_message(std::slice::from_mut(message));
+    control.keep_user_message(message.clone());
+}
+
+/// Turn the note of a photo that the chat adapter saved into a native picture, when the model
+/// can see. Only a file that the adapter itself registered for this chat counts: a message that
+/// merely writes the note attaches nothing, and neither does a path of another chat. The note
+/// then makes room for a plain line. A model that cannot see keeps the note, but with the
+/// stored copy in place of the saved file when the `vision_analyze` tool exists; without the
+/// tool the text stays as it is. True when the message changed.
+fn attach_saved_photos(
+    messages: &mut [Message],
+    model: &str,
+    chat: Option<&hermes_core::approval_chat::ApprovalChat>,
+) -> bool {
+    const MARK: &str = "Examine it with the vision_analyze tool using image_url: ";
+    let Some(chat) = chat else {
+        return false;
+    };
+    let sees = hermes_agent::images::model_sees_images(model);
+    if !sees && !crate::tui::images::vision_tool_available() {
+        return false;
+    }
+    let Some(message) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.role == MessageRole::User)
+    else {
+        return false;
+    };
+    let Some(text) = message.content.clone() else {
+        return false;
+    };
+    let mut kept = String::new();
+    let mut rest = text.as_str();
+    let mut changed = false;
+    while let Some(at) = rest.find(MARK) {
+        let after = &rest[at + MARK.len()..];
+        let Some(end) = after.find(']') else { break };
+        let path = std::path::Path::new(&after[..end]);
+        let attached =
+            hermes_gateway::media::is_registered_photo(&chat.platform, &chat.chat_id, path)
+                .then(|| {
+                    hermes_agent::images::attach_file(&hermes_config::hermes_home(), path).ok()
+                })
+                .flatten();
+        match attached {
+            Some(image) if sees => {
+                // Drop the whole note up to the saved-at clause and keep a short line.
+                kept.push_str(&rest[..at]);
+                kept.push_str("The picture is attached.");
+                message.images.push(image);
+                changed = true;
+            }
+            Some(image) => {
+                // A model that cannot see reads the stored copy through the tool.
+                kept.push_str(&rest[..at + MARK.len()]);
+                kept.push_str(&image.path);
+                changed = true;
+            }
+            None => kept.push_str(&rest[..at + MARK.len() + end]),
+        }
+        rest = &after[end..];
+    }
+    kept.push_str(rest);
+    if changed {
+        message.content = Some(kept);
+    }
+    changed
+}
+
+/// The id that the provider gets for this turn: the one of the conversation of the chat, so
+/// that its turns share the prompt cache; a new one for a turn without a chat.
+async fn provider_session_id(
+    gateway: Option<&Gateway>,
+    chat: Option<&hermes_core::approval_chat::ApprovalChat>,
+) -> String {
+    let known = match (gateway, chat) {
+        (Some(gateway), Some(chat)) => gateway.conversation_id(&chat.session_key).await,
+        _ => None,
+    };
+    known.unwrap_or_else(|| Uuid::new_v4().to_string())
 }
 
 /// The agent config of a turn in the chat of this task: it knows the topic of its session.
@@ -781,6 +1003,10 @@ fn turn_agent(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(hermes_config::hermes_home);
     let mut agent = AgentLoop::with_interrupt(config, tools, provider, interrupt.clone());
+    // Before the orchestrator: it copies the watch of its parent.
+    if let Some(children) = &children {
+        agent.set_urgent(children.guard.clone());
+    }
     agent.adopt_steer_channel(SteerChannel::from_arc(control.steer_buffer()));
     if let Some(reporter) = reporter {
         agent = agent.with_callbacks(turn_callbacks(reporter, show_reasoning));
@@ -820,20 +1046,39 @@ async fn run_agent(
         .rev()
         .find(|m| m.role == MessageRole::User)
         .and_then(|m| m.content.clone());
-    let run = agent.run_stream(messages, None, on_chunk);
-    tokio::pin!(run);
-    let outcome = tokio::select! {
-        biased;
-        _ = control.cancel.cancelled() => {
-            interrupt.interrupt(None);
-            run.await
+    // The pinned future borrows the agent: it ends with this block.
+    let outcome = {
+        let run = agent.run_stream(messages, None, on_chunk);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = control.cancel.cancelled() => {
+                interrupt.interrupt(None);
+                run.await
+            }
+            outcome = &mut run => outcome,
         }
-        outcome = &mut run => outcome,
     };
+    // The stop of the window or its end: the chat reads the path of the plan file. An
+    // interrupted turn shows only the interrupt notice, so it leaves the report in the guard
+    // for the next turn.
+    let interrupted = match &outcome {
+        Ok(result) => result.interrupted,
+        Err(error) => matches!(error, AgentError::Interrupted { .. }),
+    };
+    let raw_report = if interrupted {
+        None
+    } else {
+        agent.take_urgent_report()
+    };
+    let pauses = raw_report
+        .as_ref()
+        .is_some_and(crate::urgent_ui::pauses_goal);
+    let report = raw_report.map(|report| crate::urgent_ui::report_text(&report));
     if let Ok(result) = &outcome {
         control.keep_messages(added_after(&result.messages, asked.as_deref()).to_vec());
     }
-    match outcome {
+    let reply = match outcome {
         Ok(result) if result.interrupted => {
             control.mark_interrupted();
             Ok(last_assistant_text(this_turn(&result.messages)))
@@ -843,7 +1088,21 @@ async fn run_agent(
             control.mark_interrupted();
             Ok(String::new())
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            if matches!(error, AgentError::Refused { .. }) {
+                control.mark_declined();
+            }
+            Err(error)
+        }
+    };
+    match (reply, report) {
+        (Ok(text), Some(report)) if text.is_empty() => Ok(report),
+        (Ok(text), Some(report)) => Ok(format!("{text}\n\n{report}")),
+        // A turn that failed after the stop (the model answers 429) still gives the path.
+        (Err(error), Some(report)) if pauses && !matches!(error, AgentError::Refused { .. }) => {
+            Ok(format!("{error}\n\n{report}"))
+        }
+        (reply, _) => reply,
     }
 }
 
@@ -911,7 +1170,8 @@ pub async fn turn_registry(config: &GatewayConfig) -> Arc<ToolRegistry> {
     let registry = Arc::new(ToolRegistry::new());
     registry.disable(&config.tools_config.disabled);
     let backend: Arc<dyn hermes_core::TerminalBackend> = Arc::new(LocalBackend::default());
-    let skills = Arc::new(FileSkillStore::new(FileSkillStore::default_dir()));
+    let skills_dir = FileSkillStore::dir_in(config.home_dir.as_deref());
+    let skills = Arc::new(FileSkillStore::new(skills_dir));
     let skill_provider: Arc<dyn hermes_core::SkillProvider> = Arc::new(SkillManager::new(skills));
     hermes_tools::register_builtin_tools(&registry, backend, skill_provider);
     hermes_cron::register_cronjob_tool(&registry, &crate::app::config_home(config));
@@ -1037,12 +1297,8 @@ pub async fn start_messaging(config: Arc<GatewayConfig>) -> Result<Messaging, Ag
     // Taken before a platform connects: a turn of this run is never taken for a cut one.
     let cut = sessions.take_cut_turns().await;
     let gateway = gateway_over(&config, sessions);
-    // The children of the chat sessions: `/stop` of a chat stops its children too, and the CLI
-    // commands of the chats (the goals) are run by `gateway_slash`.
-    let children = Arc::new(SessionChildren::default());
-    let stopping = children.clone();
+    let children = wire_chat_commands(&gateway, &config);
     let all_children = children.clone();
-    crate::gateway_slash::install(&gateway, &config, Arc::new(move |key| stopping.stop(key)));
     let cfg = config.clone();
     // Weak: the gateway holds its handlers.
     let sent_through = Arc::downgrade(&gateway);
@@ -1076,8 +1332,9 @@ pub async fn start_messaging(config: Arc<GatewayConfig>) -> Result<Messaging, Ag
         let gateway = sent_through.upgrade();
         // The children of this chat session; a result goes back into this chat.
         let session_children = gateway.as_ref().map(|gateway| {
-            children.turn(
+            children.turn_in(
                 &ctx.session_key,
+                ctx.session_started,
                 finished_handler(
                     gateway,
                     ctx.platform.clone(),
@@ -1207,6 +1464,7 @@ mod tests {
             text: "hi".into(),
             message_id: None,
             is_dm: false,
+            reply_to_message_id: None,
         }
     }
 
@@ -1900,6 +2158,7 @@ mod tests {
             text: "hi".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         let routing = gateway.clone();
         tokio::spawn(async move { routing.route_message(&message).await });
@@ -2301,6 +2560,7 @@ mod approval_tests {
                     text: "sqlite".into(),
                     message_id: None,
                     is_dm: true,
+                    reply_to_message_id: None,
                 })
                 .await
                 .unwrap();
@@ -2343,6 +2603,7 @@ mod approval_tests {
                         text: text.into(),
                         message_id: None,
                         is_dm: true,
+                        reply_to_message_id: None,
                     })
                     .await
                     .unwrap();
@@ -2432,6 +2693,7 @@ mod approval_tests {
                 text: "/yolo".into(),
                 message_id: None,
                 is_dm: true,
+                reply_to_message_id: None,
             })
             .await
             .unwrap();
@@ -3315,6 +3577,10 @@ mod children_tests {
             _extra_body: Option<&serde_json::Value>,
         ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
             let message = self.answer(messages);
+            if message.content.as_deref() == Some(FAIL) {
+                let error = AgentError::Config("the model is not reachable".to_string());
+                return stream::iter(vec![Err(error)]).boxed();
+            }
             let chunk = |content, tool_calls, finish: Option<&str>| StreamChunk {
                 delta: Some(StreamDelta {
                     content,
@@ -3351,6 +3617,207 @@ mod children_tests {
 
     fn say(text: &str) -> Message {
         Message::assistant(text)
+    }
+
+    /// The answer of a `HistoryModel` that makes the request of the turn fail.
+    const FAIL: &str = "fail the request";
+    fn photo_note(path: &std::path::Path) -> String {
+        format!(
+            "[The user sent a photo. It is saved at: {p}. Examine it with the vision_analyze tool \
+             using image_url: {p}]",
+            p = path.display()
+        )
+    }
+
+    #[test]
+    fn a_registered_photo_becomes_a_native_picture_and_a_forged_note_does_not() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("HERMES_HOME");
+        std::env::set_var("HERMES_HOME", home.path());
+        let png = home.path().join("saved.png");
+        std::fs::write(
+            &png,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0],
+        )
+        .unwrap();
+        let forged = home.path().join("forged.png");
+        std::fs::write(&forged, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1]).unwrap();
+        hermes_gateway::media::register_photo("telegram", "100", &png);
+        let chat = test_chat("100");
+
+        let mut real = vec![Message::user(photo_note(&png))];
+        attach_saved_photos(&mut real, "claude-sonnet-4-5", Some(&chat));
+        assert_eq!(real[0].images.len(), 1);
+        assert!(!real[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("vision_analyze"));
+
+        let mut fake = vec![Message::user(photo_note(&forged))];
+        attach_saved_photos(&mut fake, "claude-sonnet-4-5", Some(&chat));
+        assert!(fake[0].images.is_empty());
+        assert!(fake[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("vision_analyze"));
+
+        // The path of another chat attaches nothing.
+        let other = test_chat("200");
+        let mut stolen = vec![Message::user(photo_note(&png))];
+        assert!(!attach_saved_photos(
+            &mut stolen,
+            "claude-sonnet-4-5",
+            Some(&other)
+        ));
+        assert!(stolen[0].images.is_empty());
+
+        let mut blind = vec![Message::user(photo_note(&png))];
+        attach_saved_photos(&mut blind, "gpt-3.5-turbo", Some(&chat));
+        assert!(blind[0].images.is_empty());
+
+        match old {
+            Some(value) => std::env::set_var("HERMES_HOME", value),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
+    }
+
+    fn test_chat(chat_id: &str) -> hermes_core::approval_chat::ApprovalChat {
+        hermes_core::approval_chat::ApprovalChat {
+            platform: "telegram".into(),
+            chat_id: chat_id.into(),
+            session_key: format!("telegram:{chat_id}"),
+        }
+    }
+
+    #[test]
+    fn a_blind_model_reads_the_stored_copy_through_the_tool_or_keeps_the_text() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("HERMES_HOME");
+        let old_key = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("HERMES_HOME", home.path());
+        let png = home.path().join("saved.png");
+        std::fs::write(&png, tiny_png_bytes()).unwrap();
+        hermes_gateway::media::register_photo("telegram", "100", &png);
+        let chat = test_chat("100");
+
+        std::env::set_var("OPENAI_API_KEY", "test-key");
+        let mut with_tool = vec![Message::user(photo_note(&png))];
+        assert!(attach_saved_photos(
+            &mut with_tool,
+            "gpt-3.5-turbo",
+            Some(&chat)
+        ));
+        let text = with_tool[0].content.clone().unwrap();
+        assert!(with_tool[0].images.is_empty());
+        assert!(
+            text.contains(&home.path().join("images").display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("vision_analyze"));
+
+        std::env::remove_var("OPENAI_API_KEY");
+        let mut without = vec![Message::user(photo_note(&png))];
+        assert!(!attach_saved_photos(
+            &mut without,
+            "gpt-3.5-turbo",
+            Some(&chat)
+        ));
+        assert_eq!(
+            without[0].content.as_deref(),
+            Some(photo_note(&png).as_str())
+        );
+
+        match old_key {
+            Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+        match old {
+            Some(value) => std::env::set_var("HERMES_HOME", value),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
+    }
+
+    /// A real tiny PNG, so that the content check of the stored copy accepts it.
+    fn tiny_png_bytes() -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([9, 9, 9])))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn a_saved_photo_stays_a_picture_in_every_later_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("HERMES_HOME");
+        std::env::set_var("HERMES_HOME", home.path());
+        let png = home.path().join("saved.png");
+        std::fs::write(&png, tiny_png_bytes()).unwrap();
+        hermes_gateway::media::register_photo("telegram", "100", &png);
+        let chat = test_chat("100");
+
+        let model = HistoryModel::new(Duration::ZERO, |_| say("seen"));
+        // Turn 1: the runner turns the note into a picture and hands the message to the history.
+        let control = TurnControl::default();
+        let mut first = vec![Message::user(photo_note(&png))];
+        attach_turn_photos(&mut first, "claude-sonnet-4-5", &control, Some(&chat));
+        let (tools, _) = chat_tools();
+        let (agent, interrupt) = agent_over(&model, tools, &control, &home, None);
+        runtime
+            .block_on(ends(run_agent(
+                agent,
+                interrupt,
+                first,
+                None,
+                control.clone(),
+            )))
+            .unwrap();
+        let kept = control
+            .take_user_message()
+            .expect("the changed message is kept");
+        assert_eq!(kept.images.len(), 1);
+        // Turn 2: the history of the chat holds the kept message. Nothing is looked up in the
+        // registry of photos for it, so a restart of the gateway changes nothing.
+        let history = vec![kept, say("seen"), Message::user("and now?")];
+        let control = TurnControl::default();
+        let mut second = history.clone();
+        attach_turn_photos(&mut second, "claude-sonnet-4-5", &control, Some(&chat));
+        let (tools, _) = chat_tools();
+        let (agent, interrupt) = agent_over(&model, tools, &control, &home, None);
+        runtime
+            .block_on(ends(run_agent(agent, interrupt, second, None, control)))
+            .unwrap();
+
+        let requests = model.requests.lock().unwrap();
+        let first_user = |request: &Vec<Message>| {
+            request
+                .iter()
+                .find(|m| m.role == MessageRole::User)
+                .unwrap()
+                .clone()
+        };
+        let bytes = |request: &Vec<Message>| serde_json::to_vec(&first_user(request)).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(bytes(&requests[0]), bytes(&requests[1]));
+        assert_eq!(first_user(&requests[1]).images.len(), 1);
+        assert!(!first_user(&requests[1])
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("vision_analyze"));
+        match old {
+            Some(value) => std::env::set_var("HERMES_HOME", value),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
     }
 
     fn call(id: &str, name: &str, arguments: &str) -> Message {
@@ -3536,6 +4003,205 @@ mod children_tests {
         assert!(!answer.contains("started"), "{answer}");
     }
 
+    /// The model answers with an error after the stop: the chat still gets the path of the plan
+    /// file, and a turn without a stop keeps its error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_turn_still_gives_the_path() {
+        let sessions = SessionChildren::default();
+        let folder = tempfile::tempdir().unwrap();
+        let plan = folder.path().join("plan.md");
+        let model = HistoryModel::new(Duration::ZERO, |_| say(FAIL));
+
+        let stopped = sessions.turn("chat-a", noop_handler());
+        stopped
+            .guard
+            .enter(plan.clone(), Utc::now().timestamp() + 3600);
+        let reply = run_failed_turn(&model, Some(stopped))
+            .await
+            .expect("a stopped chat gets the path instead of the error");
+        assert!(reply.contains("not reachable"), "{reply}");
+        assert_eq!(
+            reply.matches(plan.display().to_string().as_str()).count(),
+            1,
+            "{reply}"
+        );
+
+        let plain = sessions.turn("chat-b", noop_handler());
+        let error = run_failed_turn(&model, Some(plain))
+            .await
+            .expect_err("a turn without a stop keeps its error");
+        assert!(error.to_string().contains("not reachable"), "{error}");
+    }
+
+    /// The raw result of one turn of `model`.
+    async fn run_failed_turn(
+        model: &Arc<HistoryModel>,
+        children: Option<TurnChildren>,
+    ) -> Result<String, AgentError> {
+        let home = tempfile::tempdir().unwrap();
+        let control = TurnControl::default();
+        let (tools, _) = chat_tools();
+        let (agent, interrupt) = agent_over(model, tools, &control, &home, children);
+        ends(run_agent(
+            agent,
+            interrupt,
+            vec![Message::user("hello")],
+            Some(Arc::new(|_| {})),
+            control,
+        ))
+        .await
+    }
+
+    /// A new conversation of the chat gets a new watch, but a report that the old watch
+    /// still held (the turn was cut, then `/new`) is not lost.
+    #[test]
+    fn a_new_conversation_keeps_the_untold_report() {
+        let sessions = SessionChildren::default();
+        let first = sessions.turn_in("chat-a", DateTime::default(), noop_handler());
+        let plan = std::path::PathBuf::from("/work/plan.md");
+        first
+            .guard
+            .enter(plan.clone(), Utc::now().timestamp() + 3600);
+        first.guard.end_turn();
+
+        let second = sessions.turn_in("chat-a", Utc::now(), noop_handler());
+        assert!(!Arc::ptr_eq(&first.guard, &second.guard));
+        assert_eq!(second.guard.take_report(), Some(Report::Unfinished(plan)));
+        assert!(!second.guard.is_stopped());
+    }
+
+    /// A chat stops once per window: the watch of the window belongs to the chat, not to the
+    /// agent of one turn, and the answer ends with the path of the plan file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_stops_once_per_window_and_gets_the_path() {
+        let sessions = SessionChildren::default();
+        let first = sessions.turn("chat-a", noop_handler());
+        let second = sessions.turn("chat-a", noop_handler());
+        assert!(Arc::ptr_eq(&first.guard, &second.guard));
+        let other = sessions.turn("chat-b", noop_handler());
+        assert!(!Arc::ptr_eq(&first.guard, &other.guard));
+        assert!(!sessions.urgent_stopped("chat-a"));
+
+        let folder = tempfile::tempdir().unwrap();
+        let plan = folder.path().join("plan.md");
+        first
+            .guard
+            .enter(plan.clone(), Utc::now().timestamp() + 3600);
+        assert!(sessions.urgent_stopped("chat-a"));
+        assert!(!sessions.urgent_stopped("chat-b"));
+
+        let model = HistoryModel::new(Duration::ZERO, |_| say("ok"));
+        let path = plan.display().to_string();
+        let reply = run_chat_turn(&model, "hello", Some(first)).await;
+        assert!(reply.starts_with("ok\n\n"), "{reply}");
+        assert_eq!(reply.matches(path.as_str()).count(), 1, "{reply}");
+        // The report comes once: the next read of the same guard has nothing pending.
+        assert!(second.guard.take_report().is_none());
+
+        let reply = run_chat_turn(&model, "hello", Some(other)).await;
+        assert_eq!(reply, "ok");
+    }
+
+    /// With less than 5 % left the loop stops the chat itself, and two turns of the window
+    /// bring one report with the path, not one report per turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_with_less_than_five_percent_left_reports_once() {
+        let sessions = SessionChildren::default();
+        let first = sessions.turn("chat-a", noop_handler());
+        let second = sessions.turn("chat-a", noop_handler());
+        let now = Utc::now().timestamp();
+        first.guard.observe(
+            hermes_core::SubscriptionWindow {
+                left_percent: 4.0,
+                reset_at: now + 3600,
+            },
+            now,
+        );
+        let model = HistoryModel::new(Duration::ZERO, |_| say("ok"));
+        let one = run_chat_turn(&model, "hello", Some(first)).await;
+        let two = run_chat_turn(&model, "hello again", Some(second)).await;
+        let marker = ".md";
+        let reports = one.matches(marker).count() + two.matches(marker).count();
+        assert_eq!(reports, 1, "one report in two turns: {one:?} then {two:?}");
+    }
+
+    /// A new conversation of a chat (`/new`, an idle reset) gets a new watch with the same
+    /// limits; a watch that holds a recorded write or a stop is not dropped meanwhile.
+    #[test]
+    fn a_new_conversation_gets_its_own_watch() {
+        let sessions = SessionChildren::default();
+        let started = Utc::now();
+        let old = sessions.turn_in("chat-a", started, noop_handler());
+        let same = sessions.turn_in("chat-a", started, noop_handler());
+        assert!(Arc::ptr_eq(&old.guard, &same.guard));
+        old.guard.enter(
+            std::path::PathBuf::from("/work/plan.md"),
+            Utc::now().timestamp() + 3600,
+        );
+        assert!(sessions.urgent_stopped("chat-a"));
+
+        let later = started + chrono::Duration::seconds(5);
+        let fresh = sessions.turn_in("chat-a", later, noop_handler());
+        assert!(!Arc::ptr_eq(&old.guard, &fresh.guard));
+        assert!(
+            !fresh.guard.is_stopped(),
+            "the new conversation is not stopped"
+        );
+        assert!(!sessions.urgent_stopped("chat-a"));
+
+        // No turn holds this watch, but it has a recorded write: it stays.
+        let writer = sessions.turn_in("chat-b", started, noop_handler());
+        writer.guard.note_write_in(
+            std::path::PathBuf::from("/work/app/notes.txt"),
+            std::path::Path::new("/work/app"),
+        );
+        let weak = Arc::downgrade(&writer.guard);
+        drop(writer);
+        drop(sessions.turn_in("chat-c", started, noop_handler()));
+        assert!(weak.upgrade().is_some(), "a watch with a write is kept");
+    }
+
+    /// An interrupted turn shows only the interrupt notice. The report of the stop stays in
+    /// the watch for the next turn, which shows the path once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_turn_leaves_the_report_to_the_next_one() {
+        let sessions = SessionChildren::default();
+        let folder = tempfile::tempdir().unwrap();
+        let plan = folder.path().join("plan.md");
+        let path = plan.display().to_string();
+        let model = HistoryModel::new(Duration::ZERO, |_| say("ok"));
+        let first = sessions.turn("chat-a", noop_handler());
+        first
+            .guard
+            .enter(plan.clone(), Utc::now().timestamp() + 3600);
+        first.guard.end_turn();
+
+        let home = tempfile::tempdir().unwrap();
+        let control = TurnControl::default();
+        // The turn is interrupted before its first request.
+        control.cancel.cancel();
+        let (tools, _) = chat_tools();
+        let (agent, interrupt) = agent_over(&model, tools, &control, &home, Some(first));
+        let reply = ends(run_agent(
+            agent,
+            interrupt,
+            vec![Message::user("hello")],
+            Some(Arc::new(|_| {})),
+            control.clone(),
+        ))
+        .await
+        .expect("an interrupted turn is no error");
+        assert!(control.was_interrupted(), "the turn was interrupted");
+        assert!(
+            !reply.contains(&path),
+            "no path in the interrupt notice: {reply:?}"
+        );
+
+        let next = sessions.turn("chat-a", noop_handler());
+        let reply = run_chat_turn(&model, "hello", Some(next)).await;
+        assert_eq!(reply.matches(path.as_str()).count(), 1, "{reply:?}");
+    }
+
     /// Turn one starts a background child; turn two of the same chat lists it. Another chat
     /// does not see it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3623,6 +4289,25 @@ mod children_tests {
         assert_eq!(parsed["result"], "готово", "{parsed}");
     }
 
+    /// Each chat topic is a session of its own: one without a child keeps no record. A turn
+    /// that still runs keeps its registry, so `/stop` reaches a child that it starts later.
+    #[test]
+    fn a_chat_without_a_child_keeps_no_record_of_it() {
+        let sessions = SessionChildren::default();
+        let records = |sessions: &SessionChildren| sessions.registries.lock().unwrap().len();
+
+        drop(sessions.turn("chat-a", noop_handler()));
+        let running = sessions.turn("chat-b", noop_handler());
+        assert_eq!(
+            records(&sessions),
+            1,
+            "the ended turn of chat-a left nothing"
+        );
+        drop(sessions.turn("chat-c", noop_handler()));
+        assert_eq!(records(&sessions), 2, "chat-b has a turn");
+        drop(running);
+    }
+
     /// `/stop` of a chat stops the children of its session and of no other. The child is
     /// known from the call that started it: the stop needs no wait for its task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3662,11 +4347,10 @@ mod children_tests {
                 ..Default::default()
             },
         );
+        let config = Arc::new(config);
         let gateway = build_gateway(&config);
         gateway.register_adapter("telegram", Arc::new(Silent)).await;
-        let sessions = Arc::new(SessionChildren::default());
-        let stopping = sessions.clone();
-        gateway.set_session_stop_hook(Arc::new(move |key| stopping.stop(key)));
+        let sessions = wire_chat_commands(&gateway, &config);
         // Every run of the agent of the gateway: the last text and the session key.
         let (tx, mut turns) = mpsc::unbounded_channel();
         let handler: StreamingMessageHandlerWithContext = Arc::new(move |messages, ctx, _| {
@@ -3682,6 +4366,7 @@ mod children_tests {
             text: text.into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
 
         // The first message gives the key of the session of the chat.
@@ -3724,6 +4409,24 @@ mod children_tests {
 
         let line = text.lines().nth(2).expect("a task line");
         assert_eq!(line, format!("task: {}", &task[..200]));
+    }
+
+    #[test]
+    fn finished_tasks_reads_the_tasks_back_from_joined_messages() {
+        let message = |task: &str, result: &str| {
+            finished_message(&FinishedChild {
+                id: "subagent-1".into(),
+                task: task.into(),
+                result: result.into(),
+            })
+        };
+        let text = [
+            message("fix\nthe types", "a\ntask: b"),
+            message("review", ""),
+        ]
+        .join("\n\n");
+        assert_eq!(finished_tasks(&text), ["fix the types", "review"]);
+        assert!(finished_tasks("task: a message of the user").is_empty());
     }
 
     #[test]
@@ -3841,5 +4544,88 @@ mod children_tests {
         );
         assert!(text.contains("id: subagent-7"), "{text}");
         assert!(text.contains("готово"), "{text}");
+    }
+}
+
+/// Timings of the work of one chat turn and of saving a long history:
+/// `HERMES_HOME=$(mktemp -d) cargo test -p hermes-cli --lib speed -- --ignored --nocapture`
+#[cfg(test)]
+mod speed {
+    use super::*;
+    use hermes_agent::session_persistence::SessionPersistence;
+    use std::time::Instant;
+
+    fn ms(since: Instant, runs: u32) -> f64 {
+        since.elapsed().as_secs_f64() * 1000.0 / f64::from(runs)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "prints timings"]
+    async fn print_the_costs_of_a_chat_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let model = "openai:gpt-4o";
+        let config = GatewayConfig {
+            home_dir: Some(home.path().display().to_string()),
+            model: Some(model.into()),
+            ..Default::default()
+        };
+
+        let start = Instant::now();
+        let mut registry = turn_registry(&config).await;
+        println!("turn_registry, first: {:.3} ms", ms(start, 1));
+        let start = Instant::now();
+        for _ in 0..50 {
+            registry = turn_registry(&config).await;
+        }
+        println!("turn_registry: {:.3} ms", ms(start, 50));
+        let start = Instant::now();
+        for _ in 0..50 {
+            let tools = Arc::new(bridge_session_tools(&registry, &config, model, "s"));
+            let provider = build_session_provider(&config, model, "s");
+            let _agent = turn_agent(
+                chat_agent_config(&config, model),
+                tools,
+                provider,
+                &TurnControl::default(),
+                None,
+                false,
+                None,
+            );
+        }
+        println!("tools + provider + agent: {:.3} ms", ms(start, 50));
+
+        let store = SessionPersistence::new(home.path());
+        for count in [200, 1000] {
+            let history: Vec<Message> = (0..count)
+                .map(|i| Message::user(format!("{i} {}", "слово ".repeat(330))))
+                .collect();
+            let id = format!("s{count}");
+            let save = |messages: &[Message]| {
+                store
+                    .persist_session(&id, messages, None, None, None, None)
+                    .unwrap()
+            };
+            save(&history);
+            let start = Instant::now();
+            for _ in 0..10 {
+                save(&history);
+            }
+            println!("save {count} messages again: {:.3} ms", ms(start, 10));
+            let start = Instant::now();
+            for _ in 0..10 {
+                store.load_session(&id).unwrap();
+            }
+            println!("load {count} messages: {:.3} ms", ms(start, 10));
+            let start = Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(history.to_vec());
+            }
+            println!("copy {count} messages: {:.3} ms", ms(start, 100));
+        }
+        let start = Instant::now();
+        for _ in 0..50 {
+            store.ensure_db().unwrap();
+        }
+        println!("ensure_db: {:.3} ms", ms(start, 50));
     }
 }

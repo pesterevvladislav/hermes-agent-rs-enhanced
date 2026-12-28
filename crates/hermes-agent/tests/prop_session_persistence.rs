@@ -52,6 +52,7 @@ proptest! {
                 cache_control: None,
                 reasoning_signature: None,
                 sent_at: None,
+                images: Vec::new(),
                 finish_reason: None,
             }];
             sp.persist_session(sid, &msg, Some("openai:gpt-4o"), Some("test"), None, None)

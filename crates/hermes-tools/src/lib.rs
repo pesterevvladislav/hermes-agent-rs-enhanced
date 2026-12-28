@@ -18,6 +18,7 @@
 //! - **Tool implementations**: Concrete handlers for web, terminal, file, browser, and more
 //! - **Approval system**: Dangerous command pattern detection for terminal safety
 
+pub mod agent_label;
 pub mod approval;
 pub mod backends;
 pub mod dispatch;
@@ -27,6 +28,7 @@ pub mod registry;
 pub mod tools;
 pub mod toolset;
 pub mod toolset_distributions;
+pub mod topic_store;
 pub mod tts_streaming;
 pub mod v4a_patch;
 
@@ -52,6 +54,8 @@ pub use approval::{check_approval, ApprovalDecision, ApprovalManager};
 // Re-export credential guard
 pub mod credential_guard;
 pub use credential_guard::CredentialGuard;
+pub mod guarded_files;
+pub mod honor_switch;
 
 // Re-export all tool handler implementations and their backend traits
 pub use tools::browser::{

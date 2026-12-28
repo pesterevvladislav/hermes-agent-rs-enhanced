@@ -15,9 +15,43 @@ use crate::types::{CommandOutput, LlmResponse, Message, Skill, SkillMeta, Stream
 // LlmProvider
 // ---------------------------------------------------------------------------
 
+/// The 5-hour window of a subscription, as the last model response reported it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubscriptionWindow {
+    /// How much of the window is not used yet, from 0 to 100.
+    pub left_percent: f64,
+    /// When the window resets, in Unix seconds.
+    pub reset_at: i64,
+}
+
+impl SubscriptionWindow {
+    /// The window from the values of the headers `...-5h-utilization` (used share, 0 to 1) and
+    /// `...-5h-reset` (Unix seconds). `None` for a value that is not a number.
+    pub fn from_header_values(utilization: &str, reset: &str) -> Option<Self> {
+        let used: f64 = utilization.trim().parse().ok()?;
+        let reset_at: i64 = reset.trim().parse().ok()?;
+        used.is_finite().then(|| Self {
+            left_percent: ((1.0 - used) * 100.0).clamp(0.0, 100.0),
+            reset_at,
+        })
+    }
+}
+
 /// Trait for LLM provider backends.
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
+    /// The window of the subscription that the last response reported. `None`: this provider has
+    /// no window (a key of an API account) or has not seen a response with one.
+    fn subscription_window(&self) -> Option<SubscriptionWindow> {
+        None
+    }
+
+    /// The home and the name of the stored login of this provider, for the fallback that asks the
+    /// account for its limits. `None`: a key of an API account, which has no window.
+    fn subscription_account(&self) -> Option<(std::path::PathBuf, String)> {
+        None
+    }
+
     /// Perform a single chat completion request.
     async fn chat_completion(
         &self,
@@ -157,6 +191,17 @@ pub trait PlatformAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// Send a text message and return the ids of all its parts: a long text is split.
+    /// Default: the id that `send_message_with_id` gives.
+    async fn send_message_parts(
+        &self,
+        chat_id: &str,
+        text: &str,
+    ) -> Result<Vec<String>, GatewayError> {
+        let id = self.send_message_with_id(chat_id, text, None).await?;
+        Ok(id.into_iter().collect())
+    }
+
     /// Send a message of a turn. A live one gives its id, as `send_message_with_id` does.
     /// Default: the plain send without the options.
     async fn send_with_options(
@@ -230,18 +275,19 @@ pub trait PlatformAdapter: Send + Sync {
     ) -> Result<(), GatewayError>;
 
     /// Send several files. The caption goes with the first one. A platform with albums
-    /// overrides this.
+    /// overrides this. The answer has the ids of the sent messages when the platform gives
+    /// them.
     async fn send_files(
         &self,
         chat_id: &str,
         file_paths: &[String],
         caption: Option<&str>,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<Vec<String>, GatewayError> {
         let mut caption = caption;
         for path in file_paths {
             self.send_file(chat_id, path, caption.take()).await?;
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     /// Check whether the adapter is currently running.

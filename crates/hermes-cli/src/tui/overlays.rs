@@ -234,6 +234,30 @@ impl Prompt {
         }
     }
 
+    /// The answer that a text of the Telegram topic gives to this question, and whether the
+    /// agent gets the text as the cause of the answer. `None`: the question takes no text.
+    pub(super) fn topic_answer(&self, text: &str) -> Option<(String, bool)> {
+        match &self.mode {
+            // A text from a chat never approves a command: the person did not see it here.
+            PromptMode::Approval { .. } => Some(("deny".to_owned(), true)),
+            PromptMode::Clarify(questions) => {
+                let text = text.trim();
+                let answers: Vec<_> = questions
+                    .iter()
+                    .map(|question| {
+                        let choice = question
+                            .choices
+                            .iter()
+                            .find(|choice| choice.to_lowercase() == text.to_lowercase());
+                        Some(vec![choice.map_or(text, String::as_str).to_owned()])
+                    })
+                    .collect();
+                Some((serde_json::to_string(&answers).ok()?, false))
+            }
+            PromptMode::Menu { .. } | PromptMode::Masked { .. } | PromptMode::Pager { .. } => None,
+        }
+    }
+
     pub(super) fn overlay(&self) -> Overlay {
         match &self.mode {
             PromptMode::Menu {
@@ -954,7 +978,7 @@ pub(super) struct Approval {
     command: String,
     allow_permanent: bool,
     smart_denied: bool,
-    /// What the "always" row remembers, e.g. `rm in /home/user/work/x`.
+    /// What the "always" row remembers, e.g. `rm in /home/user/code/x`.
     remembers: Option<String>,
     selected: usize,
     page: usize,
@@ -2186,5 +2210,40 @@ mod tests {
             .await
             .expect("show_pager returns after the close")
             .expect("show_pager task");
+    }
+
+    #[test]
+    fn a_text_of_the_topic_answers_a_question_and_approves_no_command() {
+        // A command is never approved by a text, also not by the word of an approval.
+        for word in ["yes", "да", "once", "always", "session", "1"] {
+            let (prompt, _) = Prompt::with_approval("delete", "rm -rf x", true, false, None);
+            assert_eq!(prompt.topic_answer(word), Some(("deny".to_owned(), true)));
+        }
+
+        let answer = |questions: &[Question], text: &str| {
+            let (prompt, _) = Prompt::with_clarify(questions);
+            let (answer, tell) = prompt.topic_answer(text).unwrap();
+            assert!(!tell);
+            serde_json::from_str::<Vec<Option<Vec<String>>>>(&answer).unwrap()
+        };
+        let one = [question("Which colour?", false)];
+        // The text of a choice in another case is that choice.
+        assert_eq!(answer(&one, " GREEN "), [Some(vec!["green".to_owned()])]);
+        // A text that is no choice stays the text: no choice is picked for the person.
+        assert_eq!(
+            answer(&one, "purple, please"),
+            [Some(vec!["purple, please".to_owned()])]
+        );
+        assert_eq!(answer(&one, "2"), [Some(vec!["2".to_owned()])]);
+        // One message answers the whole form.
+        let two = [question("Colour?", false), question("Colours?", true)];
+        assert_eq!(answer(&two, "red"), vec![Some(vec!["red".to_owned()]); 2]);
+
+        // A menu, a secret and a page of text take no answer from the topic.
+        let choices = ["a".to_owned()];
+        let (menu, _) = Prompt::with_values("Pick", &choices, &choices, false);
+        assert_eq!(menu.topic_answer("a"), None);
+        let (pager, _) = Prompt::with_pager("Plan", vec!["row".into()]);
+        assert_eq!(pager.topic_answer("q"), None);
     }
 }

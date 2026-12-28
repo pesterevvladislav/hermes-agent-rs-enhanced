@@ -278,6 +278,36 @@ async fn a_file_name_of_a_sender_leaves_no_folder_and_overwrites_no_file() {
 }
 
 #[tokio::test]
+async fn a_small_text_document_is_read_into_the_message() {
+    let document = |id: i64, file: &str, name: &str| {
+        message(
+            id,
+            json!({"document": {"file_id": file, "file_name": name}}),
+        )
+    };
+    let big = "x".repeat(100 * 1024 + 1);
+    let updates = vec![
+        document(1, "the-words", "notes.txt"),
+        document(2, "%PDF-1.7", "scan.pdf"),
+        document(3, &big, "big.log"),
+    ];
+    let (texts, _) = texts_of(updates, 3).await;
+
+    assert!(
+        texts[0].contains("[Content of notes.txt]:\nthe-words"),
+        "{}",
+        texts[0]
+    );
+    for text in &texts[1..] {
+        assert!(
+            !text.contains("[Content of"),
+            "{}",
+            &text[..200.min(text.len())]
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_lost_file_is_told_to_the_user_and_to_the_agent() {
     let video = |id: i64, file: &str| message(id, json!({"video": {"file_id": file}}));
     let (texts, calls) = texts_of(vec![video(1, "big"), video(2, "gone")], 2).await;
@@ -453,6 +483,22 @@ async fn an_album_is_one_message() {
     assert_eq!(bodies(&calls, "file"), ["1.jpg", "2.jpg"]);
 }
 
+/// Each part of an album that answers a message carries the reply: the quote comes once.
+#[tokio::test]
+async fn an_album_that_replies_quotes_once() {
+    let photo = |id: i64, file: &str| {
+        let replied = message(9, json!({"text": "старое"}))["message"].clone();
+        let mut update = message(id, json!({"reply_to_message": replied}));
+        update["message"]["media_group_id"] = json!("album");
+        update["message"]["photo"] =
+            json!([{"file_id": file, "file_unique_id": file, "width": 9, "height": 9}]);
+        update
+    };
+    let (texts, _) = texts_of(vec![photo(1, "1.jpg"), photo(2, "2.jpg")], 1).await;
+
+    assert_eq!(texts[0].matches("[Replying to").count(), 1, "{}", texts[0]);
+}
+
 #[tokio::test]
 async fn a_corrected_message_is_read_and_an_unchanged_one_is_not() {
     let edited = |update_id: i64, id: i64, extra: Value| {
@@ -614,6 +660,7 @@ async fn the_model_gets_the_text_without_marks() {
             text: text.into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         })
         .await
         .unwrap();

@@ -239,7 +239,14 @@ fn wire_messages(messages: &[Message]) -> Vec<Value> {
         let content = message.content.as_deref().unwrap_or_default();
         let value = match message.role {
             MessageRole::System => json!({"role": "system", "content": content}),
-            MessageRole::User => json!({"role": "user", "content": content}),
+            MessageRole::User => {
+                let mut value = json!({"role": "user", "content": content});
+                let images = crate::images::ollama_images(&message.images);
+                if !images.is_empty() {
+                    value["images"] = json!(images);
+                }
+                value
+            }
             MessageRole::Assistant => {
                 let mut value = json!({"role": "assistant", "content": content});
                 if let Some(calls) = message.tool_calls.as_ref().filter(|c| !c.is_empty()) {
@@ -325,7 +332,7 @@ fn build_body(
     }
     let mut body = json!({
         "model": model,
-        "messages": wire_messages(messages),
+        "messages": wire_messages(&crate::images::visible_to(messages, model)),
         "stream": stream,
         "options": options,
     });
@@ -972,6 +979,34 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn ollama_body_carries_the_picture_in_the_images_list() {
+        use base64::Engine;
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = crate::context::hermes_home_test_support::HermesHomeGuard::set(tmp.path());
+        let attachment = crate::images::store_bytes(tmp.path(), crate::images::tiny_png()).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(crate::images::tiny_png());
+        let mut message = Message::user("what is this");
+        message.images = vec![attachment];
+        let body = build_body("llava:7b", &[message], &[], None, None, None, 4096, false);
+        assert_eq!(body["messages"][0]["images"], json!([data]));
+        assert_eq!(body.to_string().matches(&data).count(), 1);
+        let plain = build_body(
+            "llava:7b",
+            &[Message::user("hi")],
+            &[],
+            None,
+            None,
+            None,
+            4096,
+            false,
+        );
+        assert_eq!(
+            plain["messages"][0],
+            json!({"role": "user", "content": "hi"})
+        );
+    }
     use tokio::net::{TcpListener, TcpStream};
 
     // -- fake server -------------------------------------------------------

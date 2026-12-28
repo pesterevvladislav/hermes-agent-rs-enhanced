@@ -42,7 +42,15 @@ use hermes_agent::auth::{self, FileTokenStore, OAuthCredential};
 #[tokio::main]
 async fn main() {
     hermes_core::secret_env::hide_process_memory();
+    hermes_cli::restart::remember_start();
     let mut cli = Cli::parse_from(Cli::normalize_args(std::env::args_os()));
+    if matches!(cli.effective_command(), CliCommand::Send { .. })
+        && (std::env::var_os(hermes_core::session_topic::SESSION_CHAT_ENV).is_some()
+            || std::env::var_os(hermes_core::session_topic::SESSION_TOPIC_ENV).is_some())
+    {
+        eprintln!("Agents must use send_message");
+        std::process::exit(1);
+    }
     // First: every later path (config, logs, sessions, skills) follows the home.
     if let Some(name) = &cli.profile {
         if let Err(e) = hermes_cli::profiles::use_profile(name) {
@@ -52,7 +60,16 @@ async fn main() {
     }
 
     // The flags restore a chat in the TUI; other commands would drop them silently.
-    if cli.resume_spec().is_some() && !matches!(cli.effective_command(), CliCommand::Hermes) {
+    // The bot continues a closed chat with `chat --from-topic`.
+    let restores = matches!(
+        cli.effective_command(),
+        CliCommand::Hermes
+            | CliCommand::Chat {
+                from_topic: true,
+                ..
+            }
+    );
+    if cli.resume_spec().is_some() && !restores {
         eprintln!("Error: --resume and --continue only apply to the interactive chat");
         std::process::exit(1);
     }
@@ -60,6 +77,20 @@ async fn main() {
     init_tracing(&cli);
     // Refusals are recorded in the Hermes home folder.
     hermes_skills::record_refusals_in(hermes_config::hermes_home().join("failed-guards"));
+    if command_runs_agent(&cli.effective_command()) {
+        let home = hermes_config::hermes_home();
+        let profile = home
+            .strip_prefix(hermes_config::root_home(&home).join("profiles"))
+            .ok()
+            .and_then(|p| p.to_str())
+            .unwrap_or("default");
+        tracing::info!(
+            executable = ?std::env::current_exe(),
+            version = env!("CARGO_PKG_VERSION"),
+            profile,
+            "hermes started"
+        );
+    }
     // The proxy of the configuration applies to every client made after this.
     // A broken configuration is reported by the command itself.
     if let Some(proxy) = load_config(cli.config_dir.as_deref())
@@ -68,6 +99,11 @@ async fn main() {
     {
         hermes_tools::net::export_proxy_env(&proxy);
     }
+    // After the configuration: loading it reads the `.env` of the home.
+    hermes_skills::record_refusals_in(refusal_record_dir(
+        std::env::var_os("HERMES_REFUSAL_DIR"),
+        &hermes_home(),
+    ));
     install_builtin_skills(&cli);
 
     tracing::debug!("Hermes Agent starting");
@@ -81,13 +117,18 @@ async fn main() {
         }
     };
 
+    let mut restart = None;
     let result = match cli.effective_command() {
-        CliCommand::Hermes => run_interactive(cli).await,
+        CliCommand::Hermes => run_interactive(cli).await.map(|request| restart = request),
         CliCommand::Chat {
             query,
             preload_skill,
             yolo,
-        } => hermes_cli::commands::handle_cli_chat(&cli, query, preload_skill, yolo).await,
+            from_topic,
+        } => {
+            hermes_cli::commands::handle_cli_chat(&cli, query, preload_skill, yolo, from_topic)
+                .await
+        }
         CliCommand::Model {
             provider_model,
             sub_action,
@@ -256,16 +297,51 @@ async fn main() {
         }
         CliCommand::Completion { shell } => run_completion(shell),
         CliCommand::Uninstall { yes } => run_uninstall(yes).await,
-        CliCommand::Send { to, quiet, text } => {
-            run_send(cli.config_dir.as_deref(), &to, quiet, text).await
-        }
+        CliCommand::Send {
+            to,
+            new_topic: Some(name),
+            quiet: _,
+            text,
+        } => run_send_to_new_topic(cli.config_dir.as_deref(), &to, &name, text).await,
+        CliCommand::Send {
+            to,
+            new_topic: None,
+            quiet,
+            text,
+        } => run_send(cli.config_dir.as_deref(), &to, quiet, text).await,
     };
+    if let Some(request) = restart.filter(|_| result.is_ok()) {
+        // The new process works in the folder of the worktree: it must stay.
+        std::mem::forget(worktree);
+        exec_restart(request);
+    }
     drop(worktree);
 
     if let Err(e) = result {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
+}
+
+/// Replace this process with the new one of `/restart`. `exec` returns only on failure.
+fn exec_restart(request: hermes_cli::restart::Request) -> ! {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new(&request.binary);
+    command.args(&request.args).env_clear();
+    if let Some(start) = hermes_cli::restart::start() {
+        command.envs(start.env.iter().map(|(k, v)| (k, v)));
+    }
+    let error = command.exec();
+    eprintln!("Error: cannot restart: {error}");
+    let resume = request
+        .args
+        .iter()
+        .find(|arg| arg.to_string_lossy().starts_with("--resume="))
+        .map(|arg| arg.to_string_lossy().into_owned());
+    if let Some(resume) = resume {
+        eprintln!("Go on with the chat: hermes-rs {resume}");
+    }
+    std::process::exit(1);
 }
 
 /// Initialize the tracing subscriber with env filter.
@@ -286,7 +362,7 @@ fn init_tracing(cli: &Cli) {
             | CliCommand::Send { .. }
     )
     .then(|| log_file_path(cli));
-    init_telemetry_from_env_to("hermes-cli", default, log_file);
+    init_telemetry_from_env_to("hermes-cli", default, log_file, log_limit(cli));
 }
 
 /// Whether a command runs an agent and so needs the built-in skill. Bare `gateway`
@@ -301,6 +377,21 @@ fn command_runs_agent(command: &CliCommand) -> bool {
         CliCommand::Acp { action } => action.as_deref() == Some("start"),
         _ => false,
     }
+}
+
+/// Where a refusal of the skill guard is written: `HERMES_REFUSAL_DIR` when it holds a
+/// full path, else `failed-guards` in the home.
+fn refusal_record_dir(set: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    if let Some(dir) = set.map(PathBuf::from) {
+        if dir.is_absolute() {
+            return dir;
+        }
+        tracing::warn!(
+            "HERMES_REFUSAL_DIR is not a full path, it is ignored: {}",
+            dir.display()
+        );
+    }
+    home.join("failed-guards")
 }
 
 /// Whether `home` is a home of the Python Hermes. The Python Hermes creates
@@ -368,12 +459,50 @@ async fn run_send(
         );
     }
     let to = &format!("telegram:{address}");
-    let text = hermes_cli::live_messaging::resolve_send_text(text, &mut std::io::stdin())?;
+    let mut text = hermes_cli::live_messaging::resolve_send_text(text, &mut std::io::stdin())?;
     let config = load_config(config_dir).map_err(|e| AgentError::Config(e.to_string()))?;
     let adapter = hermes_cli::live_messaging::telegram_adapter_for_send(&config)?;
+    let agent = hermes_cli::live_messaging::SendingAgent::from_env();
+    if let Some(agent) = &agent {
+        text = agent.mark(&text);
+    }
     let ids = hermes_cli::live_messaging::send_telegram_text(&adapter, to, &text).await?;
     if !quiet {
         println!("Sent {} message(s) to {to}", ids.len());
+    }
+    if let Some(agent) = agent {
+        agent.save(to, ids, text);
+    }
+    Ok(())
+}
+
+/// `hermes-rs send --to telegram:CHAT_ID --new-topic NAME [-q] [TEXT]`.
+///
+/// The text is read before the topic is created, so a call without a text leaves no empty
+/// topic. The address goes to stdout also with `-q`: the caller cannot learn it another way.
+async fn run_send_to_new_topic(
+    config_dir: Option<&str>,
+    to: &str,
+    name: &str,
+    text: Option<String>,
+) -> Result<(), AgentError> {
+    use hermes_cli::live_messaging as live;
+
+    let session_topic = std::env::var(hermes_core::session_topic::SESSION_TOPIC_ENV).ok();
+    let chat_id = live::new_topic_chat(to, session_topic.as_deref())?;
+    let mut text = live::resolve_send_text(text, &mut std::io::stdin())?;
+    let config = load_config(config_dir).map_err(|e| AgentError::Config(e.to_string()))?;
+    let adapter = live::telegram_adapter_for_send(&config)?;
+    let agent = live::SendingAgent::from_env();
+    let mut _one_topic = None;
+    if let Some(agent) = &agent {
+        _one_topic = agent.one_new_topic()?;
+        text = agent.mark(&text);
+    }
+    let (address, ids) = live::send_to_new_topic(&adapter, &chat_id, name, &text).await?;
+    println!("{address}");
+    if let Some(agent) = agent {
+        agent.save(&address, ids, text);
     }
     Ok(())
 }
@@ -385,6 +514,14 @@ fn log_file_path(cli: &Cli) -> std::path::PathBuf {
         .unwrap_or_else(hermes_config::hermes_home)
         .join("logs")
         .join("hermes.log")
+}
+
+/// The `logging:` keys of `config.yaml`. A config that does not load gives the
+/// default limit: the command that needs the config reports the error itself.
+fn log_limit(cli: &Cli) -> hermes_telemetry::LogLimit {
+    load_config(cli.config_dir.as_deref())
+        .map(|config| hermes_cli::gateway_restart::log_limit_of(&config))
+        .unwrap_or_default()
 }
 
 /// `-w`: only for a chat; `-C` stays valid after the change of folder.
@@ -404,7 +541,7 @@ fn enter_worktree(cli: &mut Cli) -> Result<Option<hermes_cli::worktree::Worktree
 }
 
 /// Run the interactive REPL (default command).
-async fn run_interactive(cli: Cli) -> Result<(), AgentError> {
+async fn run_interactive(cli: Cli) -> Result<Option<hermes_cli::restart::Request>, AgentError> {
     let env_mode = native_mode_from_env();
     let mode = if cli.native {
         TuiMode::Native
@@ -418,7 +555,13 @@ async fn run_interactive(cli: Cli) -> Result<(), AgentError> {
     if let Some(spec) = resume {
         // Before the TUI draws: a missing session is an error, never an empty chat.
         hermes_cli::commands::resume_at_start(&mut app, &spec)?;
+        if let Some(saved) =
+            hermes_cli::restart::take(&hermes_config::hermes_home(), &app.session_id)
+        {
+            hermes_cli::restart::restore(&mut app, saved);
+        }
     }
+    hermes_cli::gateway_restart::autostart_gateway(&app.config);
     hermes_cli::tui::run_mode(app, mode).await
 }
 
@@ -496,7 +639,7 @@ async fn run_model(cli: Cli, provider_model: Option<String>) -> Result<(), Agent
 
             println!("\nAvailable models:");
             for model in hermes_cli::model_catalog::models(&config, current).await {
-                println!("  {model}");
+                println!("  {}", model.label);
             }
             println!("\nUsage: hermes-rs --model <provider>:<model>");
         }
@@ -515,7 +658,7 @@ async fn run_tools(
         load_config(cli.config_dir.as_deref()).map_err(|e| AgentError::Config(e.to_string()))?;
     let registry = std::sync::Arc::new(hermes_tools::ToolRegistry::new());
     let skills = std::sync::Arc::new(hermes_skills::FileSkillStore::new(
-        hermes_skills::FileSkillStore::default_dir(),
+        hermes_skills::FileSkillStore::dir_in(config.home_dir.as_deref()),
     ));
     hermes_tools::register_builtin_tools(
         &registry,
@@ -869,12 +1012,13 @@ async fn tell_session_topic(cli: &Cli, text: &str) {
 /// A gateway that an agent starts is no part of the chat session of that agent: drop the session
 /// variables that it inherits, also those of the Python Hermes.
 fn leave_outer_session() {
+    use hermes_core::session_topic::{SESSION_CHAT_ENV, SESSION_TOPIC_ENV};
     for (name, _) in std::env::vars_os() {
         let Some(name) = name.to_str() else { continue };
         // `HERMES_SESSION_SEARCH_*` are settings, not the state of a session.
         let session =
             name.starts_with("HERMES_SESSION_") && !name.starts_with("HERMES_SESSION_SEARCH_");
-        if session || name == hermes_core::session_topic::SESSION_TOPIC_ENV {
+        if session || name == SESSION_TOPIC_ENV || name == SESSION_CHAT_ENV {
             std::env::remove_var(name);
         }
     }
@@ -892,6 +1036,11 @@ async fn run_gateway(cli: Cli, action: Option<String>) -> Result<(), AgentError>
             let pid_path = gateway_pid_path_for_cli(&cli);
             // Two pollers of one bot get errors: the old process goes first.
             if action.as_deref() == Some("restart") {
+                // A bot that replaces a running one answers the messages that came during
+                // the restart. Without an old bot this is a plain start: they are dropped.
+                if read_gateway_pid(&pid_path).is_some_and(gateway_pid_is_alive) {
+                    std::env::set_var(hermes_gateway::platforms::telegram::KEEP_WAITING_ENV, "1");
+                }
                 stop_gateway(&pid_path).await?;
             }
             leave_outer_session();
@@ -1021,6 +1170,10 @@ async fn run_gateway_runtime(
     let messaging =
         hermes_cli::gateway_runtime::start_messaging(std::sync::Arc::new(config.clone())).await?;
     sidecar.deliver_to_chats(Some(messaging.gateway.clone()), config);
+    // A chat process that runs when the bot stops ends its turn and saves the chat itself.
+    tokio::spawn(hermes_cli::topic_runner::continue_closed_chats(
+        config.clone(),
+    ));
     for (name, error) in &messaging.errors {
         eprintln!("Platform {name} not started: {error}");
     }
@@ -2850,7 +3003,7 @@ async fn run_serve(
                         Some(sidecar)
                     }
                     Err(e) => {
-                        let _ = std::fs::remove_file(&pid_path);
+                        remove_pid_file(&pid_path, std::process::id());
                         return Err(e);
                     }
                 }
@@ -2893,7 +3046,7 @@ async fn run_serve(
             if let Some(sidecar) = cron_sidecar {
                 sidecar.stop().await;
             }
-            let _ = std::fs::remove_file(&pid_path);
+            remove_pid_file(&pid_path, std::process::id());
             res
         }
         Some("status") => {
@@ -2944,7 +3097,7 @@ async fn run_serve(
             match gateway_pid_terminate(pid) {
                 Ok(()) => {
                     println!("Sent SIGTERM to serve PID {}.", pid);
-                    let _ = std::fs::remove_file(&pid_path);
+                    remove_pid_file(&pid_path, pid);
                     println!("Removed {}.", pid_path.display());
                 }
                 Err(e) => println!("Serve stop: failed to signal PID {}: {}", pid, e),
@@ -4227,6 +4380,21 @@ mod tests {
         argv.push("-C".into());
         argv.push(config_dir.into());
         Cli::parse_from(Cli::normalize_args(argv))
+    }
+
+    #[test]
+    fn refusals_go_to_the_home_unless_a_full_path_is_set() {
+        let home = Path::new("/srv/bot-home");
+        let in_home = home.join("failed-guards");
+
+        assert_eq!(refusal_record_dir(None, home), in_home);
+        assert_eq!(refusal_record_dir(Some("".into()), home), in_home);
+        // Nothing expands `~` here: taken as is, it makes a `~` folder in the current one.
+        assert_eq!(refusal_record_dir(Some("~/records".into()), home), in_home);
+        assert_eq!(
+            refusal_record_dir(Some("/srv/records".into()), home),
+            Path::new("/srv/records")
+        );
     }
 
     #[test]

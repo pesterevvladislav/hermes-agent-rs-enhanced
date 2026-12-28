@@ -68,6 +68,7 @@ async fn refused_message_logs_platform_and_user_id_but_not_the_text() {
                 text: "secret words".into(),
                 message_id: None,
                 is_dm,
+                reply_to_message_id: None,
             })
             .await
             .unwrap();

@@ -915,6 +915,7 @@ Write only the summary body. Do not include any preamble or prefix."
             cache_control: None,
             reasoning_signature: None,
             sent_at: None,
+            images: Vec::new(),
             finish_reason: None,
         });
         compressed.extend(messages[compress_end..].iter().cloned());
@@ -1016,6 +1017,7 @@ fn sanitize_tool_pairs_counted(messages: Vec<Message>) -> (Vec<Message>, usize, 
                                 cache_control: None,
                                 reasoning_signature: None,
                                 sent_at: None,
+                                images: Vec::new(),
                                 finish_reason: None,
                             });
                         }
@@ -1189,6 +1191,8 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> u64 {
     let mut total: usize = 0;
     for msg in messages {
         total += content_len(msg) + 10;
+        // A picture counts by a fixed estimate, never by the length of its data.
+        total += msg.images.len() * crate::images::TOKENS_PER_IMAGE * 4;
         if let Some(tcs) = msg.tool_calls.as_ref() {
             for tc in tcs {
                 total += tc.function.name.len() + tc.function.arguments.len();
@@ -1226,6 +1230,7 @@ mod tests {
             cache_control: None,
             reasoning_signature: None,
             sent_at: None,
+            images: Vec::new(),
             finish_reason: None,
         }
     }
@@ -1241,6 +1246,7 @@ mod tests {
             cache_control: None,
             reasoning_signature: None,
             sent_at: None,
+            images: Vec::new(),
             finish_reason: None,
         }
     }
@@ -1262,6 +1268,7 @@ mod tests {
             cache_control: None,
             reasoning_signature: None,
             sent_at: None,
+            images: Vec::new(),
             finish_reason: None,
         }
     }
@@ -1316,6 +1323,7 @@ mod tests {
                     cache_control: None,
                     reasoning_signature: None,
                     sent_at: None,
+                    images: Vec::new(),
                     finish_reason: None,
                 },
                 finish_reason: Some("stop".into()),
@@ -2115,6 +2123,7 @@ mod tests {
             cache_control: None,
             reasoning_signature: None,
             sent_at: None,
+            images: Vec::new(),
             finish_reason: None,
         });
         messages.push(tool_msg("ta", "a body"));
@@ -2175,6 +2184,7 @@ mod tests {
                         cache_control: None,
                         reasoning_signature: None,
                         sent_at: None,
+                        images: Vec::new(),
                         finish_reason: None,
                     },
                     finish_reason: Some("stop".into()),

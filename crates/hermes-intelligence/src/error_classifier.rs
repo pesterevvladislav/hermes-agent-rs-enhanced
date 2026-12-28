@@ -91,6 +91,7 @@ impl ErrorClassifier {
             AgentError::Io(_) => ErrorCategory::NetworkError,
             AgentError::InvalidToolCall(_) => ErrorCategory::Unknown,
             AgentError::Interrupted { .. } => ErrorCategory::Unknown,
+            AgentError::Refused { .. } => ErrorCategory::InvalidRequest,
         }
     }
 

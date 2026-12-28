@@ -361,6 +361,7 @@ impl DingTalkAdapter {
                 Some(parsed.message_id.clone())
             },
             is_dm: !parsed.is_group,
+            reply_to_message_id: None,
         };
         if let Some(tx) = inner.inbound_tx.read().await.clone() {
             tokio::spawn(async move {

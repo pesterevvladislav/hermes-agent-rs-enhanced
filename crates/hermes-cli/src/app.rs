@@ -96,7 +96,8 @@ async fn preload_skills(config: &mut GatewayConfig, names: &[String]) -> Result<
     if names.is_empty() {
         return Ok(());
     }
-    let skills = SkillManager::new(Arc::new(FileSkillStore::new(FileSkillStore::default_dir())));
+    let skills_dir = FileSkillStore::dir_in(config.home_dir.as_deref());
+    let skills = SkillManager::new(Arc::new(FileSkillStore::new(skills_dir)));
     let mut prompt = config.system_prompt.take().unwrap_or_default();
     for name in names {
         let skill = hermes_core::SkillProvider::get_skill(&skills, name)
@@ -174,6 +175,25 @@ pub struct App {
     pub messages: Vec<hermes_core::Message>,
     pub(crate) goal: Option<Goal>,
 
+    /// The state of the process before a `/restart`; the TUI loop takes it once.
+    pub(crate) restored: Option<crate::restart::Saved>,
+
+    /// The goal while a planning turn runs without it; the session file still keeps it.
+    pub(crate) goal_set_aside: Option<Goal>,
+
+    /// The process that replaces this one at the exit; set by `/restart`.
+    pub restart: Option<crate::restart::Request>,
+
+    /// The texts that wait in the input queue of the TUI when `/restart` runs.
+    pub(crate) restart_queue: Vec<String>,
+
+    /// The flags of the start; the new process of `/restart` gets them again.
+    pub(crate) cli: Option<Cli>,
+
+    /// Pictures of the `/goal` line that no message has carried yet: they go with the first
+    /// message of the goal only, never again with a repeated objective.
+    pub(crate) goal_pictures: Vec<hermes_core::ImageAttachment>,
+
     /// Plan file the user approved or loaded with `/plan`; saved with the session.
     pub(crate) active_plan: Option<crate::plan::ActivePlan>,
 
@@ -185,6 +205,8 @@ pub struct App {
     /// mark of the interrupt controller, so `/plan` and `/sync` read it here: they must not
     /// pause the goal then.
     pub(crate) last_turn_handed_over: bool,
+    /// Honor commands of the owner: the typed-input mark and the answer that has a verdict.
+    pub(crate) honor_ui: crate::honor_ui::HonorUi,
 
     /// Unique identifier for the current session.
     pub session_id: String,
@@ -301,7 +323,8 @@ impl App {
         let tool_registry = Arc::new(ToolRegistry::new());
         let terminal_backend: Arc<dyn hermes_core::TerminalBackend> =
             Arc::new(LocalBackend::default());
-        let skill_store = Arc::new(FileSkillStore::new(FileSkillStore::default_dir()));
+        let skills_dir = FileSkillStore::dir_in(config.home_dir.as_deref());
+        let skill_store = Arc::new(FileSkillStore::new(skills_dir));
         let skill_provider: Arc<dyn hermes_core::SkillProvider> =
             Arc::new(SkillManager::new(skill_store));
         tool_registry.disable(&config.tools_config.disabled);
@@ -365,6 +388,7 @@ impl App {
             tool_registry,
             messages: Vec::new(),
             goal: None,
+            restored: None,
             session_id,
             running: true,
             current_model,
@@ -383,6 +407,12 @@ impl App {
             active_plan: None,
             last_turn_finished: false,
             last_turn_handed_over: false,
+            honor_ui: Default::default(),
+            goal_set_aside: None,
+            restart: None,
+            restart_queue: Vec::new(),
+            cli: Some(cli),
+            goal_pictures: Vec::new(),
         })
     }
 
@@ -418,6 +448,7 @@ impl App {
             tool_registry,
             messages: Vec::new(),
             goal: None,
+            restored: None,
             session_id,
             running: true,
             current_model,
@@ -437,6 +468,12 @@ impl App {
             active_plan: None,
             last_turn_finished: false,
             last_turn_handed_over: false,
+            honor_ui: Default::default(),
+            goal_set_aside: None,
+            restart: None,
+            restart_queue: Vec::new(),
+            cli: None,
+            goal_pictures: Vec::new(),
         }
     }
 
@@ -470,6 +507,43 @@ impl App {
         if let Some(agent) = Arc::get_mut(&mut self.agent) {
             agent.callbacks = Arc::new(Self::tui_callbacks(self.stream_handle.as_ref()));
         }
+        self.wake_on_finished_children();
+    }
+
+    /// Wake the main loop of the TUI when a background child ends. Without a TUI nobody
+    /// starts a turn for the result, so the model is not told that it comes by itself.
+    fn wake_on_finished_children(&self) {
+        if let Some(handle) = self.stream_handle.clone() {
+            self.orchestrator
+                .set_finished_handler(Arc::new(move |_| handle.send_child_finished()));
+        }
+    }
+
+    /// The results of the background children that ended since the last call, as one message
+    /// for the model.
+    pub(crate) fn take_child_report(&self) -> Option<String> {
+        let finished = self.orchestrator.registry().take_finished();
+        let texts: Vec<String> = finished
+            .iter()
+            .map(crate::gateway_runtime::finished_message)
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
+    /// Run one turn on a report of [`Self::take_child_report`]. The text comes from a child,
+    /// not from the user: no command, shell line or `@` reference in it is expanded.
+    pub(crate) async fn run_child_report(&mut self, report: String) -> Result<(), AgentError> {
+        self.messages.push(hermes_core::Message::user(report));
+        self.run_own_turn().await
+    }
+
+    /// A turn on a text that the user did not type: a declined one does not go to the composer.
+    async fn run_own_turn(&mut self) -> Result<(), AgentError> {
+        let result = self.run_agent().await;
+        if result.is_err() {
+            self.undone.draft = None;
+        }
+        result
     }
 
     fn tui_callbacks(handle: Option<&StreamHandle>) -> AgentCallbacks {
@@ -522,6 +596,60 @@ impl App {
         Ok(())
     }
 
+    /// Handle a line that the owner typed in the terminal. Only this entry makes the owner
+    /// proof; a queued text, a goal step, a stored message or a command file never does.
+    pub async fn handle_owner_input(&mut self, input: &str) -> Result<(), AgentError> {
+        self.honor_ui.owner_input = true;
+        self.honor_ui.ban_text = true;
+        let result = self.handle_input(input).await;
+        self.honor_ui.owner_input = false;
+        self.honor_ui.ban_text = false;
+        result
+    }
+
+    /// Handle a text that the terminal read from the topic store. It can only take honor
+    /// (a ban), it never gives the proof of the owner.
+    pub async fn handle_topic_input(&mut self, input: &str) -> Result<(), AgentError> {
+        self.honor_ui.ban_text = true;
+        let result = self.handle_input(input).await;
+        self.honor_ui.ban_text = false;
+        result
+    }
+
+    /// Run the agent for a turn. The proof of the owner ends here (a model turn is never the
+    /// owner's command line); `ban_text` says whether the user message may cost a ban.
+    async fn run_agent_for_message(&mut self, ban_text: bool) -> Result<(), AgentError> {
+        self.honor_ui.owner_input = false;
+        self.honor_ui.ban_text = false;
+        self.honor_ui.ban_next = ban_text;
+        let result = self.run_agent().await;
+        self.honor_ui.ban_next = false;
+        self.agent.set_owner_typed(false);
+        result
+    }
+
+    /// The proof of the owner for the line that is handled now, `None` on every other path.
+    pub(crate) fn owner_proof(&self) -> Option<hermes_agent::honor_rules::OwnerProof> {
+        if !self.honor_ui.owner_input {
+            return None;
+        }
+        hermes_agent::honor_rules::OwnerProof::from_owner_input(if self.honor_ui.chat {
+            hermes_agent::honor_rules::OwnerChannel::Chat
+        } else {
+            hermes_agent::honor_rules::OwnerChannel::Terminal
+        })
+    }
+
+    /// The honor mark for the indicator: read once after a turn, not per frame.
+    pub(crate) fn honor_mark(&self) -> Option<crate::tui::HonorMark> {
+        if !self.config.honor.enabled {
+            return None;
+        }
+        self.agent
+            .honor_marks()
+            .map(|(session, long_term)| crate::tui::HonorMark { session, long_term })
+    }
+
     /// Handle a line of user input.
     ///
     /// If the input starts with `/` it is treated as a slash command.
@@ -562,6 +690,9 @@ impl App {
             let dispatch = self.tool_registry.dispatch_async("terminal", params);
             let reply = TOOL_CANCEL.scope(cancel, dispatch).await;
             watcher.abort();
+            let reply_failed = serde_json::from_str::<serde_json::Value>(&reply)
+                .ok()
+                .is_some_and(|value| value.get("error").is_some());
             let text = serde_json::from_str::<serde_json::Value>(&reply)
                 .ok()
                 .and_then(|value| {
@@ -570,10 +701,28 @@ impl App {
                 })
                 .unwrap_or(reply);
             self.output(&format!("$ {command}\n{}", text.trim_end()));
+            // A check that the owner ran himself can earn honor for the agent.
+            if let Some(proof) = self.owner_proof() {
+                let failed = reply_failed
+                    || text
+                        .trim_end()
+                        .lines()
+                        .last()
+                        .is_some_and(|line| line.starts_with("[exit code:"));
+                if let Some(gain) = self.agent.honor_owner_check(&proof, command, &text, failed) {
+                    if gain != 0 {
+                        let line = crate::i18n::active_text(
+                            "honor.check",
+                            &[&crate::honor_ui::signed(gain)],
+                        );
+                        self.output(&line);
+                    }
+                }
+            }
         } else if let Some(prompt) = crate::extra_commands::custom_prompt(self, trimmed) {
             // A command file of the user: its text is the message.
             self.messages.push(hermes_core::Message::user(prompt));
-            self.run_agent().await?;
+            self.run_agent_for_message(false).await?;
         } else if trimmed.starts_with('/') {
             // Parse the slash command and its arguments
             let parts: Vec<&str> = trimmed.splitn(2, ' ').collect();
@@ -587,16 +736,26 @@ impl App {
                 crate::commands::CommandResult::Quit => self.running = false,
                 // `/background <task>`: the task goes to the model.
                 crate::commands::CommandResult::NeedsAgent => {
-                    let task = trimmed[cmd.len()..].trim();
-                    self.messages.push(hermes_core::Message::user(task));
-                    self.run_agent().await?;
+                    if let Some((question, right)) = self.honor_ui.quiz.take() {
+                        self.messages.push(hermes_core::Message::user(&question));
+                        self.run_agent_for_message(false).await?;
+                        self.output(&crate::i18n::active_text("study.right", &[&right]));
+                    } else {
+                        let task = trimmed[cmd.len()..].trim();
+                        self.messages.push(hermes_core::Message::user(task));
+                        self.run_agent_for_message(false).await?;
+                    }
                 }
                 _ => {}
             }
         } else {
-            // Regular user message
-            self.messages.push(hermes_core::Message::user(trimmed));
-            self.run_agent().await?;
+            // Regular user message; known picture markers of the draft become attached pictures.
+            let (text, pictures) = crate::tui::images::split_pictures(trimmed);
+            let mut message = hermes_core::Message::user(text);
+            message.images = pictures;
+            self.messages.push(message);
+            let ban_text = self.honor_ui.ban_text;
+            self.run_agent_for_message(ban_text).await?;
         }
 
         Ok(())
@@ -637,6 +796,8 @@ impl App {
         self.goal = None;
         self.active_plan = None;
         self.title = None;
+        self.orchestrator.registry().leave_chat();
+        self.agent.urgent().start_chat();
         self.rebuild_agent();
         self.messages.clear();
         self.input_history.clear();
@@ -646,6 +807,8 @@ impl App {
 
     /// Reset the current session (clear messages but keep session ID).
     pub fn reset_session(&mut self) {
+        self.orchestrator.registry().leave_chat();
+        self.agent.urgent().start_chat();
         self.messages.clear();
         self.goal = None;
         self.active_plan = None;
@@ -695,7 +858,10 @@ impl App {
             return false;
         };
         let removed = self.messages[idx..].to_vec();
-        self.undone.draft = removed[0].content.clone();
+        self.undone.draft = removed[0]
+            .content
+            .as_deref()
+            .map(|text| crate::tui::images::restore_chips(text, &removed[0].images));
         self.truncate_history(idx);
         self.undone.exchanges.push(&self.session_id, idx, removed);
         true
@@ -744,8 +910,24 @@ impl App {
     pub fn switch_model(&mut self, provider_model: &str) -> Result<(), AgentError> {
         crate::model_catalog::validate(&self.config, provider_model)?;
         hermes_agent::agent_builder::validate_provider(&self.config, provider_model)?;
+        let before = self
+            .config
+            .effective_reasoning_effort(&self.current_model)
+            .map(|e| e.to_string());
         self.current_model = provider_model.to_string();
         self.rebuild_agent();
+        // A model with another effort limit changes the effort that is sent.
+        let after = self
+            .config
+            .effective_reasoning_effort(&self.current_model)
+            .map(|e| e.to_string());
+        if before != after {
+            self.agent.honor_effort_changed(
+                before.as_deref(),
+                after.as_deref(),
+                hermes_agent::honor_store::EffortChangeReason::ModelLimit,
+            );
+        }
         tracing::info!("Switched model to: {}", provider_model);
         Ok(())
     }
@@ -792,10 +974,19 @@ impl App {
             .insert(self.current_model.clone(), level.clone());
         hermes_config::save_config_yaml(&path, &disk)
             .map_err(|e| AgentError::Config(e.to_string()))?;
+        let before = self
+            .config
+            .effective_reasoning_effort(&self.current_model)
+            .map(|e| e.to_string());
         Arc::make_mut(&mut self.config)
             .reasoning_overrides
             .insert(self.current_model.clone(), level.clone());
         self.rebuild_agent();
+        self.agent.honor_effort_changed(
+            before.as_deref(),
+            Some(level.as_str()),
+            hermes_agent::honor_store::EffortChangeReason::OwnerChoice,
+        );
         Ok(level)
     }
 
@@ -808,7 +999,7 @@ impl App {
         report
     }
 
-    fn rebuild_agent(&mut self) {
+    pub(crate) fn rebuild_agent(&mut self) {
         let provider = build_session_provider(&self.config, &self.current_model, &self.session_id);
         let agent_config = build_agent_config(&self.config, &self.current_model, Some("cli"));
         let agent_tool_registry = Arc::new(bridge_session_tools(
@@ -826,12 +1017,19 @@ impl App {
         )
         .with_callbacks(Self::tui_callbacks(self.stream_handle.as_ref()));
         agent_inner.adopt_tool_block(&self.agent);
+        // The mode of the window watch belongs to the chat, not to the loop: a new loop of the
+        // same chat keeps it.
+        agent_inner.set_urgent(self.agent.urgent().clone());
         let hermes_home = hermes_home_dir();
+        // The children of the old loop work on: `/stop` and `subagents` must still reach them.
         let orchestrator = Arc::new(
-            SubAgentOrchestrator::from_parent(&agent_inner, hermes_home).reading_results_later(),
+            SubAgentOrchestrator::from_parent(&agent_inner, hermes_home)
+                .with_registry(self.orchestrator.registry().clone())
+                .reading_results_later(),
         );
         self.orchestrator = orchestrator.clone();
         self.agent = Arc::new(agent_inner.with_sub_agent_orchestrator(orchestrator));
+        self.wake_on_finished_children();
     }
 
     /// Switch the active personality.
@@ -867,8 +1065,32 @@ impl App {
 
     /// Run the agent on the current message history.
     pub(crate) fn goal_command(&mut self, args: &str) {
+        // A goal that honor paused goes on only by the owner: his proof resumes it.
+        if args.trim() == "resume" && self.agent.honor_goal_paused() {
+            let allowed = self
+                .owner_proof()
+                .is_some_and(|proof| self.agent.honor_owner_resumes_goal(&proof));
+            if !allowed {
+                let text = crate::i18n::active_text("honor.refused", &[]);
+                self.output(&text);
+                return;
+            }
+        }
         let limit = self.goal_limit();
-        let status = goal::command(&mut self.goal, args, limit);
+        // A picture chip of the line is no text: the objective keeps `[Image #N]` and the
+        // picture waits for the first message of the goal.
+        let (args, pictures) = crate::tui::images::split_pictures(args);
+        if !pictures.is_empty() {
+            self.goal_pictures = pictures;
+        }
+        let args = args.as_str();
+        let (mut status, starts) = goal::command_starting(&mut self.goal, args, limit);
+        // While the window holds the terminal, a new goal or a resume pauses at once.
+        if starts && self.agent.urgent().holds(chrono::Utc::now().timestamp()) {
+            let reason = crate::i18n::active_text("urgent.goalPaused", &[]);
+            self.pause_goal(&reason);
+            status = format!("{}\n{reason}", status.trim_end());
+        }
         // `/goal resume` sets the review rounds back to 0: `/progress` must not show the old ones.
         crate::commands::mirror_review_rounds(self);
         if let Some(handle) = &self.stream_handle {
@@ -895,11 +1117,50 @@ impl App {
         self.interrupt_controller.clear_interrupt();
     }
 
+    /// How many background children the active goal waits for. 0 without an active goal.
+    pub(crate) fn goal_waits_for_children(&self) -> usize {
+        match &self.goal {
+            Some(goal) if goal.is_active() => self.orchestrator.registry().untold_count(),
+            _ => 0,
+        }
+    }
+
+    /// Whether an idle app has a turn to run without the user: the result of a child, or the
+    /// next step of the goal. The goal goes on only with an empty composer and with no child
+    /// at work for it.
+    pub(crate) fn has_own_turn(&self, composer_empty: bool) -> bool {
+        self.orchestrator.registry().has_finished()
+            || (composer_empty
+                && self.goal.as_ref().is_some_and(goal::Goal::is_active)
+                && self.goal_waits_for_children() == 0)
+    }
+
+    /// The goal as the status area shows it.
+    pub(crate) fn goal_row(&self) -> Option<goal::GoalRow> {
+        let mut row = self.goal.as_ref()?.row();
+        let waiting = self.goal_waits_for_children();
+        if waiting > 0 {
+            row.notice = Some(crate::i18n::active_text(
+                "status.goalWaitsForAgents",
+                &[&waiting.to_string()],
+            ));
+        }
+        Some(row)
+    }
+
+    /// The message that goes on with the goal. The pictures of the `/goal` line go with the
+    /// first one only.
+    pub(crate) fn goal_message(&mut self) -> Option<hermes_core::Message> {
+        let goal = self.goal.as_ref().filter(|goal| goal.is_active())?;
+        let mut message = hermes_core::Message::user(goal.next_prompt());
+        message.images = std::mem::take(&mut self.goal_pictures);
+        Some(message)
+    }
+
     pub(crate) async fn continue_goal(&mut self) -> Result<(), AgentError> {
-        if let Some(goal) = self.goal.as_ref().filter(|goal| goal.is_active()) {
-            self.messages
-                .push(hermes_core::Message::user(goal.next_prompt()));
-            self.run_agent().await?;
+        if let Some(message) = self.goal_message() {
+            self.messages.push(message);
+            self.run_own_turn().await?;
         }
         Ok(())
     }
@@ -909,11 +1170,14 @@ impl App {
     /// Sends all messages to the agent loop and appends the result.
     /// Checks the interrupt controller before running and clears it after.
     pub(crate) async fn run_agent(&mut self) -> Result<(), AgentError> {
+        // A turn is never the typed line of the owner, whatever command started it.
+        self.honor_ui.owner_input = false;
         self.interrupt_controller.clear_interrupt();
         // A Ctrl+Enter mark of an earlier turn must not decide about this goal.
         let _ = self.interrupt_controller.take_hand_over();
         self.last_turn_finished = false;
         self.last_turn_handed_over = false;
+        let children_before = self.orchestrator.registry().started_count();
 
         // The TUI did it before the turn and holds that agent: no swap under it.
         if self.stream_handle.is_none() {
@@ -933,20 +1197,44 @@ impl App {
         }
 
         let messages = self.messages.clone();
+        let agent = self.agent.clone();
+        // The mark of a typed message goes to the agent that runs; it is used once.
+        agent.set_owner_typed(std::mem::take(&mut self.honor_ui.ban_next));
+        let mut steps = agent.watch_history();
         // The TUI always streams (live reasoning and text); `streaming.enabled`
         // stays a setting of the gateways.
-        let result = if self.stream_handle.is_some() || self.config.streaming.enabled {
-            let stream_handle = self.stream_handle.clone();
-            let stream_cb: Option<Box<dyn Fn(hermes_core::StreamChunk) + Send + Sync>> =
-                stream_handle.map(|h| {
-                    Box::new(move |chunk: hermes_core::StreamChunk| {
-                        h.send_chunk(chunk);
-                    }) as Box<dyn Fn(hermes_core::StreamChunk) + Send + Sync>
-                });
-            self.agent.run_stream(messages, None, stream_cb).await
-        } else {
-            self.agent.run(messages, None).await
+        let streamed = self.stream_handle.is_some() || self.config.streaming.enabled;
+        let stream_handle = self.stream_handle.clone();
+        let turn = async {
+            if streamed {
+                let stream_cb: Option<Box<dyn Fn(hermes_core::StreamChunk) + Send + Sync>> =
+                    stream_handle.map(|h| {
+                        Box::new(move |chunk: hermes_core::StreamChunk| {
+                            h.send_chunk(chunk);
+                        })
+                            as Box<dyn Fn(hermes_core::StreamChunk) + Send + Sync>
+                    });
+                agent.run_stream(messages, None, stream_cb).await
+            } else {
+                agent.run(messages, None).await
+            }
         };
+        tokio::pin!(turn);
+        // The chat is saved after each step: a failed request, a crash or a kill loses only
+        // the step that was running.
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut turn => break result,
+                Ok(()) = steps.changed() => {
+                    self.take_finished_steps(&mut steps);
+                    crate::commands::autosave_session(self);
+                }
+            }
+        };
+        if result.is_err() && steps.has_changed().unwrap_or(false) {
+            self.take_finished_steps(&mut steps);
+        }
 
         match result {
             Ok(result) => {
@@ -978,6 +1266,12 @@ impl App {
                         "Agent stopped after {} turns (did not finish naturally)",
                         result.total_turns
                     );
+                } else if self.goal_waits_for_children() > 0 {
+                    // The work goes on in the children: there is nothing to judge yet.
+                    let started = self.orchestrator.registry().started_count() > children_before;
+                    if let Some(goal) = self.goal.as_mut().filter(|_| started) {
+                        goal.spend_turn();
+                    }
                 } else if let Some(goal) = self.goal.as_mut().filter(|goal| goal.is_active()) {
                     let report = self
                         .messages
@@ -1021,11 +1315,16 @@ impl App {
                 self.show_interrupted();
             }
             Err(e) => {
-                self.pause_goal("Agent request failed");
+                if matches!(e, AgentError::Refused { .. }) {
+                    self.pause_goal(&e.to_string());
+                    self.drop_declined_turn();
+                } else {
+                    self.pause_goal("Agent request failed");
+                }
                 if let Some(handle) = &self.stream_handle {
                     handle.send_done();
                 }
-                // The user's message stays in the saved chat although the request failed.
+                // The user's message and the finished steps stay although the request failed.
                 crate::commands::autosave_session(self);
                 return Err(e);
             }
@@ -1033,6 +1332,29 @@ impl App {
 
         crate::commands::autosave_session(self);
         Ok(())
+    }
+
+    /// A chat that still holds a declined text is declined again, so the text leaves the chat.
+    /// `/redo` puts it back. A turn with finished steps stays: its work must not be lost.
+    fn drop_declined_turn(&mut self) {
+        let has_steps = self
+            .messages
+            .last()
+            .is_some_and(|m| m.role != hermes_core::MessageRole::User);
+        let key = if !has_steps && self.undo_last() {
+            "session.declinedTurnRemoved"
+        } else {
+            "session.declinedTurnKept"
+        };
+        self.output(&crate::i18n::active_text(key, &[]));
+    }
+
+    fn take_finished_steps(
+        &mut self,
+        steps: &mut tokio::sync::watch::Receiver<Vec<hermes_core::Message>>,
+    ) {
+        let history = steps.borrow_and_update().clone();
+        self.messages = strip_leading_system_messages(history);
     }
 
     fn show_interrupted(&self) {
@@ -1084,8 +1406,32 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// `-C DIR` sets `home_dir`: the skills of that folder are used.
+    #[tokio::test]
+    async fn a_skill_comes_from_the_configured_home() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("skills/only-in-this-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: only-in-this-home\ndescription: Test\n---\nThe body of the skill.",
+        )
+        .unwrap();
+        let mut config = GatewayConfig {
+            home_dir: Some(home.path().display().to_string()),
+            ..Default::default()
+        };
+
+        preload_skills(&mut config, &["only-in-this-home".to_string()])
+            .await
+            .unwrap();
+
+        let prompt = config.system_prompt.unwrap();
+        assert!(prompt.contains("The body of the skill."), "{prompt}");
+    }
 
     #[test]
     fn strip_leading_system_messages_removes_prefix_system() {
@@ -1168,6 +1514,7 @@ mod tests {
             tool_registry: Arc::new(ToolRegistry::new()),
             messages: Vec::new(),
             goal: None,
+            restored: None,
             session_id: "test-session".to_string(),
             running: true,
             current_model: "test-model".to_string(),
@@ -1186,6 +1533,12 @@ mod tests {
             active_plan: None,
             last_turn_finished: false,
             last_turn_handed_over: false,
+            honor_ui: Default::default(),
+            goal_set_aside: None,
+            restart: None,
+            restart_queue: Vec::new(),
+            cli: None,
+            goal_pictures: Vec::new(),
         };
 
         app.output("hello from command");
@@ -1305,6 +1658,7 @@ mod tests {
             tool_registry: Arc::new(ToolRegistry::new()),
             messages: vec![hermes_core::Message::user("hello")],
             goal: None,
+            restored: None,
             session_id: "test-session".to_string(),
             running: true,
             current_model: "test-model".to_string(),
@@ -1323,6 +1677,12 @@ mod tests {
             active_plan: None,
             last_turn_finished: false,
             last_turn_handed_over: false,
+            honor_ui: Default::default(),
+            goal_set_aside: None,
+            restart: None,
+            restart_queue: Vec::new(),
+            cli: None,
+            goal_pictures: Vec::new(),
         };
         (app, plain, streamed)
     }
@@ -1350,6 +1710,65 @@ mod tests {
         let shared =
             std::env::temp_dir().join(format!("hermes-app-test-sessions-{}", std::process::id()));
         assert!(!shared.exists(), "{} was left behind", shared.display());
+    }
+
+    #[tokio::test]
+    async fn a_goal_with_a_chip_sends_the_picture_with_the_first_message_only() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let image = hermes_core::ImageAttachment {
+            path: "/images/aaaa.png".into(),
+            media_type: "image/png".into(),
+        };
+        let marker = crate::tui::images::register_attachment(&image);
+        let (mut app, _, _) = path_app(false, None, home.path());
+        app.goal_command(&format!("ship {marker} now"));
+        let target = app.goal.as_ref().unwrap().next_prompt();
+        assert!(!target.contains('\u{27E6}'), "{target}");
+        let first = app.goal_message().expect("the goal is active");
+        assert_eq!(first.images.len(), 1);
+        assert!(!first.content.as_deref().unwrap().contains('\u{27E6}'));
+        let second = app.goal_message().expect("the goal is active");
+        assert!(second.images.is_empty());
+    }
+
+    /// While the window holds the terminal, a new goal and a resume pause at once and say why.
+    #[tokio::test]
+    async fn a_goal_waits_while_the_window_holds_the_terminal() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = path_app(false, None, home.path());
+        let urgent = app.agent.urgent().clone();
+        urgent.enter(
+            home.path().join("plan.md"),
+            chrono::Utc::now().timestamp() + 3600,
+        );
+        let reason = crate::i18n::active_text("urgent.goalPaused", &[]);
+        app.goal_command("ship it");
+        let goal = app.goal.as_ref().expect("the goal is kept");
+        assert!(!goal.is_active(), "a new goal waits for the reset");
+        assert!(goal.summary().contains(&reason), "{}", goal.summary());
+        app.goal_command("resume");
+        assert!(
+            !app.goal.as_ref().unwrap().is_active(),
+            "a resume waits too"
+        );
+        // The reset ends the hold: the same command wakes the goal.
+        assert!(urgent.end_if_reset(i64::MAX));
+        app.goal_command("resume");
+        assert!(app.goal.as_ref().unwrap().is_active());
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_agent_keeps_the_urgent_mode() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = path_app(false, None, home.path());
+        let before = app.agent.urgent().clone();
+        before.enter(home.path().join("docs/plans/p.md"), 4_000_000_000);
+        app.rebuild_agent();
+        assert!(Arc::ptr_eq(&before, app.agent.urgent()));
+        assert!(app.agent.urgent().is_stopped());
     }
 
     #[tokio::test]
@@ -1388,6 +1807,150 @@ mod tests {
         assert_eq!(saved["session_info"]["session_id"], "test-session");
     }
 
+    /// Finishes `steps` tool calls, then declines every request.
+    struct DecliningProvider {
+        steps: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_core::LlmProvider for DecliningProvider {
+        async fn chat_completion(
+            &self,
+            _messages: &[hermes_core::Message],
+            _tools: &[hermes_core::ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> Result<hermes_core::LlmResponse, AgentError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self
+                .steps
+                .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                .is_err()
+            {
+                return Err(AgentError::Refused {
+                    model: "test".into(),
+                    category: Some("cyber".into()),
+                    explanation: None,
+                    request_id: None,
+                });
+            }
+            let call = hermes_core::ToolCall {
+                id: "c1".into(),
+                function: hermes_core::FunctionCall {
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                },
+            };
+            Ok(hermes_core::LlmResponse {
+                message: hermes_core::Message::assistant_with_tool_calls(None, vec![call]),
+                usage: None,
+                model: "test".into(),
+                finish_reason: Some("tool_calls".into()),
+            })
+        }
+
+        fn chat_completion_stream(
+            &self,
+            _messages: &[hermes_core::Message],
+            _tools: &[hermes_core::ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> futures::stream::BoxStream<'static, Result<hermes_core::StreamChunk, AgentError>>
+        {
+            unreachable!("the test runs without a TUI")
+        }
+    }
+
+    /// An app with one answered exchange and an active goal; its model finishes `steps` tool
+    /// calls and declines the request after them.
+    fn declining_app(home: &std::path::Path, steps: usize) -> App {
+        let (mut app, _, _) = path_app(false, None, home);
+        app.messages = vec![
+            hermes_core::Message::user("hello"),
+            hermes_core::Message::assistant("hi"),
+        ];
+        app.goal_command("ship it");
+        let mut tools = hermes_agent::agent_loop::ToolRegistry::new();
+        tools.register(
+            "lookup",
+            hermes_core::ToolSchema::new(
+                "lookup",
+                "Look up",
+                hermes_core::JsonSchema::new("object"),
+            ),
+            Arc::new(|_args| Ok("found it".to_string())),
+        );
+        app.agent = Arc::new(AgentLoop::new(
+            hermes_agent::agent_loop::AgentConfig::default(),
+            Arc::new(tools),
+            Arc::new(DecliningProvider {
+                steps: steps.into(),
+            }),
+        ));
+        app
+    }
+
+    #[test]
+    fn undo_gives_the_chips_back_with_their_pictures() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = path_app(false, None, home.path());
+        let image = hermes_core::ImageAttachment {
+            path: "/images/cccc.png".into(),
+            media_type: "image/png".into(),
+        };
+        let marker = crate::tui::images::register_attachment(&image);
+        let (text, pictures) = crate::tui::images::split_pictures(&format!("look {marker} here"));
+        let mut message = hermes_core::Message::user(text);
+        message.images = pictures;
+        app.messages = vec![message];
+        assert!(app.undo_last());
+        let draft = app.undone.draft.take().unwrap();
+        assert_eq!(draft, format!("look {marker} here"));
+        assert_eq!(crate::tui::images::split_pictures(&draft).1, vec![image]);
+    }
+
+    #[tokio::test]
+    async fn a_declined_turn_pauses_the_goal_and_gives_the_text_back() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = declining_app(home.path(), 0);
+        let error = app.handle_input("next step").await.unwrap_err();
+        assert!(matches!(error, AgentError::Refused { .. }), "{error}");
+
+        assert!(!app.goal.as_ref().unwrap().is_active());
+        let notice = app.goal_row().unwrap().notice.unwrap_or_default();
+        assert!(notice.contains("cyber"), "{notice}");
+        assert_eq!(app.messages.len(), 2, "the declined text left the chat");
+        assert_eq!(app.undone.draft.as_deref(), Some("next step"));
+        assert!(app.redo_last(), "/redo puts the text back");
+    }
+
+    #[tokio::test]
+    async fn a_declined_turn_that_the_user_did_not_type_gives_no_text_back() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = declining_app(home.path(), 0);
+        assert!(app.continue_goal().await.is_err());
+        assert_eq!((app.messages.len(), app.undone.draft.take()), (2, None));
+        assert!(app.run_child_report("child report".into()).await.is_err());
+        assert_eq!((app.messages.len(), app.undone.draft.take()), (2, None));
+        assert!(app.redo_last(), "the report is not lost");
+        assert_eq!(app.messages[2].content.as_deref(), Some("child report"));
+    }
+
+    #[tokio::test]
+    async fn a_declined_turn_keeps_its_finished_steps() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = declining_app(home.path(), 1);
+        assert!(app.handle_input("next step").await.is_err());
+        let last = app.messages.last().unwrap().content.as_deref();
+        assert_eq!((app.messages.len(), last), (5, Some("found it")));
+        assert_eq!(app.undone.draft, None);
+    }
+
     #[tokio::test]
     async fn a_failed_turn_still_saves_the_user_message() {
         let home = tempfile::tempdir().unwrap();
@@ -1407,6 +1970,110 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved["messages"][0]["content"], "hello");
+    }
+
+    /// Asks for one tool call, then notes what the saved chat holds and refuses the request.
+    struct OneStepProvider {
+        saved_chat: std::path::PathBuf,
+        saved_during_the_turn: Arc<std::sync::Mutex<String>>,
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_core::LlmProvider for OneStepProvider {
+        async fn chat_completion(
+            &self,
+            _messages: &[hermes_core::Message],
+            _tools: &[hermes_core::ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> Result<hermes_core::LlmResponse, AgentError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.requests.fetch_add(1, SeqCst) > 0 {
+                // A real request waits for the network: the app gets its turn here.
+                tokio::task::yield_now().await;
+                *self.saved_during_the_turn.lock().unwrap() =
+                    std::fs::read_to_string(&self.saved_chat).unwrap_or_default();
+                return Err(AgentError::LlmApi("401 unauthorized".into()));
+            }
+            let call = hermes_core::ToolCall {
+                id: "c1".into(),
+                function: hermes_core::FunctionCall {
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                },
+            };
+            Ok(hermes_core::LlmResponse {
+                message: hermes_core::Message::assistant_with_tool_calls(None, vec![call]),
+                usage: None,
+                model: "test".into(),
+                finish_reason: Some("tool_calls".into()),
+            })
+        }
+
+        fn chat_completion_stream(
+            &self,
+            _messages: &[hermes_core::Message],
+            _tools: &[hermes_core::ToolSchema],
+            _max_tokens: Option<u32>,
+            _temperature: Option<f64>,
+            _model: Option<&str>,
+            _extra_body: Option<&serde_json::Value>,
+        ) -> futures::stream::BoxStream<'static, Result<hermes_core::StreamChunk, AgentError>>
+        {
+            unreachable!("the test runs without a TUI")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_keeps_its_finished_steps_and_saves_them_while_it_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = path_app(false, None, home.path());
+        let saved_chat = app.sessions_dir.join("test-session.json");
+        let saved_during_the_turn = Arc::new(std::sync::Mutex::new(String::new()));
+        let mut tools = hermes_agent::agent_loop::ToolRegistry::new();
+        tools.register(
+            "lookup",
+            hermes_core::ToolSchema::new(
+                "lookup",
+                "Look up",
+                hermes_core::JsonSchema::new("object"),
+            ),
+            Arc::new(|_args| Ok("found it".to_string())),
+        );
+        app.agent = Arc::new(AgentLoop::new(
+            hermes_agent::agent_loop::AgentConfig::default(),
+            Arc::new(tools),
+            Arc::new(OneStepProvider {
+                saved_chat: saved_chat.clone(),
+                saved_during_the_turn: saved_during_the_turn.clone(),
+                requests: Default::default(),
+            }),
+        ));
+
+        assert!(app.run_agent().await.is_err());
+
+        let contents_of = |json: &str| -> Vec<String> {
+            let chat: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+            let messages = chat["messages"].as_array().cloned().unwrap_or_default();
+            messages
+                .iter()
+                .map(|message| message["content"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        let wanted = ["hello", "", "found it"];
+        let kept: Vec<&str> = app
+            .messages
+            .iter()
+            .map(|message| message.content.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(kept, wanted, "the open chat");
+        let after = std::fs::read_to_string(&saved_chat).unwrap();
+        assert_eq!(contents_of(&after), wanted, "the chat after the failure");
+        let during = saved_during_the_turn.lock().unwrap().clone();
+        assert_eq!(contents_of(&during), wanted, "the chat during the turn");
     }
 
     #[tokio::test]
@@ -1478,7 +2145,7 @@ mod tests {
     /// An app with an active goal whose provider stops answering from request
     /// number `hang_from` (0 = the turn itself hangs, 1 = the judge hangs). It saves its sessions
     /// under `home`, which the caller holds as a `TempDir`.
-    fn goal_app_with_silent_provider(hang_from: usize, home: &std::path::Path) -> App {
+    pub(crate) fn goal_app_with_silent_provider(hang_from: usize, home: &std::path::Path) -> App {
         let (mut app, _, _) = path_app(false, None, home);
         let provider = Arc::new(SilentJudgeProvider {
             calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1567,6 +2234,115 @@ mod tests {
         app.run_agent().await.expect("the turn ends");
         let summary = app.goal.as_ref().expect("goal").summary();
         assert!(summary.contains("only reasoning"), "{summary}");
+    }
+
+    /// Give the app children that stop answering from request number `hang_from`.
+    fn use_silent_children(app: &mut App, home: &std::path::Path, hang_from: usize) {
+        let parent = AgentLoop::new(
+            hermes_agent::agent_loop::AgentConfig::default(),
+            Arc::new(hermes_agent::agent_loop::ToolRegistry::new()),
+            Arc::new(SilentJudgeProvider {
+                calls: Arc::default(),
+                hang_from,
+            }),
+        );
+        app.orchestrator = Arc::new(SubAgentOrchestrator::from_parent(
+            &parent,
+            home.to_path_buf(),
+        ));
+    }
+
+    fn start_child(app: &App, task: &str) -> String {
+        app.orchestrator
+            .spawn(hermes_agent::sub_agent_orchestrator::SubAgentRequest {
+                task: task.into(),
+                child_depth: 1,
+                max_depth: 4,
+                ..Default::default()
+            })
+    }
+
+    #[tokio::test]
+    async fn a_turn_run_by_a_command_keeps_no_owner_proof() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = goal_app_with_silent_provider(usize::MAX, home.path());
+        // `/retry`, `/init` and `/plan` start a turn while the typed line still holds the mark.
+        app.honor_ui.owner_input = true;
+        app.run_agent().await.expect("the turn ends");
+        assert!(!app.honor_ui.owner_input);
+        assert!(app.owner_proof().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_goal_turn_that_leaves_a_child_at_work_is_not_judged_and_costs_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = goal_app_with_silent_provider(usize::MAX, home.path());
+        use_silent_children(&mut app, home.path(), 0);
+        assert!(app.has_own_turn(true), "the goal goes on by itself");
+        start_child(&app, "fix the types");
+
+        app.run_agent().await.expect("the turn ends");
+
+        let summary = app.goal.as_ref().expect("goal").summary();
+        assert!(summary.starts_with("Goal active (0/"), "{summary}");
+        assert!(!app.has_own_turn(true), "the goal waits for the child");
+        let notice = app.goal_row().and_then(|row| row.notice);
+        assert!(notice.is_some_and(|notice| notice.contains('1')));
+
+        app.orchestrator.cancel_all();
+        assert!(app.has_own_turn(true), "a stopped child holds no goal");
+    }
+
+    /// The result comes to the chat by itself, one time, and nothing in it is expanded.
+    #[tokio::test]
+    async fn the_result_of_a_child_wakes_the_tui_and_enters_the_chat_once() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = goal_app_with_silent_provider(usize::MAX, home.path());
+        use_silent_children(&mut app, home.path(), usize::MAX);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_stream_handle(Some(StreamHandle::from(tx)));
+        let id = start_child(&app, "!ls @file:notes.md");
+        let woken = async {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, crate::tui::Event::ChildFinished) {
+                    return;
+                }
+            }
+            panic!("no event about the child");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), woken)
+            .await
+            .expect("the child ends");
+        // The provider of the test answers only without a stream.
+        app.set_stream_handle(None);
+
+        assert!(app.has_own_turn(false), "a draft does not hold the result");
+        let report = app.take_child_report().expect("a report");
+        assert!(report.contains(&id), "{report}");
+        assert_eq!(app.take_child_report(), None);
+
+        app.run_child_report(report.clone()).await.unwrap();
+        let said = app
+            .messages
+            .iter()
+            .filter(|message| message.content.as_deref() == Some(report.as_str()));
+        assert_eq!(said.count(), 1);
+        assert_eq!(app.goal_waits_for_children(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_result_of_a_child_does_not_enter_another_chat() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = goal_app_with_silent_provider(usize::MAX, home.path());
+        use_silent_children(&mut app, home.path(), 0);
+        start_child(&app, "fix the types");
+        assert_eq!(app.goal_waits_for_children(), 1);
+
+        app.reset_session();
+        app.goal_command("another goal");
+
+        assert_eq!(app.goal_waits_for_children(), 0);
+        assert_eq!(app.orchestrator.registry().running_count(), 1);
     }
 
     #[tokio::test]

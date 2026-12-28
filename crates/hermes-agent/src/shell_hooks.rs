@@ -8,14 +8,14 @@
 //! run from the same file without one.
 
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_config::GatewayConfig;
 use regex::Regex;
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
 
 use crate::plugins::{HookType, PluginManager};
@@ -25,15 +25,18 @@ const MAX_TIMEOUT_SECS: u64 = 300;
 /// This exit code refuses a tool call, with or without JSON on stdout.
 const BLOCK_EXIT_CODE: i32 = 2;
 const DEFAULT_REFUSAL: &str = "Blocked by shell hook.";
+/// One output stream of a hook is kept up to the size of a tool result.
+const MAX_OUTPUT: usize = hermes_tools::registry::DEFAULT_MAX_RESULT_SIZE;
 /// The events that run commands.
-const EVENTS: [HookType; 4] = [
+const EVENTS: [HookType; 5] = [
+    HookType::PreLlmCall,
     HookType::PreToolCall,
     HookType::PostToolCall,
     HookType::OnSessionStart,
     HookType::OnUserMessage,
 ];
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ShellHook {
     event: HookType,
     command: Vec<String>,
@@ -58,6 +61,12 @@ pub struct HookAnswer {
 }
 
 impl ShellHooks {
+    pub(crate) fn for_review(&self) -> Self {
+        let mut hooks = self.clone();
+        Arc::make_mut(&mut hooks.0).retain(|hook| hook.event != HookType::PreLlmCall);
+        hooks
+    }
+
     /// Read the hooks of the config and of the installed plugins.
     pub fn load(config: &GatewayConfig) -> Self {
         let mut hooks = Vec::new();
@@ -132,7 +141,7 @@ impl ShellHook {
     async fn answer(&self, payload: &str, answer: &mut HookAnswer) {
         let gate = self.event == HookType::PreToolCall;
         let name = self.command.join(" ");
-        let output = match self.run(payload).await {
+        let (code, stdout, stderr) = match self.run(payload).await {
             Ok(output) => output,
             Err(why) => {
                 warn!("hook `{name}` on {}: {why}", self.event.as_str());
@@ -142,11 +151,7 @@ impl ShellHook {
                 return;
             }
         };
-        let code = output.status.code();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stdout = stdout.trim();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = stderr.trim();
+        let (stdout, stderr) = (stdout.trim(), stderr.trim());
         if code != Some(0) {
             warn!("hook `{name}` exited with {code:?}: {stderr}");
         }
@@ -157,33 +162,46 @@ impl ShellHook {
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
         };
-        if let Some(context) = field("context") {
+        // A command that failed gives no text to the model.
+        if let Some(context) = field("context").filter(|_| code == Some(0)) {
             answer.context.push(context.to_string());
         }
-        if !gate {
+        if !gate && self.event != HookType::PreLlmCall {
             return;
         }
         if field("decision") == Some("block") || field("action") == Some("block") {
             let why = field("reason").or_else(|| field("message"));
             answer.block = Some(why.unwrap_or(DEFAULT_REFUSAL).to_string());
-        } else if code == Some(BLOCK_EXIT_CODE) {
+        } else if gate && code == Some(BLOCK_EXIT_CODE) {
             let why = [stderr, stdout].into_iter().find(|s| !s.is_empty());
             answer.block = Some(why.unwrap_or(DEFAULT_REFUSAL).to_string());
-        } else if self.fail_closed && json.is_none() && (code != Some(0) || !stdout.is_empty()) {
+        } else if gate
+            && self.fail_closed
+            && json.is_none()
+            && (code != Some(0) || !stdout.is_empty())
+        {
             answer.block = Some(format!("hook `{name}` must answer, exit code {code:?}"));
         }
     }
 
-    async fn run(&self, payload: &str) -> Result<Output, String> {
-        let mut child = tokio::process::Command::new(&self.command[0])
+    /// The exit code, stdout and stderr of the command. Each stream is cut to
+    /// [`MAX_OUTPUT`] bytes, so a cut answer is no JSON and is not used.
+    async fn run(&self, payload: &str) -> Result<(Option<i32>, String, String), String> {
+        let mut command = tokio::process::Command::new(&self.command[0]);
+        command
             .args(&self.command[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("cannot start: {e}"))?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        hermes_core::tool_cancel::new_session(&mut command);
+        let mut child = command.spawn().map_err(|e| format!("cannot start: {e}"))?;
+        // Dropped before the command has ended (the timeout, a stopped turn): the
+        // command and the processes it started are stopped.
+        let mut group = StopGroup(child.id());
         let stdin = child.stdin.take();
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         // Written while the output is read: a large payload would fill the pipe.
         let write = async move {
             if let Some(mut stdin) = stdin {
@@ -191,12 +209,38 @@ impl ShellHook {
                 let _ = stdin.write_all(payload.as_bytes()).await;
             }
         };
-        let (_, output) = tokio::time::timeout(self.timeout, async {
-            tokio::join!(write, child.wait_with_output())
+        let (_, stdout, stderr, status) = tokio::time::timeout(self.timeout, async {
+            tokio::join!(write, bounded(stdout), bounded(stderr), child.wait())
         })
         .await
         .map_err(|_| format!("no answer in {} s", self.timeout.as_secs()))?;
-        output.map_err(|e| e.to_string())
+        group.0 = None;
+        let status = status.map_err(|e| e.to_string())?;
+        Ok((status.code(), stdout, stderr))
+    }
+}
+
+/// Read a pipe to its end and keep at most [`MAX_OUTPUT`] bytes of it.
+async fn bounded(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+    let mut kept = hermes_core::output::OutputCapture::new(MAX_OUTPUT, None);
+    let mut chunk = vec![0; 8192];
+    if let Some(mut pipe) = pipe {
+        while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
+            kept.push(&chunk[..read]);
+        }
+    }
+    kept.finish()
+}
+
+/// Stops the process group of a command that is still at work.
+struct StopGroup(Option<u32>);
+
+impl Drop for StopGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.0.is_some() {
+            hermes_core::tool_cancel::kill_group(self.0);
+        }
     }
 }
 
@@ -268,4 +312,123 @@ fn parse_hook(event: HookType, entry: &Value) -> Result<ShellHook, String> {
         timeout: Duration::from_secs(timeout),
         fail_closed: entry.get("fail_closed").and_then(Value::as_bool) == Some(true),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn hooks(block: Value) -> ShellHooks {
+        let home = tempfile::tempdir().unwrap();
+        ShellHooks::load(&GatewayConfig {
+            home_dir: Some(home.path().to_string_lossy().into_owned()),
+            hooks: block,
+            ..Default::default()
+        })
+    }
+
+    /// The answer of the turn hooks `commands`, each with a limit of one second.
+    async fn turn_hooks(commands: &[&str], message: &str) -> HookAnswer {
+        let entries: Vec<Value> = commands
+            .iter()
+            .map(|command| json!({"command": command, "timeout": 1}))
+            .collect();
+        hooks(json!({ "pre_llm_call": entries }))
+            .fire(
+                HookType::PreLlmCall,
+                None,
+                &Value::Null,
+                "chat",
+                json!({ "message": message }),
+            )
+            .await
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[tokio::test]
+    async fn a_timeout_stops_the_hook_and_the_processes_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let command = format!("sh -c 'sleep 30 & echo $! > {}; wait'", pid_file.display());
+
+        let answer = turn_hooks(&[&command], "m").await;
+
+        assert!(answer.block.is_none() && answer.context.is_empty());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = pid.trim();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while alive(pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let left = alive(pid);
+        let _ = std::process::Command::new("kill")
+            .arg(pid)
+            .stderr(Stdio::null())
+            .status();
+        assert!(!left, "the child of the hook outlived the timeout");
+    }
+
+    #[tokio::test]
+    async fn the_output_of_a_hook_is_bounded() {
+        let command = r#"sh -c 'printf "{\"context\":\""; head -c 200000 /dev/zero | tr "\0" x; printf "\"}"'"#;
+        let answer = turn_hooks(&[command], "m").await;
+        let size: usize = answer.context.iter().map(String::len).sum();
+        assert!(size <= MAX_OUTPUT, "{size} bytes went to the model");
+        assert!(answer.block.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_hook_gives_no_text_and_does_not_stop_the_others() {
+        let big = "x".repeat(1_000_000);
+        let answer = turn_hooks(
+            &[
+                // Exit code 1 with a text: the text of a failed command is not taken.
+                r#"sh -c 'echo "{\"context\":\"broken\"}"; exit 1'"#,
+                // Not UTF-8 and not JSON.
+                r"printf '\377\376 text'",
+                // Reads nothing of a payload that is larger than a pipe.
+                "true",
+                "/nonexistent/hook-command",
+                r#"sh -c 'echo "{\"context\":\"kept\"}"'"#,
+            ],
+            &big,
+        )
+        .await;
+        assert_eq!(answer.context, ["kept"]);
+        assert!(answer.block.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_event_leaves_the_other_hooks_on() {
+        let hooks = hooks(json!({
+            "on_something_new": [{"command": "true"}],
+            "pre_llm_call": [{"command": r#"echo '{"context":"kept"}'"#}],
+        }));
+        let answer = hooks
+            .fire(HookType::PreLlmCall, None, &Value::Null, "chat", json!({}))
+            .await;
+        assert_eq!(answer.context, ["kept"]);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_the_second_hook_is_the_answer() {
+        let answer = turn_hooks(
+            &[
+                r#"echo '{"context":"first"}'"#,
+                r#"echo '{"decision":"block","reason":"veto"}'"#,
+                r#"echo '{"context":"third"}'"#,
+            ],
+            "m",
+        )
+        .await;
+        assert_eq!(answer.block.as_deref(), Some("veto"));
+        assert_eq!(answer.context, ["first"]);
+    }
 }

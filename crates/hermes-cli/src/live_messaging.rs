@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use hermes_config::{extra_string, platform_token_or_extra, GatewayConfig, PlatformConfig};
+use hermes_core::session_topic::SessionChat;
 use hermes_core::{AgentError, ToolHandler};
 use hermes_gateway::gateway::GatewayConfig as RuntimeGatewayConfig;
 use hermes_gateway::platforms::api_server::{ApiServerAdapter, ApiServerConfig};
@@ -27,7 +28,9 @@ use hermes_gateway::{
     evaluate_gateway_requirements, DmManager, Gateway, RequirementScope, RequirementSeverity,
     SessionManager,
 };
+use hermes_tools::agent_label::{agent_label, with_label};
 use hermes_tools::tools::messaging::SendMessageHandler;
+use hermes_tools::topic_store::{self, Sent};
 use hermes_tools::ToolRegistry;
 
 fn extra_bool(platform_cfg: &PlatformConfig, key: &str, default: bool) -> bool {
@@ -79,6 +82,17 @@ fn telegram_config_from_platform(platform_cfg: &PlatformConfig) -> Option<Telegr
     })
 }
 
+/// A Telegram adapter that talks to the Bot API server of the config.
+fn telegram_adapter(
+    telegram_cfg: TelegramConfig,
+    platform_cfg: Option<&PlatformConfig>,
+) -> Result<TelegramAdapter, hermes_core::GatewayError> {
+    match platform_cfg {
+        Some(platform_cfg) => TelegramAdapter::for_platform(telegram_cfg, platform_cfg),
+        None => TelegramAdapter::new(telegram_cfg),
+    }
+}
+
 /// Telegram adapter for `hermes-rs send`.
 ///
 /// The token comes from `TELEGRAM_BOT_TOKEN` (environment or `.env`, which the config
@@ -116,7 +130,7 @@ fn telegram_adapter_for_send_with_token(
                 .into(),
         )
     })?;
-    TelegramAdapter::new(telegram_cfg)
+    telegram_adapter(telegram_cfg, block)
         .map_err(|e| AgentError::Gateway(format!("telegram adapter init failed: {e}")))
 }
 
@@ -218,13 +232,105 @@ pub async fn send_telegram_text(
     Ok(ids)
 }
 
+/// The chat of `--to` in which `hermes-rs send --new-topic` creates its topic.
+///
+/// `session_topic` is the value of `HERMES_RS_SESSION_TOPIC`, set for an agent of a chat.
+pub fn new_topic_chat(to: &str, session_topic: Option<&str>) -> Result<String, AgentError> {
+    if session_topic.is_some() {
+        return Err(AgentError::Config(
+            "--new-topic is for a terminal session: this session belongs to a chat, send to its own topic"
+                .into(),
+        ));
+    }
+    let chat_id = parse_send_target(to)?;
+    // The id of a group is negative, a channel has a name: only a private chat is a positive number.
+    if !chat_id.parse::<i64>().is_ok_and(|id| id > 0) {
+        return Err(AgentError::Config(format!(
+            "--new-topic needs a private chat without THREAD_ID, telegram:CHAT_ID, not '{to}'"
+        )));
+    }
+    Ok(chat_id)
+}
+
+/// Create the topic `name` in the private chat `chat_id` and send `text` into it.
+///
+/// Returns the address of the topic, `telegram:CHAT_ID:THREAD_ID`, and the ids of the messages.
+pub async fn send_to_new_topic(
+    adapter: &TelegramAdapter,
+    chat_id: &str,
+    name: &str,
+    text: &str,
+) -> Result<(String, Vec<i64>), AgentError> {
+    let topic = hermes_gateway::tool_backends::create_private_topic(adapter, chat_id, name).await?;
+    let address = format!("telegram:{topic}");
+    // The topic exists from here on: a retry must go into it and create no second one.
+    let ids = send_telegram_text(adapter, &address, text)
+        .await
+        .map_err(|e| {
+            AgentError::Gateway(format!("topic {address} is created, the text is not: {e}"))
+        })?;
+    Ok((address, ids))
+}
+
+/// The agent that runs `hermes-rs send`. A person in a shell is no agent.
+pub struct SendingAgent {
+    chat: SessionChat,
+    label: String,
+}
+
+impl SendingAgent {
+    pub fn from_env() -> Option<Self> {
+        let chat = SessionChat::from_env()?;
+        let label = agent_label(&chat);
+        Some(Self { chat, label })
+    }
+
+    /// Call before a topic is created and keep the answer until the topic is saved. A chat has
+    /// one topic: a reply in a second one would reach no chat.
+    pub fn one_new_topic(&self) -> Result<Option<std::fs::File>, AgentError> {
+        topic_store::one_new_topic(&self.chat)
+    }
+
+    /// `text` with the mark of the agent.
+    pub fn mark(&self, text: &str) -> String {
+        with_label(&self.label, text)
+    }
+
+    /// Save the sent message, so that a reply in the topic reaches this chat. The message is in
+    /// Telegram already: a failure here is a line on stderr and no error of the command.
+    pub fn save(self, address: &str, message_ids: Vec<i64>, text: String) {
+        let address = address.strip_prefix("telegram:").unwrap_or(address);
+        let sent = Sent {
+            address: address.to_string(),
+            author: self.label,
+            message_ids,
+            text,
+        };
+        match topic_store::record_from_command(&self.chat, sent) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("note: a reply in telegram:{address} does not reach this session");
+            }
+            Err(e) => {
+                eprintln!("note: a reply in telegram:{address} does not reach this session: {e}")
+            }
+        }
+    }
+}
+
 pub(crate) fn register_live_send_message_tool(registry: &ToolRegistry, gateway: Arc<Gateway>) {
+    register_sender(registry, gateway, None);
+}
+
+fn register_sender(registry: &ToolRegistry, gateway: Arc<Gateway>, private_chat: Option<String>) {
     let handler = SendMessageHandler::new(Arc::new(
         hermes_gateway::tool_backends::GatewayMessagingBackend::new(gateway),
-    ));
+    ))
+    .with_private_chat(private_chat);
     let schema = handler.schema();
     let name = schema.name.clone();
     let desc = schema.description.clone();
+    registry.deregister(&name);
     registry.register(
         name,
         "messaging",
@@ -254,7 +360,7 @@ async fn register_outbound_adapters(config: &GatewayConfig, gateway: &Arc<Gatewa
     if let Some(platform_cfg) = config.platforms.get("telegram") {
         if platform_cfg.enabled && !fatal_platforms.contains("telegram") {
             if let Some(telegram_cfg) = telegram_config_from_platform(platform_cfg) {
-                match TelegramAdapter::new(telegram_cfg) {
+                match telegram_adapter(telegram_cfg, Some(platform_cfg)) {
                     Ok(adapter) => {
                         gateway
                             .register_adapter("telegram", Arc::new(adapter))
@@ -689,12 +795,34 @@ pub async fn enable_live_messaging_tool(
         runtime_gateway_config,
     ));
 
-    let registered = register_outbound_adapters(config, &gateway).await;
+    let home = hermes_config::hermes_home();
+    let root = hermes_config::root_home(&home);
+    let mut bot = std::borrow::Cow::Borrowed(config);
+    if root != home && !config.platforms.contains_key("telegram") {
+        match hermes_config::load_user_config_file(&root.join("config.yaml")) {
+            Ok(mut shared) => {
+                if let Some(block) = shared.platforms.remove("telegram") {
+                    bot.to_mut().platforms.insert("telegram".into(), block);
+                }
+            }
+            Err(_) => tracing::warn!("Cannot load the shared Telegram configuration"),
+        }
+    }
+    let registered = register_outbound_adapters(&bot, &gateway).await;
     if registered.is_empty() {
         return 0;
     }
 
-    register_live_send_message_tool(tool_registry, gateway);
+    let private_chat = hermes_config::home_channels::home_channel(&bot, "telegram")
+        .map(|id| id.trim().trim_start_matches("telegram:").to_owned())
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            let [user] = bot.platforms.get("telegram")?.allowed_users.as_slice() else {
+                return None;
+            };
+            Some(user.trim().to_string())
+        });
+    register_sender(tool_registry, gateway, private_chat);
     registered.len()
 }
 
@@ -758,26 +886,60 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn live_send_message_override_dispatches_to_gateway() {
-        let registry = ToolRegistry::new();
-
-        let default_handler = SendMessageHandler::new(Arc::new(SignalMessagingBackend::new()));
-        let default_schema = default_handler.schema();
-        let default_name = default_schema.name.clone();
-        let default_desc = default_schema.description.clone();
+    /// `send_message` as the built-in tools leave it, before a gateway is there.
+    fn register_stub(registry: &ToolRegistry) {
+        let handler = SendMessageHandler::new(Arc::new(SignalMessagingBackend::new()));
+        let schema = handler.schema();
+        let name = schema.name.clone();
+        let description = schema.description.clone();
         registry.register(
-            default_name,
+            name,
             "messaging",
-            default_schema,
-            Arc::new(default_handler),
+            schema,
+            Arc::new(handler),
             Arc::new(|| true),
             vec![],
             true,
-            default_desc,
+            description,
             "💬",
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn the_live_send_message_replaces_the_stub_without_a_warning() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(file.reopen().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let log = || std::fs::read_to_string(file.path()).unwrap();
+
+        let registry = ToolRegistry::new();
+        register_stub(&registry);
+        let gateway = Arc::new(Gateway::new(
+            Arc::new(SessionManager::new(Default::default())),
+            DmManager::with_ignore_behavior(),
+            RuntimeGatewayConfig::default(),
+        ));
+        register_live_send_message_tool(&registry, gateway);
+        assert!(!log().contains("already registered"), "{}", log());
+
+        // The captured log does show a tool that is registered over another one.
+        register_stub(&registry);
+        assert!(
+            log().contains("Tool 'send_message' already registered"),
+            "{}",
+            log()
+        );
+    }
+
+    #[tokio::test]
+    async fn live_send_message_override_dispatches_to_gateway() {
+        let registry = ToolRegistry::new();
+        register_stub(&registry);
 
         let session_manager = Arc::new(SessionManager::new(Default::default()));
         let gateway = Arc::new(Gateway::new(
@@ -1002,6 +1164,34 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_bot_api_address_replaces_the_public_one() {
+        let base = |value: Option<&str>| {
+            let mut platform = PlatformConfig::default();
+            if let Some(value) = value {
+                platform.extra.insert("base_url".into(), json!(value));
+            }
+            hermes_gateway::platforms::telegram::telegram_api_base(&platform, "123456:tok")
+        };
+        assert_eq!(base(None), Ok(None));
+        assert_eq!(base(Some("  ")), Ok(None));
+        // A bare server address gets the `/bot` path of the Bot API.
+        let bare = Some("http://127.0.0.1:8081/bot123456:tok".to_string());
+        assert_eq!(base(Some("http://127.0.0.1:8081")), Ok(bare.clone()));
+        assert_eq!(base(Some(" http://127.0.0.1:8081/ ")), Ok(bare));
+        // A path of the operator is used as written.
+        assert_eq!(
+            base(Some("https://example.com/telegram/bot")),
+            Ok(Some("https://example.com/telegram/bot123456:tok".into()))
+        );
+        // Only HTTP: the token never goes to another scheme, and the error does not hold it.
+        for bad in ["ftp://example.com", "file:///tmp/x", "example.com"] {
+            let error = base(Some(bad)).unwrap_err();
+            assert!(error.contains("base_url"), "{error}");
+            assert!(!error.contains("tok"), "{error}");
+        }
+    }
+
+    #[test]
     fn telegram_config_from_platform_markdown_follows_html_and_explicit_switch() {
         let mut platform = PlatformConfig {
             token: Some("123456:tok".into()),
@@ -1049,6 +1239,243 @@ mod tests {
         assert_eq!(body["message_thread_id"], 42);
         assert_eq!(body["text"], "hello topic");
         assert!(body.get("parse_mode").is_none());
+    }
+
+    /// `hermes-rs send` of an agent: the text has the mark of the agent, the topic becomes the
+    /// topic of its chat, and the topic of another chat stays with that chat.
+    #[tokio::test]
+    async fn a_send_of_an_agent_is_marked_and_saved_for_its_chat_only() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sendMessage"))
+            .respond_with(sent_ok_response())
+            .mount(&server)
+            .await;
+        let home = tempfile::tempdir().unwrap();
+        let agent_of = |session: &str| {
+            let chat = SessionChat {
+                session: session.to_string(),
+                home: Some(home.path().to_path_buf()),
+                cwd: home.path().to_path_buf(),
+                telegram: false,
+                note_key: None,
+            };
+            let label = agent_label(&chat);
+            SendingAgent { chat, label }
+        };
+        let _open_a = topic_store::lock_chat(home.path(), "a").unwrap().unwrap();
+        let _open_b = topic_store::lock_chat(home.path(), "b").unwrap().unwrap();
+
+        for session in ["a", "b"] {
+            let agent = agent_of(session);
+            let text = agent.mark("done");
+            let ids = send_telegram_text(&telegram_adapter_on(&server), "telegram:42:7", &text)
+                .await
+                .unwrap();
+            agent.save("telegram:42:7", ids, text);
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["text"], "[master] done");
+        let store = topic_store::TopicStore::open(home.path()).unwrap();
+        assert_eq!(store.owner("42:7").unwrap().unwrap().session_id, "a");
+        let texts = |session: &str| -> Vec<String> {
+            let saved = store.recent(session, 10).unwrap();
+            saved.into_iter().map(|message| message.text).collect()
+        };
+        assert_eq!(texts("a"), ["[master] done"]);
+        assert!(texts("b").is_empty(), "{:?}", texts("b"));
+
+        // Two commands of one chat must not create two topics: the second one waits for the
+        // first, then learns the topic that the first one made.
+        let refused = agent_of("a").one_new_topic().unwrap_err().to_string();
+        assert!(refused.contains("telegram:42:7"), "{refused}");
+        let first = agent_of("b").one_new_topic().unwrap();
+        assert!(first.is_some());
+        let again = std::fs::File::open(home.path().join("locks/b.topic.lock")).unwrap();
+        assert!(matches!(
+            again.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[test]
+    fn a_new_topic_needs_the_root_of_a_private_chat() {
+        assert_eq!(
+            new_topic_chat("telegram:1234567890", None).unwrap(),
+            "1234567890"
+        );
+        for to in [
+            "telegram:1234567890:42",
+            "telegram:-1001234567890",
+            "telegram:@channel",
+            "slack:C1",
+        ] {
+            assert!(new_topic_chat(to, None).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn an_agent_of_a_chat_gets_no_second_topic() {
+        for topic in ["telegram:1234567890:42", ""] {
+            let error = new_topic_chat("telegram:1234567890", Some(topic))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--new-topic"), "{error}");
+        }
+    }
+
+    async fn mount_answer(
+        server: &wiremock::MockServer,
+        method_path: &str,
+        answer: wiremock::ResponseTemplate,
+    ) {
+        use wiremock::matchers::{method, path};
+        wiremock::Mock::given(method("POST"))
+            .and(path(method_path))
+            .respond_with(answer)
+            .mount(server)
+            .await;
+    }
+
+    fn topic_created_response() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true,
+            "result": {"message_thread_id": 42, "name": "Build", "icon_color": 7322096}
+        }))
+    }
+
+    fn refused_response(description: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false, "error_code": 400, "description": description
+        }))
+    }
+
+    #[tokio::test]
+    async fn profile_creates_and_reuses_private_topic() {
+        let server = wiremock::MockServer::start().await;
+        mount_answer(
+            &server,
+            "/bot123456:test/createForumTopic",
+            topic_created_response(),
+        )
+        .await;
+        mount_answer(&server, "/bot123456:test/sendMessage", sent_ok_response()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profiles/coder");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(dir.path().join("config.yaml"), format!(
+            "platforms:\n  telegram:\n    enabled: true\n    token: '123456:test'\n    allowed_users: ['42']\n    base_url: '{}'\n", server.uri()
+        )).unwrap();
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let previous = std::env::var_os("HERMES_HOME");
+        std::env::set_var("HERMES_HOME", &profile);
+        let registry = ToolRegistry::new();
+        let count = enable_live_messaging_tool(&GatewayConfig::default(), &registry).await;
+        let call = |session: &str, args| {
+            hermes_core::session_scope::SESSION.scope(
+                session.to_string(),
+                registry.dispatch_async("send_message", args),
+            )
+        };
+        let first = call(
+            "chat",
+            json!({"platform":"telegram","recipient":"42","new_topic":"Build","message":"start"}),
+        )
+        .await;
+        let second = call(
+            "chat::subagent-1",
+            json!({"platform":"telegram","message":"done"}),
+        )
+        .await;
+        match previous {
+            Some(home) => std::env::set_var("HERMES_HOME", home),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
+        assert_eq!(count, 1);
+        for output in [first, second] {
+            assert!(output.contains("delivered"), "{output}");
+            assert!(output.contains("telegram:42:42"), "{output}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["message_thread_id"], 42);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_topic_gets_the_text_and_its_address_is_returned() {
+        let server = wiremock::MockServer::start().await;
+        mount_answer(&server, "/createForumTopic", topic_created_response()).await;
+        mount_answer(&server, "/sendMessage", sent_ok_response()).await;
+
+        let (address, ids) = send_to_new_topic(
+            &telegram_adapter_on(&server),
+            "1234567890",
+            " Build ",
+            "started",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(address, "telegram:1234567890:42");
+        assert_eq!(ids.len(), 1);
+        let requests = server.received_requests().await.unwrap();
+        let bodies: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["name"], "Build");
+        assert_eq!(bodies[1]["message_thread_id"], 42);
+        assert_eq!(bodies[1]["text"], "started");
+    }
+
+    #[tokio::test]
+    async fn without_a_topic_nothing_goes_to_the_root_of_the_chat() {
+        for name in ["Build", " "] {
+            let server = wiremock::MockServer::start().await;
+            let refused = refused_response("Bad Request: the chat is not a forum");
+            mount_answer(&server, "/createForumTopic", refused).await;
+            mount_answer(&server, "/sendMessage", sent_ok_response()).await;
+
+            let result =
+                send_to_new_topic(&telegram_adapter_on(&server), "1234567890", name, "started")
+                    .await;
+
+            assert!(result.is_err(), "name {name:?}");
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                requests.iter().all(|r| r.url.path() != "/sendMessage"),
+                "name {name:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_names_the_topic_that_exists_already() {
+        let server = wiremock::MockServer::start().await;
+        mount_answer(&server, "/createForumTopic", topic_created_response()).await;
+        let refused = refused_response("Bad Request: message is too strange");
+        mount_answer(&server, "/sendMessage", refused).await;
+
+        let error = send_to_new_topic(
+            &telegram_adapter_on(&server),
+            "1234567890",
+            "Build",
+            "started",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("telegram:1234567890:42"), "{error}");
     }
 
     #[tokio::test]

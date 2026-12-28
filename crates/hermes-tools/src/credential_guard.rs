@@ -59,11 +59,11 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
     vec![
         (
             "Private key",
-            Regex::new(r"(?i)-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----").unwrap(),
+            Regex::new(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap(),
         ),
         (
             "API key (sk-)",
-            Regex::new(r"\bsk-[a-zA-Z0-9]{20,}\b").unwrap(),
+            Regex::new(r"\bsk-(?:[a-zA-Z0-9]{20,}|[a-zA-Z0-9]+-[a-zA-Z0-9_-]{20,})").unwrap(),
         ),
         (
             "API key (sk_live)",
@@ -71,15 +71,15 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
         ),
         (
             "GitHub token",
-            Regex::new(r"\bgh[ps]_[a-zA-Z0-9]{36,}\b").unwrap(),
+            Regex::new(r"\b(?:gh[pousr]_[a-zA-Z0-9]{36,}|github_pat_[a-zA-Z0-9_]{22,})").unwrap(),
+        ),
+        (
+            "Telegram bot token",
+            Regex::new(r"\b(?:bot)?\d{6,12}:[A-Za-z0-9_-]{30,}").unwrap(),
         ),
         (
             "AWS access key",
             Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
-        ),
-        (
-            "AWS secret key",
-            Regex::new(r"(?i)aws_secret_access_key\s*=\s*\S+").unwrap(),
         ),
         (
             "Google API key",
@@ -97,15 +97,49 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
             "JWT token",
             Regex::new(r"\beyJ[A-Za-z0-9-_]+\.eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\b").unwrap(),
         ),
-        (
-            "Password assignment",
-            Regex::new(r"(?i)(?:password|passwd|pwd)\s*[:=]\s*\S+").unwrap(),
-        ),
-        (
-            "Generic secret assignment",
-            Regex::new(r"(?i)(?:secret|token|api_key|apikey|access_key)\s*[:=]\s*\S{8,}").unwrap(),
-        ),
     ]
+});
+
+/// The start of an assignment to a secret: `password = `, `token: `. The value comes after it.
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)(?: (aws_secret_access_key) | (password|passwd|pwd)
+            | secret|token|api_key|apikey|access_key ) \s* [:=] =* >? \s*",
+    )
+    .unwrap()
+});
+
+/// A string literal. A single quote also starts a lifetime, so its text has no space or comma.
+static LITERAL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^'\s,]*)'|`([^`]*)`"#).unwrap());
+
+/// The literal after this text is the name of a secret or an error text, not its value:
+/// `environ["`, `env::var("`, `.expect("`.
+static LOOKUP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:\w\[|\b(?:\w*env|var|var_os|get|expect)\()$").unwrap());
+
+/// A whole literal that stands for a value: `${NAME}`, `{name}`, `<name>`.
+static PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\$[A-Za-z_]\w*|\$?\{[\w.:]*\}|<[\w .-]+>)$").unwrap());
+
+/// An unquoted value that is code: a type, a call, a path, a variable or the next key.
+static CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)^(?:
+            : # `token::Kind`
+            | \{[\w.:]*\}(?:\W|$) | <[\w\x20.-]+>
+            | \$(?:[A-Za-z_(]|\{[A-Za-z_]\w*\})
+            | [A-Za-z_-]+:(?:\s|$)
+            | [&*]*(?:'\w+\s+)?(?:(?:mut|dyn|new|await)\s+)?(?:
+                (?:String|str|string|bool|boolean|bytes|int|number|any|[iu](?:8|16|32|64|128|size)
+                    |None|null|nil|true|false)(?:\W|$)
+                | [A-Za-z_]\w*(?:(?:::|\.|->|\?\.)[A-Za-z_]\w*)*!?[(\[<]
+                | [A-Za-z_]+(?:(?:::|\.|->|\?\.)[A-Za-z_]+)+(?:\W|$)
+                | (?i:[A-Za-z_]*(?:password|passwd|pwd|secret|token|key))(?:\W|$)
+            )
+        )",
+    )
+    .unwrap()
 });
 
 // ---------------------------------------------------------------------------
@@ -382,7 +416,84 @@ pub fn detect_secrets(content: &str) -> Option<&'static str> {
             return Some(name);
         }
     }
-    None
+    ASSIGNMENT.captures_iter(content).find_map(|found| {
+        // Only a password can be short or hold spaces.
+        let (name, any_text) = if found.get(1).is_some() {
+            ("AWS secret key", true)
+        } else if found.get(2).is_some() {
+            ("Password assignment", true)
+        } else {
+            ("Generic secret assignment", false)
+        };
+        let start = found.get(0)?.end();
+        let line = content[start..].lines().next().unwrap_or_default();
+        let spaced = content[..start].ends_with(char::is_whitespace);
+        is_secret_value(line, any_text, spaced).then_some(name)
+    })
+}
+
+/// Whether the text after `password = ` holds a secret. Text that is not clearly code counts as
+/// one. `spaced`: a space stands before the value, as in code and not in `Password=abc;`.
+fn is_secret_value(line: &str, any_text: bool, spaced: bool) -> bool {
+    const MIN_LEN: usize = 8;
+    let has_text = |text: &str| text.contains(char::is_alphanumeric);
+    let long_enough = |text: &str| any_text || text.chars().count() >= MIN_LEN;
+
+    let value = first_value(line);
+    for found in LITERAL.captures_iter(value) {
+        let (Some(whole), Some(text)) = (found.get(0), found.iter().skip(1).flatten().next())
+        else {
+            continue;
+        };
+        let (before, text) = (&value[..whole.start()], text.as_str());
+        // `the value from "Settings"`: the quotes belong to a sentence.
+        let last_word = before
+            .trim_end()
+            .rsplit(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        let sentence = before.ends_with(char::is_whitespace)
+            && !last_word.is_empty()
+            && !matches!(last_word, "or" | "else");
+        if has_text(text)
+            && long_enough(whole.as_str())
+            && (any_text || !text.contains(char::is_whitespace))
+            && !sentence
+            && !PLACEHOLDER.is_match(text)
+            && !LOOKUP.is_match(before)
+        {
+            return true;
+        }
+        if before.is_empty() {
+            return false;
+        }
+    }
+
+    let word = line.split_whitespace().next().unwrap_or_default();
+    // `token: value,` and `let token = value;`
+    let variable = spaced
+        && value.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+        && line[value.len()..].starts_with([',', ';', ')']);
+    has_text(word) && long_enough(word) && !variable && !CODE.is_match(value)
+}
+
+/// Cuts a line at the end of its first value: a separator, an outer bracket or a block after it.
+fn first_value(line: &str) -> &str {
+    let (mut depth, mut quoted, mut previous) = (0u32, false, ' ');
+    for (at, c) in line.char_indices() {
+        match c {
+            '"' | '`' => quoted = !quoted,
+            _ if quoted => {}
+            ',' | ';' | ')' | ']' | '}' if depth == 0 => return &line[..at],
+            '{' if depth == 0 && at > 0 && previous.is_whitespace() => return &line[..at],
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '>' if !matches!(previous, '-' | '=') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        previous = c;
+    }
+    line
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +670,83 @@ mod tests {
         assert!(detect_secrets("AKIAIOSFODNN7EXAMPLE").is_some());
         assert!(detect_secrets("Hello, world!").is_none());
         assert!(detect_secrets("fn main() { println!(\"hello\"); }").is_none());
+    }
+
+    /// Code that names a secret but does not hold one.
+    #[test]
+    fn plain_code_is_not_a_secret() {
+        for code in [
+            "token: Option<String>,",
+            "password: &str,",
+            "password: &'a str",
+            "password: String,",
+            "password: bool,",
+            "password: string;",
+            "let api_key = config.api_key.clone();",
+            "let token = self.get_access_token().await?;",
+            "token: token.into(),",
+            "api_key=api_key,",
+            "self.password = password",
+            "password = os.environ[\"DB_PASSWORD\"]",
+            "let token = std::env::var(\"TELEGRAM_BOT_TOKEN\")",
+            "$password = $request->password;",
+            "format!(\"token={token}&type={kind}\")",
+            "TOKEN=<token>",
+            "password: ${DB_PASSWORD}",
+            "password = \"\"",
+            "password: ***",
+            "if password == other.password {",
+            "use crate::token::TokenKind;",
+            "let token = CancellationToken::new();",
+            "let token = response;",
+            "Login { password: value, user }",
+            "fn send(token: &str, name = \"telegram-bot\")",
+            "token: taken from \"BotFather\"",
+            "password = \"<password>\"",
+            "token:\n    description: the key of the bot",
+        ] {
+            assert_eq!(detect_secrets(code), None, "{code}");
+        }
+    }
+
+    /// The keys are joined here from parts, so this file holds none.
+    #[test]
+    fn real_keys_are_found() {
+        let body = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf6h";
+        for secret in [
+            format!("-----BEGIN {} PRIVATE KEY-----", "OPENSSH"),
+            format!("-----BEGIN {} PRIVATE KEY-----", "ENCRYPTED"),
+            format!("-----BEGIN PGP {} KEY BLOCK-----", "PRIVATE"),
+            format!("sk-{}-{body}", "ant-api03"),
+            format!("sk-{}-{body}", "proj"),
+            format!("gho_{body}"),
+            format!("ghu_{body}"),
+            format!("ghr_{body}"),
+            format!("github_{}_{body}", "pat"),
+            format!("{}:{}", 123456789, &body[..35]),
+            format!(
+                "https://api.example.com/bot{}:{}/getMe",
+                123456789,
+                &body[..35]
+            ),
+            format!("let token: String = \"{body}\".into();"),
+            format!("token: Option<&str> = Some(\"{body}\")"),
+            format!("let token = String::from(\"{body}\");"),
+            format!("fn login(token: &str, api_key = \"{body}\")"),
+            format!("password: str = \"{}\"", "hunter2"),
+            format!("password: {}", "hunter2"),
+            format!("password == \"{}\"", "hunter2"),
+            format!("api_key: {body}="),
+            format!("let token =\n    \"{body}\";"),
+            format!("token = os.getenv(\"TOKEN\", \"{body}\")"),
+            format!("token = process.env.TOKEN || \"{body}\""),
+            format!("password: ${{DB_PASSWORD:-{}}}", "hunter2"),
+            format!("Server=db;Password={};", "letmein"),
+            format!("password = \"{}\"", "correct horse"),
+            format!("aws_secret_access_key = {body}"),
+        ] {
+            assert!(detect_secrets(&secret).is_some(), "{secret}");
+        }
     }
 
     #[test]

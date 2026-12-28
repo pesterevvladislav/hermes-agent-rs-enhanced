@@ -943,6 +943,7 @@ async fn cancelled_call_is_timed_from_the_spawn(stream: bool) {
         mode: "plan".into(),
         tools: vec!["read_file".into()],
         read_only_commands: false,
+        only: None,
     });
 
     let interrupter = async {
@@ -1135,6 +1136,106 @@ async fn command_hooks_refuse_a_tool_and_add_context_to_a_user_message() {
             .any(|m| m.role == MessageRole::System
                 && m.content.as_deref() == Some("remember the rule")));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The log holds the whole text of a turn
+// ---------------------------------------------------------------------------
+
+fn logged_agent(
+    home: &tempfile::TempDir,
+    calls: &[(&str, &str, &str)],
+    tools: Vec<(&str, Handler)>,
+    interrupt: InterruptController,
+) -> AgentLoop {
+    let (provider, _requests) = ScriptedProvider::new(calls);
+    AgentLoop::with_interrupt(
+        AgentConfig {
+            hermes_home: Some(home.path().to_string_lossy().into_owned()),
+            skip_memory: true,
+            system_prompt: Some("Системный текст: отвечай кратко.".to_string()),
+            ..AgentConfig::default()
+        },
+        Arc::new(registry_with(tools)),
+        Arc::new(provider),
+        interrupt,
+    )
+}
+
+#[tokio::test]
+async fn the_log_holds_the_whole_text_of_a_turn() {
+    let home = tempfile::tempdir().unwrap();
+    // Longer than the 300 characters of the short form of a call.
+    let args = serde_json::json!({ "path": "/tmp/файл.txt", "note": "я".repeat(400) }).to_string();
+    // 100 KB: the end mark shows that nothing was cut.
+    let output = format!("{}\nКОНЕЦ ВЫВОДА", "ж".repeat(50_000));
+    let question = "Первая строка вопроса\nвторая строка вопроса";
+
+    for stream in [false, true] {
+        let output_of_tool = output.clone();
+        let handler: Handler = Arc::new(move |_| Ok(output_of_tool.clone()));
+        let agent = logged_agent(
+            &home,
+            &[("c1", "read_file", &args)],
+            vec![("read_file", handler)],
+            InterruptController::new(),
+        );
+        let messages = vec![Message::user(question)];
+        let (result, log) = if stream {
+            super::stream_interrupt_tests::logged(agent.run_stream(
+                messages,
+                None,
+                Some(Box::new(|_chunk| {})),
+            ))
+            .await
+        } else {
+            super::stream_interrupt_tests::logged(agent.run(messages, None)).await
+        };
+        result.unwrap();
+
+        let has = |text: &str, what: &str| {
+            assert!(log.contains(text), "stream={stream}: no {what} in the log");
+        };
+        has(&format!("text={question}"), "user message");
+        has("Системный текст: отвечай кратко.", "system text");
+        has(&format!("arguments={args}"), "arguments of the call");
+        has(&format!("result={output}"), "result of the call");
+        has("text=done", "answer of the model");
+    }
+}
+
+#[tokio::test]
+async fn the_log_holds_a_call_that_an_interrupt_cancelled() {
+    let home = tempfile::tempdir().unwrap();
+    let interrupt = InterruptController::new();
+    let stop = interrupt.clone();
+    let stopper: Handler = Arc::new(move |_| {
+        stop.interrupt(None);
+        Ok("stopped".to_string())
+    });
+    let never: Handler = Arc::new(|_| Ok("ran".to_string()));
+    let args = serde_json::json!({ "command": "echo не запущено" }).to_string();
+    let agent = logged_agent(
+        &home,
+        &[("c1", "stopper", "{}"), ("c2", "terminal", &args)],
+        vec![("stopper", stopper), ("terminal", never)],
+        interrupt,
+    );
+
+    let (result, log) =
+        super::stream_interrupt_tests::logged(agent.run(vec![Message::user("go")], None)).await;
+
+    assert_cancelled_result(&result.unwrap(), "c2", "terminal");
+    let row = |mark: &str| {
+        log.lines()
+            .find(|row| row.contains(mark) && row.contains("tool=terminal"))
+            .unwrap_or_else(|| panic!("no `{mark}` row of the terminal call:\n{log}"))
+            .to_string()
+    };
+    assert!(row("tool call not started").contains(&format!("arguments={args}")));
+    assert!(row("tool result").contains(
+        "result=[Tool execution cancelled — terminal was abandoned: interrupt requested]"
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -668,7 +668,7 @@ mod tests {
             .as_deref()
             .is_some_and(|d| d.contains("hermes-rs")));
         assert!(skill_version(BUILTIN_HERMES_AGENT_SKILL).is_some());
-        assert!(body.contains("hermes-rs send --to telegram:"));
+        assert!(body.contains("send_message"));
     }
 
     #[test]
@@ -970,6 +970,6 @@ mod tests {
         let skill = store.load("hermes-agent").await.unwrap().expect("found");
 
         assert_eq!(skill.name, "hermes-agent");
-        assert!(skill.content.contains("hermes-rs send"));
+        assert!(skill.content.contains("send_message"));
     }
 }

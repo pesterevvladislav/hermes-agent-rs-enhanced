@@ -220,6 +220,7 @@ async fn streaming_edits_one_message_and_ends_with_full_reply() {
             text: "hi".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         })
         .await
         .unwrap();
@@ -514,6 +515,7 @@ fn hello() -> IncomingMessage {
         text: "hi".into(),
         message_id: None,
         is_dm: true,
+        reply_to_message_id: None,
     }
 }
 
@@ -725,13 +727,17 @@ async fn several_pictures_go_out_as_one_album() {
         .collect();
 
     let (api, calls) = spawn_scripted_bot_api(|method, _| {
-        (method == "sendMediaGroup").then(|| (200, r#"{"ok":true,"result":[]}"#.to_string()))
+        let album = r#"{"ok":true,"result":[{"message_id":7},{"message_id":8}]}"#;
+        (method == "sendMediaGroup").then(|| (200, album.to_string()))
     })
     .await;
-    telegram_on(api)
+    let ids = telegram_on(api)
         .send_files("42", &files, Some("look"))
         .await
         .unwrap();
+    // A reply to a picture or to the file must find its sender.
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert_eq!(ids[..2], ["7", "8"]);
     let albums = bodies_of(&calls, "sendMediaGroup");
     assert_eq!(albums.len(), 1, "one album for two pictures");
     assert!(albums[0].contains("look") && albums[0].contains("b.jpg"));

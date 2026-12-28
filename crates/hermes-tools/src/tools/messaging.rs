@@ -17,6 +17,7 @@
 //! bare IDs), splits long messages at safe markdown boundaries, handles
 //! media attachments, and implements retry with fallback.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +26,12 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use hermes_core::session_topic::SessionChat;
 use hermes_core::{tool_schema, JsonSchema, ToolError, ToolHandler, ToolSchema};
+
+use crate::agent_label::{agent_label, with_label};
+use crate::credential_guard::CredentialGuard;
+use crate::topic_store::{self, Sent};
 
 // ---------------------------------------------------------------------------
 // Channel resolution
@@ -148,8 +154,48 @@ pub struct DeliveryResult {
     pub status: DeliveryStatus,
     /// Number of message chunks sent (for split messages).
     pub chunks_sent: usize,
+    /// The ids of the sent messages, when the backend gives them.
+    #[serde(default)]
+    pub message_ids: Vec<i64>,
     /// Error message if failed.
     pub error: Option<String>,
+}
+
+/// The `message_ids` in the answer of a backend.
+fn message_ids(answer: &str) -> Vec<i64> {
+    let answer: Value = serde_json::from_str(answer).unwrap_or_default();
+    let ids = answer["message_ids"].as_array();
+    ids.into_iter()
+        .flatten()
+        .filter_map(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()))
+        .collect()
+}
+
+/// Save the Telegram messages of an agent, so that a reply to one of them finds the agent.
+/// The message is in the chat already: a failed save is a log line, not an error of the send.
+fn remember_sent(
+    chat: &SessionChat,
+    author: &str,
+    address: &str,
+    message_ids: Vec<i64>,
+    text: String,
+) {
+    if message_ids.is_empty() {
+        return;
+    }
+    let sent = Sent {
+        address: address.to_string(),
+        author: author.to_string(),
+        message_ids,
+        text,
+    };
+    match topic_store::record(chat, &sent) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(address = %sent.address, "a reply in this topic does not reach the chat");
+        }
+        Err(e) => tracing::warn!("cannot save a sent Telegram message: {e}"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,6 +213,10 @@ pub enum DeliveryStatus {
 /// and platform adapters. The tool layer only sees this trait.
 #[async_trait]
 pub trait MessagingBackend: Send + Sync {
+    async fn create_topic(&self, _chat: &str, _name: &str) -> Result<String, ToolError> {
+        Err(ToolError::ExecutionFailed("Telegram is unavailable".into()))
+    }
+
     /// Send a text message to a recipient on a platform.
     async fn send(
         &self,
@@ -197,6 +247,7 @@ pub trait MessagingBackend: Send + Sync {
             chat_id: channel.chat_id.clone(),
             status,
             chunks_sent: 1,
+            message_ids: message_ids(&result),
             error: None,
         })
     }
@@ -336,6 +387,7 @@ impl Default for SendMessageConfig {
 
 /// Tool for sending messages across platforms.
 pub struct SendMessageHandler {
+    private_chat: Option<String>,
     backend: Arc<dyn MessagingBackend>,
     config: SendMessageConfig,
 }
@@ -343,13 +395,23 @@ pub struct SendMessageHandler {
 impl SendMessageHandler {
     pub fn new(backend: Arc<dyn MessagingBackend>) -> Self {
         Self {
+            private_chat: None,
             backend,
             config: SendMessageConfig::default(),
         }
     }
 
     pub fn with_config(backend: Arc<dyn MessagingBackend>, config: SendMessageConfig) -> Self {
-        Self { backend, config }
+        Self {
+            backend,
+            config,
+            private_chat: None,
+        }
+    }
+
+    pub fn with_private_chat(mut self, chat: Option<String>) -> Self {
+        self.private_chat = chat;
+        self
     }
 
     /// Deliver a message with retry and optional fallback.
@@ -368,6 +430,7 @@ impl SendMessageHandler {
         };
 
         let mut delivered = 0;
+        let mut ids = Vec::new();
         let mut last_error: Option<String> = None;
 
         'parts: for (i, chunk) in chunks.iter().enumerate() {
@@ -379,8 +442,17 @@ impl SendMessageHandler {
                     .send(&channel.platform, &channel.chat_id, chunk)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(answer) => {
+                        if serde_json::from_str::<Value>(&answer)
+                            .ok()
+                            .is_some_and(|v| v["status"] == "pending")
+                        {
+                            return Err(ToolError::ExecutionFailed(
+                                "Delivery not confirmed".into(),
+                            ));
+                        }
                         delivered += 1;
+                        ids.extend(message_ids(&answer));
                         break;
                     }
                     Err(e) => {
@@ -425,6 +497,7 @@ impl SendMessageHandler {
             chat_id: channel.chat_id.clone(),
             status,
             chunks_sent: delivered,
+            message_ids: ids,
             error: if status != DeliveryStatus::Delivered {
                 last_error
             } else {
@@ -478,24 +551,80 @@ impl SendMessageHandler {
 #[async_trait]
 impl ToolHandler for SendMessageHandler {
     async fn execute(&self, params: Value) -> Result<String, ToolError> {
-        let message = params
-            .get("message")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidParams("Missing 'message' parameter".into()))?;
-
-        if message.trim().is_empty() {
-            return Err(ToolError::InvalidParams("Message cannot be empty".into()));
+        use crate::topic_store::{one_new_topic, TopicStore};
+        use hermes_core::session_topic::{current_session_topic, send_address};
+        let invalid = |s: &str| ToolError::InvalidParams(s.into());
+        let failed = |e: hermes_core::AgentError| ToolError::ExecutionFailed(e.to_string());
+        let mut params = params;
+        let session = SessionChat::current();
+        let mut bound = current_session_topic();
+        let telegram = params["platform"]
+            .as_str()
+            .is_some_and(|p| p.eq_ignore_ascii_case("telegram"))
+            || ["channel", "recipient"].iter().any(|k| {
+                params[*k]
+                    .as_str()
+                    .is_some_and(|s| s.trim().to_lowercase().starts_with("telegram:"))
+            });
+        if params.get("channel").is_some() && params.get("recipient").is_some() {
+            return Err(invalid("Use channel or recipient, not both"));
+        }
+        if telegram {
+            if let Some(id) = params["recipient"].as_i64() {
+                params["recipient"] = json!(id.to_string());
+            }
+        }
+        if telegram && bound.is_none() {
+            if let Some(chat) = &session {
+                let home = chat.home.clone().unwrap_or_else(hermes_config::hermes_home);
+                match TopicStore::open(&home).and_then(|store| store.topics_of(chat.chat_id())) {
+                    Ok(mut topics) => bound = topics.pop().map(|t| format!("telegram:{t}")),
+                    Err(e) if self.private_chat.is_some() => return Err(failed(e)),
+                    Err(e) => {
+                        tracing::warn!("Cannot read the topic for an explicit destination: {e}")
+                    }
+                }
+            }
+        }
+        if telegram && params.get("recipient").is_none() && params.get("channel").is_none() {
+            params["recipient"] = json!(bound
+                .as_deref()
+                .ok_or_else(|| invalid("No session topic"))?);
+        }
+        if let (Some(platform), Some(address)) =
+            (params["platform"].as_str(), params["channel"].as_str())
+        {
+            if !address
+                .split_once(':')
+                .is_some_and(|(p, _)| p.eq_ignore_ascii_case(platform))
+            {
+                return Err(invalid("Conflicting channel and platform"));
+            }
+            params.as_object_mut().unwrap().remove("platform");
         }
 
         // Resolve the channel
+        let message = params["message"]
+            .as_str()
+            .ok_or_else(|| invalid("Missing 'message' parameter"))?;
+        if message.trim().is_empty() {
+            return Err(invalid("Message cannot be empty"));
+        }
         let channel = if let Some(platform) = params.get("platform").and_then(|v| v.as_str()) {
             let recipient = params
                 .get("recipient")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ToolError::InvalidParams("Missing 'recipient' parameter".into()))?;
+            let platform = platform.to_lowercase();
+            // A model often writes the whole address into `recipient`: the name of the platform
+            // is no part of the chat id.
+            let chat_id = match recipient.trim().split_once(':') {
+                Some((prefix, id)) if prefix.trim().to_lowercase() == platform => id.trim(),
+                _ => recipient,
+            };
             ResolvedChannel {
-                platform: platform.to_lowercase(),
-                chat_id: recipient.to_string(),
+                platform,
+                chat_id: chat_id.to_string(),
                 display_name: None,
             }
         } else if let Some(channel_ref) = params.get("channel").and_then(|v| v.as_str()) {
@@ -509,11 +638,114 @@ impl ToolHandler for SendMessageHandler {
         };
 
         let mut channel = channel;
-        if channel.platform == "telegram" {
-            use hermes_core::session_topic::{current_session_topic, send_address};
-            channel.chat_id = send_address(&channel.chat_id, current_session_topic().as_deref())
-                .map_err(ToolError::InvalidParams)?;
+        if channel.platform != "telegram"
+            && (params.get("new_topic").is_some() || params.get("thread_id").is_some())
+        {
+            return Err(invalid("Topic parameters require Telegram"));
         }
+        if channel.platform == "telegram" {
+            if let Some(value) = params.get("new_topic") {
+                let name = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+                    .ok_or_else(|| invalid("Invalid topic name"))?;
+                let chat = session
+                    .as_ref()
+                    .ok_or_else(|| invalid("No terminal session"))?;
+                let id = &channel.chat_id;
+                if bound.is_some()
+                    || chat.child_id().is_some()
+                    || params.get("thread_id").is_some()
+                    || params.get("file").is_some()
+                    || params.get("files").is_some()
+                    || self.private_chat.as_ref() != Some(id)
+                    || !id.parse::<i64>().is_ok_and(|n| n > 0)
+                {
+                    return Err(invalid("Create a topic only in the configured private chat of a new terminal session"));
+                }
+                let home = chat.home.clone().unwrap_or_else(hermes_config::hermes_home);
+                let owner = chat.clone();
+                let _lock = tokio::task::spawn_blocking(move || one_new_topic(&owner))
+                    .await
+                    .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?
+                    .map_err(failed)?
+                    .ok_or_else(|| invalid("Cannot lock the session topic"))?;
+                if !TopicStore::open(&home)
+                    .map_err(failed)?
+                    .topics_of(chat.chat_id())
+                    .map_err(failed)?
+                    .is_empty()
+                {
+                    return Err(invalid("Session already has a topic"));
+                }
+                let topic = self.backend.create_topic(id, name).await?;
+                if !crate::topic_store::is_private_topic(&topic)
+                    || !topic.starts_with(&format!("{id}:"))
+                {
+                    return Err(invalid("Unexpected Telegram topic"));
+                }
+                let claimed = TopicStore::open(&home)
+                    .and_then(|store| store.claim(&topic, chat.chat_id(), &home, &chat.cwd))
+                    .map_err(|e| {
+                        ToolError::ExecutionFailed(format!(
+                            "Created telegram:{topic}, binding failed: {e}"
+                        ))
+                    })?;
+                if !claimed {
+                    return Err(invalid("Topic already belongs to another session"));
+                }
+                channel.chat_id = topic;
+            } else if let Some(thread) = params.get("thread_id") {
+                let id = thread
+                    .as_i64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid("Invalid thread_id"))?;
+                if channel.chat_id.contains(':') || channel.chat_id.parse::<i64>().is_err() {
+                    return Err(invalid("thread_id requires a plain chat id"));
+                }
+                channel.chat_id = format!("{}:{id}", channel.chat_id);
+            }
+            channel.chat_id = send_address(&channel.chat_id, bound.as_deref())
+                .map_err(ToolError::InvalidParams)?;
+            if bound
+                .as_deref()
+                .is_some_and(|t| !t.is_empty() && t != format!("telegram:{}", channel.chat_id))
+            {
+                return Err(invalid("Destination differs from the session topic"));
+            }
+            if session.is_some() && channel.chat_id.parse::<i64>().is_ok_and(|n| n > 0) {
+                return Err(invalid("Use a private topic instead of the chat root"));
+            }
+            if bound.as_deref() == Some("") && topic_store::is_private_topic(&channel.chat_id) {
+                return Err(invalid("This Telegram session has no private topic"));
+            }
+            if bound.is_none() && params.get("new_topic").is_none() && session.is_some() {
+                if let Some(id) = &self.private_chat {
+                    if !channel.chat_id.starts_with(&format!("{id}:"))
+                        || !topic_store::is_private_topic(&channel.chat_id)
+                    {
+                        return Err(invalid("Expected a topic in the configured private chat"));
+                    }
+                    if let Some(chat) = &session {
+                        let home = chat.home.clone().unwrap_or_else(hermes_config::hermes_home);
+                        if TopicStore::open(&home)
+                            .map_err(failed)?
+                            .owner(&channel.chat_id)
+                            .map_err(failed)?
+                            .is_some_and(|o| o.session_id != chat.chat_id())
+                        {
+                            return Err(invalid("Topic belongs to another session"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // On Telegram the user sees which agent writes, and a reply finds that agent.
+        let sender = session
+            .filter(|_| channel.platform == "telegram")
+            .map(|chat| (agent_label(&chat), chat));
 
         // Handle file attachments
         let mut file_paths: Vec<String> = params
@@ -533,17 +765,41 @@ impl ToolHandler for SendMessageHandler {
             guard.check_read_access(std::path::Path::new(path))?;
         }
         if !file_paths.is_empty() {
+            // An upload publishes the file: what the agent may not read, it may not send.
+            // A link is judged by its own name and by the file behind it.
+            let guard = CredentialGuard::new();
+            for path in file_paths.iter().map(Path::new) {
+                guard.check_read_access(path)?;
+                crate::guarded_files::check_read_access(path)?;
+                if let Ok(target) = std::fs::canonicalize(path) {
+                    guard.check_read_access(&target)?;
+                }
+            }
             let caption = params.get("caption").and_then(|v| v.as_str());
+            let caption = match &sender {
+                Some((label, _)) => Some(with_label(label, caption.unwrap_or_default())),
+                None => caption.map(str::to_string),
+            };
             let file_result = self
                 .backend
-                .send_files(&channel.platform, &channel.chat_id, &file_paths, caption)
+                .send_files(
+                    &channel.platform,
+                    &channel.chat_id,
+                    &file_paths,
+                    caption.as_deref(),
+                )
                 .await;
 
+            if let (Ok(answer), Some((author, chat))) = (&file_result, &sender) {
+                let text = caption.unwrap_or_default();
+                remember_sent(chat, author, &channel.chat_id, message_ids(answer), text);
+            }
             return match file_result {
                 Ok(result) => Ok(json!({
                     "status": "delivered",
                     "platform": channel.platform,
                     "recipient": channel.chat_id,
+                    "channel": format!("{}:{}", channel.platform, channel.chat_id),
                     "type": "file",
                     "files": file_paths,
                     "result": result,
@@ -561,7 +817,16 @@ impl ToolHandler for SendMessageHandler {
         }
 
         // Deliver text message with retry
+        let marked = sender.as_ref().map(|(label, _)| with_label(label, message));
+        let message = marked.as_deref().unwrap_or(message);
         let result = self.deliver_with_retry(&channel, message).await?;
+        if let Some((author, chat)) = sender
+            .as_ref()
+            .filter(|_| result.status == DeliveryStatus::Delivered)
+        {
+            let ids = result.message_ids.clone();
+            remember_sent(chat, author, &channel.chat_id, ids, message.to_string());
+        }
 
         // Try fallback if needed
         let fallback_result = self.try_fallback(&channel, message, &result).await;
@@ -582,6 +847,9 @@ impl ToolHandler for SendMessageHandler {
             "status": format!("{:?}", final_status.status).to_lowercase(),
             "platform": final_status.platform,
             "recipient": final_status.chat_id,
+            "channel": format!("{}:{}", final_status.platform, final_status.chat_id),
+            "thread_id": final_status.chat_id.split_once(':').and_then(|(_, t)| t.parse::<i64>().ok()),
+            "message_ids": final_status.message_ids,
             "chunks_sent": final_status.chunks_sent,
             "error": final_status.error,
             "fallback_used": fallback_result.as_ref().map(|fb| fb.status == DeliveryStatus::Delivered).unwrap_or(false),
@@ -654,6 +922,8 @@ impl ToolHandler for SendMessageHandler {
             }),
         );
 
+        props.insert("thread_id".into(), json!({"type":"integer","minimum":1,"description":"Existing Telegram topic ID with a plain recipient."}));
+        props.insert("new_topic".into(), json!({"type":"string","description":"Title for the first report in a new private Telegram topic. Reuse the returned channel afterwards."}));
         tool_schema(
             "send_message",
             "Send a message or file to a recipient on any supported platform. \
@@ -893,6 +1163,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recipient_that_repeats_its_platform_is_the_same_chat() {
+        let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
+        for recipient in ["telegram:12345", "Telegram:12345", " telegram:12345 "] {
+            let result = handler
+                .execute(json!({
+                    "platform": "telegram",
+                    "recipient": recipient,
+                    "message": "Hello!"
+                }))
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(v["recipient"], "12345", "{recipient}");
+        }
+    }
+
+    #[tokio::test]
     async fn handler_send_with_channel_ref() {
         let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
         let result = handler
@@ -940,6 +1227,33 @@ mod tests {
         let v: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(v["status"], "delivered");
         assert_eq!(v["type"], "file");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_credential_file_is_never_uploaded() {
+        let folder = tempfile::tempdir().unwrap();
+        let secret = folder.path().join(".env");
+        std::fs::write(&secret, "TOKEN=x").unwrap();
+        let link = folder.path().join("notes.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let plain = folder.path().join("plain.txt");
+        std::fs::write(&plain, "x").unwrap();
+        let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
+        let send = |files: Value| {
+            handler.execute(json!({
+                "platform": "telegram",
+                "recipient": "12345",
+                "message": "See attached",
+                "files": files,
+            }))
+        };
+
+        for files in [json!([secret]), json!([plain, link])] {
+            let refused = send(files).await.unwrap_err().to_string();
+            assert!(refused.contains("protected"), "{refused}");
+        }
+        assert!(send(json!([plain])).await.is_ok());
     }
 
     #[tokio::test]
@@ -1116,6 +1430,83 @@ mod tests {
         assert_eq!(sent.len(), 1);
     }
 
+    /// A reply to any message of a sub-agent finds that sub-agent: the second part of a long
+    /// text and a file too.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the lock keeps HERMES_HOME for this test until it ends
+    async fn a_message_that_cannot_be_saved_is_still_reported_as_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::approval::HomeScope::set(dir.path());
+        // The database cannot be opened: its name is taken by a folder.
+        std::fs::create_dir(dir.path().join("telegram_topics.db")).unwrap();
+        let handler = SendMessageHandler::new(Arc::new(Ids));
+        let params = json!({"platform": "telegram", "recipient": "42:7", "message": "done"});
+        let answer = hermes_core::session_scope::SESSION
+            .scope("a".to_string(), handler.execute(params))
+            .await
+            .unwrap();
+        // An error here makes the agent send the same text a second time.
+        assert!(answer.contains("delivered"), "{answer}");
+    }
+
+    /// A backend that gives the ids of the sent messages, as Telegram does.
+    struct Ids;
+
+    #[async_trait]
+    impl MessagingBackend for Ids {
+        async fn send(&self, _: &str, _: &str, _: &str) -> Result<String, ToolError> {
+            Ok(r#"{"message_ids":["10","11"]}"#.into())
+        }
+        async fn send_files(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[String],
+            _: Option<&str>,
+        ) -> Result<String, ToolError> {
+            Ok(r#"{"message_ids":["12","13"]}"#.into())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the lock keeps HERMES_HOME for this test until it ends
+    async fn a_reply_to_a_part_or_a_file_finds_the_agent_that_sent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::approval::HomeScope::set(dir.path());
+        let _open = topic_store::lock_chat(dir.path(), "a").unwrap().unwrap();
+        let file = dir.path().join("plan.txt");
+        std::fs::write(&file, "x").unwrap();
+        let handler = SendMessageHandler::new(Arc::new(Ids));
+        let send = async {
+            for extra in [json!({}), json!({"file": file, "caption": "plan"})] {
+                let mut params =
+                    json!({"platform": "telegram", "recipient": "42:7", "message": "done"});
+                params
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                handler.execute(params).await.unwrap();
+            }
+        };
+        hermes_core::session_scope::SESSION
+            .scope("a::subagent-1".to_string(), send)
+            .await;
+
+        let store = topic_store::TopicStore::open(dir.path()).unwrap();
+        for id in [10, 11, 12, 13] {
+            let child = store.child_of("42:7", id).unwrap();
+            assert_eq!(child.as_deref(), Some("subagent-1"), "message {id}");
+        }
+        let texts: Vec<String> = store
+            .recent("a", 10)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        assert_eq!(texts, ["[subagent] done", "[subagent] plan"]);
+    }
+
     /// A text with a hole in the middle is worse than a text that ends early.
     #[tokio::test]
     async fn no_part_is_sent_after_a_failed_part() {
@@ -1125,6 +1516,72 @@ mod tests {
         assert_eq!(result["status"], "partiallydelivered");
         assert_eq!(result["chunks_sent"], 1);
         assert_eq!(sent.len(), 3, "part 1, then part 2 two times");
+    }
+
+    #[tokio::test]
+    async fn one_topic_survives_first_delivery_failure() {
+        struct Bot(AtomicU32);
+        #[async_trait]
+        impl MessagingBackend for Bot {
+            async fn create_topic(&self, chat: &str, name: &str) -> Result<String, ToolError> {
+                assert_eq!((chat, name), ("42", "Build"));
+                tokio::task::yield_now().await;
+                Ok("42:7".into())
+            }
+            async fn send(&self, _: &str, to: &str, _: &str) -> Result<String, ToolError> {
+                assert_eq!(to, "42:7");
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(ToolError::Timeout("lost reply".into()));
+                }
+                Ok(json!({"status":"sent","message_ids":[11]}).to_string())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::approval::HomeScope::set(home.path());
+        let handler = SendMessageHandler::new(Arc::new(Bot(AtomicU32::new(0))))
+            .with_private_chat(Some("42".into()));
+        let call = |session: &str, params| {
+            hermes_core::session_scope::SESSION.scope(session.to_string(), handler.execute(params))
+        };
+        let first =
+            json!({"platform":"telegram","recipient":"42","new_topic":"Build","message":"start"});
+        let (a, b) = tokio::join!(call("chat", first.clone()), call("chat", first));
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+        let result: Value = serde_json::from_str(&a.or(b).unwrap()).unwrap();
+        assert_eq!(result["channel"], "telegram:42:7");
+        assert_eq!(result["status"], "failed");
+        let follow = json!({"platform":"telegram","message":"done"});
+        let result: Value =
+            serde_json::from_str(&call("chat::subagent-1", follow).await.unwrap()).unwrap();
+        assert_eq!(result["message_ids"], json!([11]));
+        for params in [
+            json!({"channel":"telegram:42:7","message":"foreign"}),
+            json!({"platform":"telegram","recipient":"42","message":"root"}),
+            json!({"platform":"telegram","recipient":"42","new_topic":"x","thread_id":7,"message":"conflict"}),
+            json!({"platform":"telegram","recipient":"43","new_topic":"x","message":"wrong chat"}),
+        ] {
+            assert!(call("other", params).await.is_err());
+        }
+        assert!(
+            call("chat", json!({"channel":"telegram:42:8","message":"other"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_thread_is_part_of_destination() {
+        let handler = SendMessageHandler::new(Arc::new(MockMessagingBackend::new()));
+        let params = json!({"platform":"telegram","recipient":42,"thread_id":7,"message":"hi"});
+        let answer = handler.execute(params.clone()).await.unwrap();
+        let result: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(result["recipient"], "42:7");
+        let other = hermes_core::session_topic::scope_session_topic(
+            Some("telegram:42:8".into()),
+            handler.execute(params),
+        )
+        .await;
+        assert!(other.is_err());
     }
 
     #[tokio::test]

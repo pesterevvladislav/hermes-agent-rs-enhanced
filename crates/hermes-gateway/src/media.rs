@@ -80,15 +80,11 @@ impl MediaCache {
             ))
         })?;
 
-        let client = reqwest::Client::builder().build().map_err(|e| {
-            GatewayError::ConnectionFailed(format!("Failed to build HTTP client: {}", e))
-        })?;
-
         Ok(Self {
             cache_dir,
             max_size: config.max_size,
             ttl_seconds: config.ttl_seconds,
-            client,
+            client: hermes_tools::net::shared_client(),
         })
     }
 
@@ -295,9 +291,111 @@ impl MediaCache {
     }
 }
 
+/// The most photos that the registry keeps; the oldest goes first.
+const MAX_TRUSTED_PHOTOS: usize = 256;
+
+type TrustedPhoto = (String, String, PathBuf);
+
+#[derive(Default)]
+struct PhotoRegistry(std::collections::VecDeque<TrustedPhoto>);
+
+impl PhotoRegistry {
+    fn add(&mut self, platform: &str, chat_id: &str, path: &Path) {
+        let entry = (platform.to_owned(), chat_id.to_owned(), path.to_path_buf());
+        if self.0.contains(&entry) {
+            return;
+        }
+        self.0.push_back(entry);
+        while self.0.len() > MAX_TRUSTED_PHOTOS {
+            self.0.pop_front();
+        }
+    }
+
+    fn has(&self, platform: &str, chat_id: &str, path: &Path) -> bool {
+        self.0
+            .iter()
+            .any(|(p, c, f)| p == platform && c == chat_id && f == path)
+    }
+
+    fn copy(&mut self, platform: &str, from: &str, to: &str) {
+        let paths: Vec<PathBuf> = self
+            .0
+            .iter()
+            .filter(|(p, c, _)| p == platform && c == from)
+            .map(|(_, _, f)| f.clone())
+            .collect();
+        for path in paths {
+            self.add(platform, to, &path);
+        }
+    }
+}
+
+/// A message of a private chat root moves to a new topic after its photos were registered for
+/// the root: let the same photos count for the topic too.
+pub fn share_photos(platform: &str, from_chat: &str, to_chat: &str) {
+    if let Ok(mut set) = trusted_photos().lock() {
+        set.copy(platform, from_chat, to_chat);
+    }
+}
+
+fn trusted_photos() -> &'static std::sync::Mutex<PhotoRegistry> {
+    static PHOTOS: std::sync::OnceLock<std::sync::Mutex<PhotoRegistry>> =
+        std::sync::OnceLock::new();
+    PHOTOS.get_or_init(Default::default)
+}
+
+/// Remember a picture file that an adapter saved from a message of one chat (`platform` and
+/// `chat_id`, with the thread). Only such files may be turned into an attached picture, and
+/// only in a turn of that chat: the text of a chat message can never add a path here.
+pub fn register_photo(platform: &str, chat_id: &str, path: &Path) {
+    if let Ok(mut set) = trusted_photos().lock() {
+        set.add(platform, chat_id, path);
+    }
+}
+
+/// True when the adapter saved this picture file itself in this process, for this chat.
+pub fn is_registered_photo(platform: &str, chat_id: &str, path: &Path) -> bool {
+    trusted_photos()
+        .lock()
+        .map(|set| set.has(platform, chat_id, path))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_is_trusted_only_in_its_own_chat() {
+        let path = Path::new("/tmp/chat-bound-photo.png");
+        register_photo("telegram", "42:7", path);
+        assert!(is_registered_photo("telegram", "42:7", path));
+        assert!(!is_registered_photo("telegram", "42:8", path));
+        assert!(!is_registered_photo("telegram", "42", path));
+        assert!(!is_registered_photo("discord", "42:7", path));
+    }
+
+    #[test]
+    fn photos_of_the_root_count_for_the_new_topic() {
+        let mut registry = PhotoRegistry::default();
+        let path = Path::new("/tmp/root-photo.png");
+        registry.add("telegram", "42", path);
+        registry.copy("telegram", "42", "42:9");
+        assert!(registry.has("telegram", "42:9", path));
+        assert!(!registry.has("telegram", "42:10", path));
+    }
+
+    #[test]
+    fn the_photo_registry_is_bounded() {
+        let mut registry = PhotoRegistry::default();
+        for n in 0..(MAX_TRUSTED_PHOTOS + 10) {
+            registry.add("bound", "1", Path::new(&format!("/tmp/bound-{n}.png")));
+        }
+        assert_eq!(registry.0.len(), MAX_TRUSTED_PHOTOS);
+        assert!(!registry.has("bound", "1", Path::new("/tmp/bound-0.png")));
+        let last = format!("/tmp/bound-{}.png", MAX_TRUSTED_PHOTOS + 9);
+        assert!(registry.has("bound", "1", Path::new(&last)));
+    }
 
     #[test]
     fn media_cache_config_default() {

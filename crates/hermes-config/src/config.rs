@@ -67,6 +67,18 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub goals: GoalSettings,
 
+    /// Honor scoring of verified results.
+    #[serde(default)]
+    pub honor: HonorSettings,
+
+    /// What happens when the 5-hour subscription window runs low.
+    #[serde(default)]
+    pub limits: LimitSettings,
+
+    /// Size limit of the log files.
+    #[serde(default)]
+    pub logging: LoggingSettings,
+
     /// Custom system prompt override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
@@ -181,6 +193,9 @@ impl Default for GatewayConfig {
             reasoning_effort: None,
             reasoning_overrides: HashMap::new(),
             goals: GoalSettings::default(),
+            honor: HonorSettings::default(),
+            limits: LimitSettings::default(),
+            logging: LoggingSettings::default(),
             system_prompt: None,
             tools: default_tools(),
             budget: BudgetConfig::default(),
@@ -218,6 +233,69 @@ pub struct GoalSettings {
 impl Default for GoalSettings {
     fn default() -> Self {
         Self { max_turns: 20 }
+    }
+}
+
+/// `honor:` block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HonorSettings {
+    /// `true` turns the collection of honor facts on. Off by default: nothing is stored.
+    pub enabled: bool,
+    /// Folder of the lessons that the agent writes after a penalty. A leading `~` is expanded.
+    /// `None` is `<root home>/lessons`.
+    pub lessons_dir: Option<String>,
+    /// `enforce` (default) closes edits, ends turns and pauses goals. `observe` only scores,
+    /// shows and journals.
+    pub mode: String,
+}
+
+impl Default for HonorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lessons_dir: None,
+            mode: "enforce".to_owned(),
+        }
+    }
+}
+
+/// `limits:` block: what the program does when the 5-hour subscription window runs low.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitSettings {
+    /// Share left (in percent) at which the work stops and the state is saved. `0` is off.
+    pub stop_at: u32,
+    /// Share left (in percent) at which no new sub-agent starts and the master gets one note.
+    /// `0` is off.
+    pub warn_at: u32,
+}
+
+impl Default for LimitSettings {
+    fn default() -> Self {
+        Self {
+            stop_at: 6,
+            warn_at: 10,
+        }
+    }
+}
+
+/// `logging:` block: the size limit of a log file and the number of old copies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingSettings {
+    /// A log file that reaches this size becomes the copy `.1`.
+    pub max_size_mb: u64,
+    /// Number of old copies; the oldest one is deleted.
+    pub backup_count: u32,
+}
+
+impl Default for LoggingSettings {
+    fn default() -> Self {
+        Self {
+            max_size_mb: 5,
+            backup_count: 3,
+        }
     }
 }
 
@@ -402,6 +480,20 @@ pub struct LlmProviderConfig {
     /// Context window sent with every request (ollama `options.num_ctx`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_ctx: Option<u32>,
+
+    /// Whether to discover models from the provider at runtime.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_discover_models",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub discover_models: Option<bool>,
+}
+
+impl LlmProviderConfig {
+    pub fn discover_models_enabled(&self) -> bool {
+        self.discover_models.unwrap_or(true)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +809,31 @@ fn turn_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>,
         // The cast cuts the fraction off and stops at `u32::MAX`, which means "no limit".
         .map(|number| number as u32)
         .filter(|turns| *turns > 0))
+}
+
+/// Parse `discover_models`: bool, string, or null/none.
+fn deserialize_discover_models<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Bool(b) => Ok(Some(b)),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let lower = trimmed.to_lowercase();
+            if lower == "false" || lower == "no" || lower == "0" {
+                Ok(Some(false))
+            } else {
+                Ok(Some(true))
+            }
+        }
+        serde_json::Value::Number(n) => Ok(Some(n.as_i64().unwrap_or(0) != 0)),
+        _ => Ok(None),
+    }
 }
 
 /// A model picked for one job (`delegation`, `auxiliary.compression`).
@@ -1089,5 +1206,25 @@ display:
         assert!(cfg.display.skin.is_none());
         assert!(cfg.display.theme.is_none());
         assert!(cfg.display.language.is_none());
+    }
+
+    #[test]
+    fn discover_models_defaults_to_enabled() {
+        let cfg: LlmProviderConfig = serde_yaml::from_str("").unwrap();
+        assert!(cfg.discover_models_enabled());
+        assert!(LlmProviderConfig::default().discover_models_enabled());
+        assert!(cfg.discover_models.is_none());
+    }
+
+    #[test]
+    fn discover_models_false_bool() {
+        let cfg: LlmProviderConfig = serde_yaml::from_str("discover_models: false").unwrap();
+        assert!(!cfg.discover_models_enabled());
+    }
+
+    #[test]
+    fn discover_models_false_string() {
+        let cfg: LlmProviderConfig = serde_yaml::from_str("discover_models: \"false\"").unwrap();
+        assert!(!cfg.discover_models_enabled());
     }
 }

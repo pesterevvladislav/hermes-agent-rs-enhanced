@@ -95,6 +95,8 @@ tempfile = "3"
 assert_cmd = "2"
 wiremock = "0.6"
 chrono = { workspace = true }
+hermes-config = { workspace = true, features = ["test-helpers"] }
 hermes-core = { workspace = true }
 hermes-cron = { workspace = true }
+tracing-subscriber = { workspace = true }
 vt100 = "0.18"

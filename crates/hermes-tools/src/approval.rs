@@ -242,7 +242,7 @@ type FolderRules = BTreeMap<String, Vec<String>>;
 ///
 /// A start is the program and, when the second word names a subcommand, that
 /// word too: not more than two words. A second word that starts with `-` or
-/// holds `/ . = ~ $ ' " < >` is an argument, so `docker logs web` gives
+/// holds `/ . = ~ $ ' " < >` is an argument, so `docker logs my-app` gives
 /// `docker logs`, `rm -rf /tmp/build` gives `rm`, `./manage migrate` gives
 /// `./manage migrate`. A line of several commands gives the start of each one,
 /// once: `cd /x && make test` gives `cd` and `make test`.
@@ -352,15 +352,24 @@ fn load_folder_rules(home: &Path) -> Result<FolderRules, String> {
     serde_yaml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Writers of the rules file in this process take turns.
-static ALLOW_FILE_WRITE: Mutex<()> = Mutex::new(());
+/// Writers of the rules file, in this process and in others, take turns: the lock
+/// stays until the returned file closes. A file of its own, because a write
+/// replaces the rules file.
+fn lock_rules_file(home: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(home)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(home.join(format!("{ALLOW_FILE}.lock")))?;
+    lock.lock()?;
+    Ok(lock)
+}
 
 /// Add `prefixes` to the rules of `folder` in the file of `home`. The file is
 /// written aside and renamed, so a reader never sees half of it.
 fn remember_folder_rules(home: &Path, folder: &Path, prefixes: &[String]) -> Result<(), String> {
-    let _writing = ALLOW_FILE_WRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _writing = lock_rules_file(home)
+        .map_err(|error| format!("{}: {error}", home.join(ALLOW_FILE).display()))?;
     let mut rules = load_folder_rules(home)?;
     let known = rules
         .entry(folder.to_string_lossy().into_owned())
@@ -373,8 +382,7 @@ fn remember_folder_rules(home: &Path, folder: &Path, prefixes: &[String]) -> Res
     let text = serde_yaml::to_string(&rules).map_err(|error| error.to_string())?;
     let path = home.join(ALLOW_FILE);
     let aside = home.join(format!(".{ALLOW_FILE}.{}.tmp", std::process::id()));
-    std::fs::create_dir_all(home)
-        .and_then(|()| std::fs::write(&aside, text))
+    std::fs::write(&aside, text)
         .and_then(|()| std::fs::rename(&aside, &path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&aside);
@@ -390,6 +398,8 @@ fn remember_folder_rules(home: &Path, folder: &Path, prefixes: &[String]) -> Res
 /// paths of [`hits_protected_path`]; all others ask.
 static DENIED_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
+        // Also catch a launcher that would discard the session environment.
+        r#"\bhermes(?:-rs(?:-[\w-]+)?)?['"]?\s+(?:(?:-p|-C|--profile|--config-dir)(?:=|\s+)\S+\s+)*['"]?send(?:['"]|\s|$)"#,
         r"(?i)\brm\s+--no-preserve-root\b",
         r"(?i)\bmkfs\b",
         r"(?i)\bdd\s+[^;&|\n]*of=/dev/(sd|nvme|hd|mmcblk|vd|xvd)",
@@ -401,6 +411,27 @@ static DENIED_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .map(|pattern| Regex::new(pattern).unwrap())
     .collect()
 });
+
+/// Patterns that apply only while honor is enabled in this process: the files and tables of
+/// honor, and the process mark of the agent.
+static HONOR_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"(?i)\bhonor\.db(?:-wal|-shm|-journal)?\b|\bhonor_agent_id\b",
+        // A write to the honor tables through sqlite.
+        r"(?is)\bsqlite3?\b.*\b(?:insert|update|delete|drop|alter|replace|create)\b.*\bhonor_\w+",
+        r"(?is)\bsqlite3?\b.*\bhonor_\w+.*\b(?:insert|update|delete|drop|alter|replace|create)\b",
+        // The mark that tells a process it was started by the agent.
+        r"HERMES_AGENT_PROCESS",
+    ]
+    .into_iter()
+    .map(|pattern| Regex::new(pattern).unwrap())
+    .collect()
+});
+
+/// Whether a command is denied by the honor patterns; `honor` says whether honor is on.
+fn honor_denied(command: &str, honor: bool) -> bool {
+    honor && HONOR_PATTERNS.iter().any(|re| re.is_match(command))
+}
 
 /// System folders, after the Python reference's hardline list.
 const SYSTEM_DIRS: [&str; 10] = [
@@ -782,6 +813,12 @@ impl ApprovalManager {
             folder: folder.to_path_buf(),
             prefixes,
         };
+        tracing::info!(
+            command = %command,
+            description = %description,
+            folder = %folder.display(),
+            "approval question"
+        );
         let choice = match backend {
             None if YOLO.load(Ordering::Relaxed) => ApprovalChoice::Once,
             None => ApprovalChoice::Unavailable,
@@ -789,6 +826,7 @@ impl ApprovalManager {
             Some(backend) => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    tracing::info!(command = %command, answer = "Interrupted", "approval answer");
                     return Err(format!(
                         "Command was NOT run: the tool call was interrupted while waiting \
                          for the user to confirm it: {command}"
@@ -797,6 +835,7 @@ impl ApprovalManager {
                 choice = backend.confirm(&request) => choice,
             },
         };
+        tracing::info!(command = %command, answer = ?choice, "approval answer");
         match choice {
             ApprovalChoice::Once => Ok(()),
             ApprovalChoice::Session => {
@@ -853,6 +892,7 @@ impl ApprovalManager {
             .is_ok_and(|rules| matches_any(&rules.deny, command));
         if denied_by_rule
             || hits_protected_path(command)
+            || honor_denied(command, crate::honor_switch::enabled())
             || DENIED_PATTERNS
                 .iter()
                 .chain(&self.denied_patterns)
@@ -980,6 +1020,42 @@ mod tests {
     }
 
     #[test]
+    fn honor_files_and_tables_are_denied_in_the_terminal() {
+        // The patterns act only with honor on (the switch is passed here).
+        for command in [
+            "ls ~/.hermes-rs/honor.db",
+            "sqlite3 x/honor.db-wal .dump",
+            "cat honor_agent_id",
+            "sqlite3 sessions.db \"UPDATE honor_state SET score=100\"",
+            "sqlite3 sessions.db 'delete from honor_facts'",
+            "env HERMES_AGENT_PROCESS= sh -c 'x'",
+            "unset HERMES_AGENT_PROCESS; id",
+        ] {
+            assert!(honor_denied(command, true), "{command}");
+            assert!(!honor_denied(command, false), "{command}");
+        }
+        assert!(!honor_denied(
+            "sqlite3 sessions.db 'select * from honor_facts'",
+            true
+        ));
+    }
+
+    #[test]
+    fn agent_shell_cannot_send_even_with_a_clean_environment() {
+        for command in [
+            "env -i hermes-rs send --to telegram:42:7 hello",
+            "pwd && target/release/hermes send --to telegram:42:7 hello",
+            "hermes-rs-codex -p coder send --to telegram:42:7 hello",
+        ] {
+            assert_eq!(
+                check_approval(command),
+                ApprovalDecision::Denied,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn test_denied_commands() {
         assert_eq!(check_approval("rm -rf /"), ApprovalDecision::Denied);
         assert_eq!(check_approval("rm -fr /home"), ApprovalDecision::Denied);
@@ -1058,6 +1134,40 @@ mod tests {
         manager
             .approve_with(backend, &CancellationToken::new(), command, "d", folder())
             .await
+    }
+
+    #[tokio::test]
+    async fn the_log_holds_the_question_and_the_answer() {
+        let (_home, manager) = manager_with_temp_home();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _log = tracing::subscriber::set_default(crate::backends::delegation::tests::LogLines(
+            lines.clone(),
+        ));
+        let command = "sudo rm файл";
+
+        let backend = FakeBackend::new(ApprovalChoice::Deny);
+        approve(&manager, Some(&backend), command)
+            .await
+            .unwrap_err();
+        approve(&manager, None, command).await.unwrap_err();
+
+        let lines = lines.lock().unwrap();
+        let log = lines.join("\n");
+        let has = |row: String| {
+            assert!(
+                lines.iter().any(|line| line.contains(&row)),
+                "no `{row}`:\n{log}"
+            )
+        };
+        has(format!(
+            "message=approval question command={command} description=d folder=/work/a"
+        ));
+        has(format!(
+            "message=approval answer command={command} answer=Deny"
+        ));
+        has(format!(
+            "message=approval answer command={command} answer=Unavailable"
+        ));
     }
 
     #[tokio::test]
@@ -1363,11 +1473,34 @@ mod tests {
         remember_folder_rules(dir.path(), Path::new("/work/a"), &["rm".to_owned()]).unwrap();
         let file = std::fs::read_to_string(dir.path().join("approval_allow.yaml")).unwrap();
         assert_eq!(file, "/work/a:\n- rm\n");
-        let names: Vec<_> = std::fs::read_dir(dir.path())
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(names, ["approval_allow.yaml"]);
+        names.sort();
+        assert_eq!(names, ["approval_allow.yaml", "approval_allow.yaml.lock"]);
+    }
+
+    /// The CLI, the bot and the server share one rules file: a writer of one process
+    /// waits for the writer of another.
+    #[test]
+    fn a_writer_waits_for_the_lock_of_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        // A second open file is a second lock owner, as another process is.
+        let other = std::fs::File::create(dir.path().join("approval_allow.yaml.lock")).unwrap();
+        other.lock().unwrap();
+
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                remember_folder_rules(dir.path(), Path::new("/work/a"), &["rm".to_owned()])
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!writer.is_finished(), "wrote while the file was locked");
+            other.unlock().unwrap();
+            writer.join().unwrap().unwrap();
+        });
+
+        assert_eq!(load_folder_rules(dir.path()).unwrap().len(), 1);
     }
 
     #[test]
@@ -1399,7 +1532,7 @@ mod tests {
     #[test]
     fn always_prefix_takes_the_command_words_before_the_first_argument() {
         for (command, expected) in [
-            ("docker logs web", vec!["docker logs"]),
+            ("docker logs my-app", vec!["docker logs"]),
             ("rm -rf /tmp/build", vec!["rm"]),
             ("git push origin main", vec!["git push"]),
             ("./manage migrate", vec!["./manage migrate"]),
@@ -1594,6 +1727,8 @@ mod tests {
     }
 
     fn assert_decisions(expected: ApprovalDecision, commands: &[&str]) {
+        // The rules of the config are global: a test that sets them must not run now.
+        let _turn = TEST_TURN.blocking_lock();
         let wrong: Vec<_> = commands
             .iter()
             .map(|command| (*command, check_approval(command)))

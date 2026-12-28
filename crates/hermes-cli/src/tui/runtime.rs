@@ -35,14 +35,17 @@ const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 pub async fn run(app: App) -> Result<(), AgentError> {
-    run_terminal(app, TuiMode::Fullscreen).await
+    run_terminal(app, TuiMode::Fullscreen).await.map(drop)
 }
 
 pub async fn run_native(app: App) -> Result<(), AgentError> {
-    run_terminal(app, TuiMode::Native).await
+    run_terminal(app, TuiMode::Native).await.map(drop)
 }
 
-pub async fn run_mode(app: App, mode: TuiMode) -> Result<(), AgentError> {
+pub async fn run_mode(
+    app: App,
+    mode: TuiMode,
+) -> Result<Option<crate::restart::Request>, AgentError> {
     run_terminal(app, mode).await
 }
 
@@ -105,12 +108,198 @@ fn apply_context_window(
     true
 }
 
+type SubscriptionSource = (&'static str, std::path::PathBuf, Option<u64>);
+
+fn subscription_credential(home: &std::path::Path, provider: &str) -> Option<u64> {
+    static HASHER: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    let (_, credential) = hermes_agent::auth::lookup(home, provider).ok()??;
+    Some(std::hash::BuildHasher::hash_one(
+        HASHER.get_or_init(std::hash::RandomState::new),
+        credential.access_token,
+    ))
+}
+
+fn subscription(app: &App) -> Option<SubscriptionSource> {
+    subscription_of(app.agent.config.provider.as_deref()?, &app.config)
+}
+
+/// The subscription whose limits the row shows. A provider with an API key has none.
+fn subscription_of(
+    name: &str,
+    config: &hermes_config::GatewayConfig,
+) -> Option<SubscriptionSource> {
+    let provider = match name {
+        "codex" | "openai-codex" => "openai-codex",
+        "anthropic" => "anthropic",
+        _ => return None,
+    };
+    if hermes_agent::agent_builder::configured_key(config, name).is_some() {
+        return None;
+    }
+    let home = crate::model_catalog::home(config);
+    let credential = subscription_credential(&home, provider);
+    Some((provider, home, credential))
+}
+
+/// True when the login changed while a request ran: its answer is of the old account.
+fn account_changed(source: &mut Option<SubscriptionSource>) -> bool {
+    let Some((provider, home, credential)) = source else {
+        return false;
+    };
+    let current = subscription_credential(home, provider);
+    let changed = current != *credential;
+    *credential = current;
+    changed
+}
+
+/// Puts the answer of the limits service into the row. A failed answer keeps the old
+/// numbers and marks them as old. Returns the time to the next request: the nearest
+/// reset in the future. Without one there is no next request.
+fn apply_limits(
+    limits: &mut Option<hermes_agent::account_usage::Limits>,
+    result: Option<hermes_agent::account_usage::Limits>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let Some(data) = result else {
+        if let Some(old) = limits {
+            old.stale = true;
+        }
+        return None;
+    };
+    let refresh = [&data.session, &data.week]
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.reset)
+        .filter(|reset| *reset > now)
+        .min()
+        .and_then(|reset| (reset - now).to_std().ok());
+    *limits = Some(data);
+    refresh
+}
+
+async fn fetch_limits(
+    source: Option<SubscriptionSource>,
+    delay: Duration,
+) -> Option<hermes_agent::account_usage::Limits> {
+    let Some((provider, home, _)) = source else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep(delay).await;
+    let payload = hermes_agent::account_usage::subscription_payload(&home, provider)
+        .await
+        .ok()?;
+    Some(hermes_agent::account_usage::Limits::from_payload(
+        provider, &payload,
+    ))
+}
+
 fn refresh_effort(state: &mut TuiState, app: &App) {
     state.effort = app.current_effort();
 }
 
+/// The part of the screen that the mode `urgent_finalization` owns after a turn: the report of
+/// the guard goes to the transcript and to the topic, a goal stops after a stop, and the
+/// fresh number of the window goes into the row of the limits.
+fn show_urgent(
+    state: &mut TuiState,
+    app: &mut App,
+    home: &std::path::Path,
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+) {
+    let now = chrono::Utc::now().timestamp();
+    state.urgent = app.agent.urgent().is_stopped();
+    if let Some(window) = app.agent.urgent().current(now) {
+        if let Some(session) = state.limits.as_mut().and_then(|l| l.session.as_mut()) {
+            session.remaining = window.left_percent;
+        }
+    }
+    let Some(report) = app.agent.take_urgent_report() else {
+        return;
+    };
+    let text = crate::urgent_ui::report_text(&report);
+    state.pending_transcript.push(text.clone());
+    if crate::urgent_ui::pauses_goal(&report) && app.goal.as_ref().is_some_and(Goal::is_active) {
+        let reason = crate::i18n::active_text("urgent.goalPaused", &[]);
+        app.pause_goal(&reason);
+    }
+    crate::urgent_ui::report_to_topic(
+        app.config.clone(),
+        hermes_core::session_topic::SessionChat {
+            session: app.session_id.clone(),
+            home: Some(home.to_path_buf()),
+            cwd: std::env::current_dir().unwrap_or_default(),
+            telegram: false,
+            note_key: None,
+        },
+        text,
+        events,
+    );
+}
+
+/// Ends when the window of a stopped chat resets. A chat that is not stopped never ends it. One
+/// pass sleeps at most a minute: a computer that was suspended must not delay the end of the
+/// mode by the rest of the old wait.
+async fn urgent_reset_wait(guard: Option<std::sync::Arc<hermes_agent::urgent::UrgentGuard>>) {
+    let reset_at = guard.as_ref().and_then(|guard| guard.stopped_until());
+    let Some(reset_at) = reset_at else {
+        return std::future::pending().await;
+    };
+    let wait = (reset_at - chrono::Utc::now().timestamp()).clamp(0, 60);
+    tokio::time::sleep(Duration::from_secs(wait as u64)).await;
+}
+
+/// `/honor on` and `/honor off` change the config and the agent, so they wait for the end of
+/// the turn in the queue.
+fn honor_switch_waits(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    let Some(name) = words.next() else {
+        return false;
+    };
+    matches!(
+        crate::commands::resolve_command(name),
+        crate::commands::Resolved::Command("/honor" | "/score")
+    ) && matches!(words.next(), Some("on" | "off"))
+        && words.next().is_none()
+}
+
+/// A `/honor` or `/study` line that the owner typed while a turn runs. The line is run on the
+/// spot against the running agent, with the proof of the terminal: `/honor`, `+N` and `-N`.
+/// Without a proof the command still answers: a score needs none, a verdict is refused.
+/// Returns `None` for any other line, and for forms that need the app (`on`, `off`,
+/// `/study quiz`), which wait in the queue until the turn ends. `enabled` is the real state
+/// of honor.
+pub(crate) fn typed_honor_line(
+    agent: &hermes_agent::AgentLoop,
+    command: &str,
+    enabled: bool,
+) -> Option<String> {
+    let mut words = command.split_whitespace();
+    let name = words.next()?;
+    let args: Vec<&str> = words.collect();
+    match crate::commands::resolve_command(name) {
+        crate::commands::Resolved::Command("/study") if args.first() != Some(&"quiz") => {
+            Some(crate::honor_ui::study_text(agent))
+        }
+        crate::commands::Resolved::Command("/honor" | "/score")
+            if !matches!(args.first(), Some(&"on" | &"off")) =>
+        {
+            let proof = hermes_agent::honor_rules::OwnerProof::from_owner_input(
+                hermes_agent::honor_rules::OwnerChannel::Terminal,
+            );
+            Some(crate::honor_ui::run(agent, enabled, proof.as_ref(), &args).text)
+        }
+        _ => None,
+    }
+}
+
 enum Turn {
     Input(String),
+    /// A line that the owner typed himself: the only turn that carries his proof.
+    Typed(String),
+    /// A text that the terminal read from the topic store: it can take honor, never give it.
+    Topic(String),
+    /// The results of background sub-agents, see `App::take_child_report`.
+    ChildReport(String),
     Goal,
 }
 
@@ -139,19 +328,35 @@ impl RunningTurn {
         state.begin_turn();
         state.pending_input = match &turn {
             // A command or a `!` shell line is not a prompt for the model.
-            Turn::Input(input) if !runs_alone(input) => Some(input.clone()),
+            Turn::Input(input) | Turn::Typed(input) | Turn::Topic(input) if !runs_alone(input) => {
+                // The screen shows a chip of a command line as `[Image #N]`, never the marker.
+                Some(if input.starts_with('/') {
+                    super::images::plain_text(input)
+                } else {
+                    input.clone()
+                })
+            }
+            Turn::ChildReport(report) => Some(report.clone()),
             Turn::Goal => app.goal.as_ref().map(Goal::next_prompt),
             _ => None,
         };
         let agent = app.agent.clone();
         let model = app.current_model.clone();
         let session_id = app.session_id.clone();
-        let goal = app.goal.as_ref().map(Goal::row);
+        let goal = app.goal_row();
         let timing_before = agent.request_timing();
         let had_messages = !app.messages.is_empty();
+        if let Turn::Input(text) | Turn::Typed(text) = &turn {
+            if text.split_whitespace().next() == Some("/restart") {
+                app.restart_queue = state.queued_inputs.iter().cloned().collect();
+            }
+        }
         let task = tokio::spawn(async move {
             let result = match turn {
                 Turn::Input(input) => app.handle_input(&input).await,
+                Turn::Typed(input) => app.handle_owner_input(&input).await,
+                Turn::Topic(input) => app.handle_topic_input(&input).await,
+                Turn::ChildReport(report) => app.run_child_report(report).await,
                 Turn::Goal => app.continue_goal().await,
             };
             (app, result)
@@ -206,7 +411,10 @@ async fn seed_todos(state: &mut TuiState, session: &str) {
     }
 }
 
-async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
+async fn run_terminal(
+    mut app: App,
+    mode: TuiMode,
+) -> Result<Option<crate::restart::Request>, AgentError> {
     let native = mode == TuiMode::Native;
     let inline = mode == TuiMode::Inline;
     let mut tui = Tui::with_scrollback(mode).map_err(terminal_error)?;
@@ -229,10 +437,14 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
     // A chat opened with `--resume` or `--continue`.
     state.history.add_session(&app.messages);
     // The model whose window the status bar shows; an answer for another one is stale.
+    let mut source = subscription(&app);
+    state.limits = source.as_ref().map(|_| Default::default());
+    let mut limits = Box::pin(fetch_limits(source.clone(), Duration::ZERO));
     let mut window_model: Option<String> = None;
     let window_events = tui.event_sender();
     refresh_context_limit(&mut state, &mut window_model, &window_events, &app);
     refresh_effort(&mut state, &app);
+    state.honor = app.honor_mark();
     // The todo tool broadcasts through a process-wide bus; the dock follows it.
     // Seed from the store so a resumed session's list shows before the first
     // mutation.
@@ -271,8 +483,8 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
             .collect();
         let skills = {
             use hermes_skills::SkillStore;
-            let store =
-                hermes_skills::FileSkillStore::new(hermes_skills::FileSkillStore::default_dir());
+            let dir = hermes_skills::FileSkillStore::dir_in(app.config.home_dir.as_deref());
+            let store = hermes_skills::FileSkillStore::new(dir);
             store
                 .list()
                 .await
@@ -366,16 +578,75 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
     let mut running: Option<RunningTurn> = None;
     let mut next_turn = None;
     let mut last_draw = std::time::Instant::now();
+    // A finished turn gets its frame even while keys wait: a quit would lose the answer tail.
+    let mut turn_ended = false;
     let mut spinner = tokio::time::interval(SPINNER_INTERVAL);
     spinner.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut deferred_input = VecDeque::new();
     let mut prompts = VecDeque::<std::sync::Arc<Prompt>>::new();
     let mut active_prompt = None::<(std::sync::Arc<Prompt>, Overlay)>;
     let subagent_dir = hermes_config::hermes_home().join("subagents");
+    let home = hermes_config::hermes_home();
+    let mut open_chat = super::topic_inbox::OpenChat::new(home.clone());
+    let mut inbox = super::topic_inbox::Inbox::default();
+    super::topic_inbox::watch_topic(home.clone(), open_chat.watched(), tui.event_sender());
 
     loop {
+        // Once, after a `/restart`: the children need the late MCP tools.
+        if let Some(saved) = app.as_mut().and_then(|app| app.restored.take()) {
+            let app = app.as_mut().unwrap();
+            app.adopt_late_mcp_tools().await;
+            let resumed = app.orchestrator.resume_children(&saved.children);
+            if !resumed.lost.is_empty() {
+                let ids: Vec<String> = resumed
+                    .lost
+                    .iter()
+                    .map(|id| id.chars().take(40).collect())
+                    .collect();
+                state.pending_transcript.push(format!(
+                    "restart: sub-agents that cannot go on: {}",
+                    ids.join(", ")
+                ));
+            }
+            let goal_active = app.goal.as_ref().is_some_and(Goal::is_active);
+            let plan = crate::restart::plan(&saved, goal_active);
+            for text in plan.queue {
+                state.queue_push_back(text, false);
+            }
+            if let Some(text) = plan.front {
+                state.queue_push_front(text, false);
+            }
+            state.pending_transcript.extend(plan.shown);
+            let pids: Vec<u32> = saved.commands.iter().map(|cmd| cmd.pid).collect();
+            crate::restart::reap(&pids);
+        }
+        if let Some(app) = app.as_ref() {
+            if open_chat.follow(&app.session_id, &app.messages) {
+                // The store keeps the messages of the old chat until that chat is open again.
+                inbox.clear();
+            }
+        }
         state.poll_todos();
-        state.poll_subagents(&subagent_dir);
+        // During a turn the app is lent to the turn, and the turn carries the id of the chat.
+        // Without either, the dock keeps its rows: an empty id would blink it.
+        let agents_chat = match (app.as_ref(), running.as_ref()) {
+            (Some(app), _) => Some(app.session_id.as_str()),
+            (None, Some(turn)) => Some(turn.session_id.as_str()),
+            (None, None) => None,
+        };
+        if let Some(chat_id) = agents_chat {
+            state.poll_subagents(&subagent_dir, chat_id);
+        }
+        // The mode can start inside a turn and end with a new chat: the status row follows the
+        // agent that holds the chat now, not only the end of a turn.
+        let urgent_stopped = match (app.as_ref(), running.as_ref()) {
+            (Some(app), _) => Some(app.agent.urgent().is_stopped()),
+            (None, Some(turn)) => Some(turn.agent.urgent().is_stopped()),
+            (None, None) => None,
+        };
+        if let Some(stopped) = urgent_stopped {
+            state.urgent = stopped;
+        }
         if active_prompt
             .as_ref()
             .is_some_and(|(prompt, _)| prompt.canceled())
@@ -410,7 +681,8 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
         }
         // Keys that wait (a paste, a held key) share one frame.
         let waiting = !deferred_input.is_empty() || !tui.events.is_empty();
-        let draw = !waiting || last_draw.elapsed() >= FRAME_INTERVAL;
+        let draw =
+            std::mem::take(&mut turn_ended) || !waiting || last_draw.elapsed() >= FRAME_INTERVAL;
         if draw {
             last_draw = std::time::Instant::now();
         }
@@ -419,7 +691,7 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                 view.insert_native_history(&mut tui.terminal, &app.messages, &state)
                     .map_err(terminal_error)?;
             }
-            let goal = app.goal.as_ref().map(Goal::row);
+            let goal = app.goal_row();
             state.sync_title(Some(&app.messages));
             let frame = tui
                 .terminal
@@ -476,17 +748,38 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
         }
 
         // Consume neighboring stream events together. Keep the first input event in order.
-        let can_start = app.as_ref().is_some_and(|app| {
+        let typed_or_own = app.as_ref().is_some_and(|app| {
             next_turn.is_some()
                 || !state.queued_inputs.is_empty()
-                || (state.input.is_empty() && app.goal.as_ref().is_some_and(Goal::is_active))
+                || app.has_own_turn(state.input.is_empty())
         });
+        let can_start = typed_or_own || (app.is_some() && inbox.has_input());
+        // A background sub-agent works on while the chat is idle: its time and steps move on.
+        // The registry knows it; a record of a process that died says "started" for ever.
+        let working = running.is_some()
+            || app
+                .as_ref()
+                .is_some_and(|app| app.orchestrator.registry().running_count() > 0);
         let input = if let Some(input) = deferred_input.pop_front() {
             Some(input)
         } else {
             tokio::select! {
                 input = tui.events.recv() => input,
-                _ = spinner.tick(), if running.is_some() => {
+                result = &mut limits => {
+                    if account_changed(&mut source) {
+                        state.limits = Some(Default::default());
+                        limits.set(fetch_limits(source.clone(), Duration::ZERO));
+                        continue;
+                    }
+                    let refresh = apply_limits(&mut state.limits, result, chrono::Utc::now());
+                    limits.set(fetch_limits(refresh.and(source.clone()), refresh.unwrap_or_default()));
+                    continue;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(30)), if state.is_attaching() => {
+                    state.poll_attachments();
+                    continue;
+                }
+                _ = spinner.tick(), if working => {
                     state.tick_spinner();
                     continue;
                 }
@@ -514,10 +807,11 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                             deferred_input.push_back(input);
                         }
                     }
+                    let turn_ok = result.is_ok() && finished.last_turn_finished;
                     let model_turn = state.settle_turn_clocks(EndedTurn {
                         new_chat,
                         messages: &finished.messages,
-                        finished: result.is_ok() && finished.last_turn_finished,
+                        finished: turn_ok,
                         timing_before,
                         timing_after: finished.agent.request_timing(),
                     });
@@ -541,17 +835,70 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                         state.pending_transcript.push(error.to_string());
                     }
                     view.refresh_branch(&mut state);
+                    let next_source = subscription(&finished);
+                    if source != next_source || model_turn || window_model.as_ref() != Some(&finished.current_model) {
+                        if source != next_source {
+                            state.limits = next_source.as_ref().map(|_| Default::default());
+                        }
+                        if window_model.as_ref() != Some(&finished.current_model) {
+                            state.usage = None;
+                        }
+                        source = next_source;
+                        limits.set(fetch_limits(source.clone(), Duration::ZERO));
+                    }
                     refresh_effort(&mut state, &finished);
+                    state.honor = finished.honor_mark();
                     refresh_context_limit(&mut state, &mut window_model, &window_events, &finished);
                     let mut finished = finished;
+                    // A removed `/restart cut` must not leave the children frozen.
+                    if finished.orchestrator.registry().is_frozen() {
+                        release_removed_restart(&state, || crate::restart::undo(&finished));
+                    }
+                    // Honor paused the goal at the last negative step: it stays paused until
+                    // the owner resumes it.
+                    if finished.goal.as_ref().is_some_and(Goal::is_active)
+                        && finished.agent.honor_goal_paused()
+                    {
+                        let reason = crate::i18n::active_text("honor.goalPaused", &[]);
+                        finished.pause_goal(&reason);
+                    }
+                    // The mode `urgent_finalization` ended the turn: show the path of the plan
+                    // file, copy it into the topic and pause the goal until the window resets.
+                    show_urgent(&mut state, &mut finished, &home, tui.event_sender());
                     // `/undo` gives the removed prompt back, unless a new text is typed.
                     if let Some(draft) = finished.undone.draft.take() {
                         if state.input.is_empty() {
-                            state.cursor_position = draft.len();
-                            state.input = draft;
+                            state.restore_draft(draft);
                         }
                     }
+                    // The turn saved the chat file: the store can forget the messages of the turn.
+                    let from_topic = inbox.turn_done();
+                    // A turn that the topic asked for is always answered there, a turn of the
+                    // terminal only with `report_turns`.
+                    let wanted = !from_topic.is_empty()
+                        || finished
+                            .config
+                            .platforms
+                            .get("telegram")
+                            .is_some_and(|telegram| telegram.switch("report_turns", false));
+                    if wanted && model_turn && !new_chat && open_chat.is_ours() {
+                        super::topic_inbox::report_turn(
+                            finished.config.clone(),
+                            hermes_core::session_topic::SessionChat {
+                                session: finished.session_id.clone(),
+                                home: Some(home.clone()),
+                                cwd: std::env::current_dir().unwrap_or_default(),
+                                telegram: false,
+                                note_key: None,
+                            },
+                            finished.messages.clone(),
+                            turn_ok,
+                            tui.event_sender(),
+                        );
+                    }
+                    super::topic_inbox::confirm(&home, from_topic);
                     app = Some(finished);
+                    turn_ended = true;
                     continue;
                 }
                 // Nothing runs: the clocks of the status row still tick, so wake up when the
@@ -559,15 +906,45 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                 _ = tokio::time::sleep(clock_wait(&state, std::time::Instant::now())), if running.is_none() => {
                     continue;
                 }
+                // The window of a stopped chat reset: the mode ends without a new turn.
+                _ = urgent_reset_wait(app.as_ref().map(|app| app.agent.urgent().clone())), if running.is_none() && app.is_some() => {
+                    if let Some(app) = app.as_mut() {
+                        // A pass that ended before the reset shows nothing.
+                        if app.agent.urgent().end_if_reset(chrono::Utc::now().timestamp()) {
+                            show_urgent(&mut state, app, &home, tui.event_sender());
+                        }
+                    }
+                    continue;
+                }
                 _ = std::future::ready(()), if can_start => {
+                    // A typed text goes first. The messages of the topic are the next turn.
+                    let from_topic = if next_turn.is_none() && state.queued_inputs.is_empty() {
+                        app.as_ref().and_then(|app| {
+                            let (input, saved) = inbox.take_input(&app.messages);
+                            super::topic_inbox::confirm(&home, saved);
+                            input
+                        })
+                    } else {
+                        None
+                    };
+                    if from_topic.is_none() && !typed_or_own {
+                        // The chat file had all messages of the topic already.
+                        continue;
+                    }
                     let turn = if let Some(turn) = next_turn.take() {
                         turn
-                    } else if let Some(input) = state.take_next_queued() {
-                        Turn::Input(input)
+                    } else if let Some((input, typed)) = state.take_next_queued_marked() {
+                        // The mark comes only from the key handler; a text without it is no
+                        // owner proof and no ban.
+                        if typed { Turn::Typed(input) } else { Turn::Input(input) }
+                    } else if let Some(input) = from_topic {
+                        Turn::Topic(input)
+                    } else if let Some(report) = app.as_ref().and_then(App::take_child_report) {
+                        Turn::ChildReport(report)
                     } else {
                         Turn::Goal
                     };
-                    if matches!(&turn, Turn::Input(input) if ["/new", "/reset", "/clear", "/undo", "/redo", "/retry", "/load", "/resume"].iter().any(|c| crate::commands::resolve_command(input.split_whitespace().next().unwrap_or_default()) == crate::commands::Resolved::Command(c))) {
+                    if matches!(&turn, Turn::Input(input) | Turn::Typed(input) | Turn::Topic(input) if ["/new", "/reset", "/clear", "/undo", "/redo", "/retry", "/load", "/resume"].iter().any(|c| crate::commands::resolve_command(input.split_whitespace().next().unwrap_or_default()) == crate::commands::Resolved::Command(c))) {
                         view.invalidate_history();
                     }
                     if let Some(app) = app.as_ref() {
@@ -599,8 +976,12 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                 // send now. Any other key goes on below as usual.
                 let chord = state.finish_chord(key);
                 let send_now_chord = matches!(chord, Chord::SendNow(_));
-                // The transcript scrolls while a question waits; a pager scrolls itself.
-                let pager = matches!(active_prompt, Some((_, Overlay::Pager(_))));
+                // The transcript scrolls while a question waits; a pager and the window of a
+                // sub-agent scroll themselves.
+                let pager = match &active_prompt {
+                    Some((_, overlay)) => matches!(overlay, Overlay::Pager(_)),
+                    None => state.agents_detail_row().is_some(),
+                };
                 if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && !pager {
                     let height = tui.terminal.size().map_err(terminal_error)?.height;
                     if let Some(hint) = view.page(key.code == KeyCode::PageUp, height) {
@@ -677,6 +1058,11 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                 {
                     continue;
                 }
+                if control(key, 'v') {
+                    // Ctrl+V: a picture in the clipboard is attached; text arrives as a paste.
+                    state.attach_command("/paste").await;
+                    continue;
+                }
                 if control(key, 'l') {
                     // Repaint the screen; the conversation stays.
                     tui.terminal.clear().map_err(terminal_error)?;
@@ -733,13 +1119,43 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                                     hand_over_turn(turn, &mut state);
                                 }
                             } else {
-                                next_turn = Some(Turn::Input(text));
+                                next_turn = Some(Turn::Typed(text));
                             }
                         }
                         continue;
                     }
+                    // A picture that is still being copied joins the draft before it is sent.
+                    // A bare slash command takes no picture: it must not wait for one.
+                    let bare_command =
+                        state.input.starts_with('/') && !state.input.contains(char::is_whitespace);
+                    if !bare_command {
+                        state.finish_attachments().await;
+                    }
+                    // A picture goes to the model as a picture only when the model can see.
+                    if state.draft_has_pictures() {
+                        let model = app
+                            .as_ref()
+                            .map(|app| app.current_model.clone())
+                            .or_else(|| running.as_ref().map(|turn| turn.model.clone()))
+                            .unwrap_or_default();
+                        if !hermes_agent::images::model_sees_images(&model) {
+                            if super::images::vision_tool_available() {
+                                state.blind_draft = true;
+                            } else {
+                                state.status_message =
+                                    crate::i18n::active_text("images.blindNoTool", &[&model]);
+                                continue;
+                            }
+                        }
+                    }
                     let input = state.take_draft();
+                    let input = if std::mem::take(&mut state.blind_draft) {
+                        super::images::blind_text(&input)
+                    } else {
+                        input
+                    };
                     let command = input.trim();
+                    let switch_waits = honor_switch_waits(command);
                     if command.is_empty() {
                         match running.as_ref() {
                             Some(turn) if empty_submit_interrupts(&state, send_now) => {
@@ -749,7 +1165,7 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                         }
                         continue;
                     }
-                    state.history.push(command);
+                    state.history.push(&super::images::plain_text(command));
                     if command == "/reasoning" {
                         state.toggle_reasoning();
                         view.invalidate_history();
@@ -771,7 +1187,23 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                     }
                     view.follow_tail();
                     if let Some(turn) = running.as_ref() {
-                        if command == "/stop" || command == "/goal pause" {
+                        if command == "/restart" {
+                            let exe = std::env::current_exe()
+                                .map_err(|e| format!("cannot find this program: {e}"))
+                                .and_then(crate::restart::binary);
+                            if let Err(text) = exe {
+                                state.status_message = format!("Restart refused: {text}");
+                                continue;
+                            }
+                            let orchestrator = turn.agent.sub_agent_orchestrator();
+                            if queue_restart(&mut state, || {
+                                if let Some(orchestrator) = orchestrator {
+                                    orchestrator.registry().freeze();
+                                }
+                            }) {
+                                hand_over_turn(turn, &mut state);
+                            }
+                        } else if command == "/stop" || command == "/goal pause" {
                             turn.agent.interrupt.interrupt(None);
                             // An interrupt of the turn leaves background
                             // sub-agents running: `/stop` stops them too,
@@ -793,11 +1225,20 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                                 state.status_message =
                                     "Steer queued for the next tool result".into();
                             }
+                        } else if let Some(text) =
+                            typed_honor_line(&turn.agent, command, turn.agent.honor_enabled())
+                        {
+                            // The owner typed it himself: it runs at once with his proof and
+                            // never waits in the queue, where no proof travels.
+                            state.status_message = text;
                         } else if queue_during_turn(&mut state, input, send_now) {
                             hand_over_turn(turn, &mut state);
                         }
+                        if switch_waits {
+                            state.status_message = crate::i18n::active_text("honor.afterTurn", &[]);
+                        }
                     } else {
-                        next_turn = Some(Turn::Input(input));
+                        next_turn = Some(Turn::Typed(input));
                     }
                     continue;
                 }
@@ -864,17 +1305,18 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
                     overlay.paste(&text);
                 } else if text.is_empty() {
                     // A picture in the clipboard arrives as an empty paste.
-                    if let Some(path) =
-                        super::clipboard::save_image(&hermes_config::hermes_home()).await
-                    {
-                        state.attach_image(&path);
-                    }
+                    state.attach_command("/paste").await;
                 } else {
                     state.paste(&text);
                 }
             }
             Event::Prompt(prompt) if running.is_some() => prompts.push_back(prompt),
             Event::Prompt(prompt) => prompt.finish(None),
+            Event::Scroll(lines)
+                if active_prompt.is_none() && state.agents_detail_row().is_some() =>
+            {
+                state.agents_scroll.by(lines);
+            }
             Event::Scroll(lines) => view.scroll(lines),
             Event::Mouse(mouse) => {
                 // A click is no second key of the chord: the wait ends.
@@ -890,6 +1332,62 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
             }
             Event::Interrupt => break,
             Event::FileSearch => state.file_search_ready(),
+            // The next pass of the loop finds the result in the child registry.
+            Event::ChildFinished => {}
+            // The messages of another chat stay in the store until that chat is open again.
+            Event::Topic {
+                chat,
+                messages,
+                again,
+            } if chat == open_chat.id() => {
+                let arrived = inbox.arrive(messages, again, running.is_some());
+                let mut done = arrived.done;
+                let orchestrator = match (running.as_ref(), app.as_ref()) {
+                    (Some(turn), _) => turn.agent.sub_agent_orchestrator().cloned(),
+                    (None, Some(app)) => Some(app.orchestrator.clone()),
+                    (None, None) => None,
+                };
+                done.extend(
+                    inbox.tell_children(arrived.for_children, again, |child, text| {
+                        orchestrator
+                            .as_ref()
+                            .is_some_and(|orchestrator| orchestrator.tell_child(child, text))
+                    }),
+                );
+                super::topic_inbox::confirm(&home, done);
+                if let Some(turn) = running.as_ref() {
+                    for guidance in &arrived.steer {
+                        turn.agent.steer(guidance);
+                    }
+                    // The question that the agent waits on: the one on the screen, else the next.
+                    let question = active_prompt
+                        .as_ref()
+                        .map(|(prompt, _)| prompt)
+                        .or_else(|| prompts.front())
+                        .filter(|prompt| !prompt.canceled());
+                    if arrived.stop {
+                        turn.agent.interrupt.interrupt(None);
+                        let stopped =
+                            orchestrator.map_or(0, |orchestrator| orchestrator.cancel_all());
+                        state.status_message =
+                            format!("Interrupting… Cancelled {stopped} sub-agent(s)");
+                    } else if let Some(((answer, tell), text)) = question
+                        .and_then(|prompt| inbox.answer_with(|text| prompt.topic_answer(text)))
+                    {
+                        if tell {
+                            turn.agent
+                                .steer(&format!("{} {text}", super::topic_inbox::FROM_TOPIC));
+                        }
+                        // The next pass of the loop sees the answered question and drops it.
+                        if let Some(prompt) = question {
+                            prompt.finish(Some(answer));
+                        }
+                    } else if inbox.has_input() {
+                        hand_over_turn(turn, &mut state);
+                    }
+                }
+            }
+            Event::Topic { .. } => {}
             Event::ContextWindow { model, window } => {
                 apply_context_window(&mut state, window_model.as_deref(), &model, window);
             }
@@ -934,7 +1432,8 @@ async fn run_terminal(mut app: App, mode: TuiMode) -> Result<(), AgentError> {
         let rows = view.take_remaining();
         tui.collapse_inline(&rows).map_err(terminal_error)?;
     }
-    tui.restore().map_err(terminal_error)
+    tui.restore().map_err(terminal_error)?;
+    Ok(app.and_then(|mut app| app.restart.take()))
 }
 
 /// Edit the draft in `$VISUAL`, `$EDITOR` or vi. `None` keeps the draft.
@@ -999,7 +1498,8 @@ fn submit_request(state: &TuiState, key: KeyEvent, chord_send_now: bool) -> Opti
 /// must be interrupted: "send now" with a text that is no slash command.
 fn requeue_edited(state: &mut TuiState, text: String, send_now: bool) -> bool {
     let hand_over = hands_over(&text, send_now);
-    state.queued_inputs.push_front(text);
+    let typed = std::mem::take(&mut state.edit_typed);
+    state.queue_push_front(text, typed);
     hand_over
 }
 
@@ -1008,7 +1508,8 @@ fn requeue_edited(state: &mut TuiState, text: String, send_now: bool) -> bool {
 /// plain message waits, and the next turn takes the plain messages from the
 /// front of the queue together. Returns true when the turn must be interrupted.
 fn queue_during_turn(state: &mut TuiState, input: String, send_now: bool) -> bool {
-    state.queued_inputs.push_back(input);
+    // Only the key handler calls this: the text is typed by the owner.
+    state.queue_push_back(input, true);
     send_now && queue_has_plain_message(state)
 }
 
@@ -1016,6 +1517,33 @@ fn queue_during_turn(state: &mut TuiState, input: String, send_now: bool) -> boo
 /// work for the next turn. With an empty queue it does what Enter does.
 fn empty_submit_interrupts(state: &TuiState, send_now: bool) -> bool {
     send_now && !state.queued_inputs.is_empty()
+}
+
+/// `/restart` during a turn: freeze the children, then put `/restart cut` at the front of the
+/// queue as a typed text. The goal stays as it is. A second call changes nothing while
+/// `/restart cut` waits at the front. Returns whether the turn is to be handed over.
+fn queue_restart(state: &mut TuiState, freeze: impl FnOnce()) -> bool {
+    if state.queued_inputs.front().map(String::as_str) == Some("/restart cut") {
+        return false;
+    }
+    freeze();
+    state.queue_push_front("/restart cut".to_string(), true);
+    true
+}
+
+/// The turn ended and `/restart cut` is no longer queued (the user edited or removed it): the
+/// freeze of [`queue_restart`] would last for ever, so `release` lets the children go on.
+/// Returns whether `release` ran.
+fn release_removed_restart(state: &TuiState, release: impl FnOnce()) -> bool {
+    if state
+        .queued_inputs
+        .iter()
+        .any(|text| text == "/restart cut")
+    {
+        return false;
+    }
+    release();
+    true
 }
 
 /// Interrupt the turn for the queued text. The goal stays active: the text
@@ -1143,6 +1671,16 @@ fn cap_reasoning(text: &mut String) {
 
 impl TuiState {
     fn take_draft(&mut self) -> String {
+        if self.completion_start == 0
+            && self.input.starts_with('/')
+            && self.completion_index.is_some()
+            && self
+                .completions
+                .iter()
+                .all(|name| crate::commands::help_for(name).is_some())
+        {
+            self.accept_completion();
+        }
         let input = self.take_expanded_input();
         self.clear_draft();
         input
@@ -1389,7 +1927,8 @@ impl TuiState {
         // A long draft is scrolled: the first row of the field is row `input_top`.
         let row = self.input_top + usize::from(row.saturating_sub(area.y));
         let column = usize::from(column.saturating_sub(area.x + 2));
-        grapheme_index_at(&self.input, width, row, column)
+        // A chip is one unit: a click or a drag never lands inside it.
+        self.chip_edge_nearest(grapheme_index_at(&self.input, width, row, column))
     }
 
     fn apply_stream_event(&mut self, event: Event, live: bool) -> Option<Event> {
@@ -1480,6 +2019,8 @@ impl TuiState {
             Event::AgentDone
             | Event::StreamChunk(_)
             | Event::StreamDelta(_)
+            | Event::ChildFinished
+            | Event::Topic { .. }
             | Event::Tool { .. } => {}
             input => return Some(input),
         }
@@ -1627,6 +2168,95 @@ fn color_code(color: ratatui::style::Color, foreground: bool) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn restart_in_a_turn_hands_it_over_and_keeps_the_goal() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let app = crate::app::tests::goal_app_with_silent_provider(usize::MAX, home.path());
+        let before = app.goal_row().map(|row| (row.objective, row.turns));
+        assert!(before.is_some());
+        let mut state = TuiState::default();
+        state.queue_push_back("later".into(), false);
+        let mut frozen = 0;
+        assert!(queue_restart(&mut state, || frozen += 1));
+        assert!(!queue_restart(&mut state, || frozen += 1));
+        assert_eq!(frozen, 1, "the second /restart freezes nothing");
+        let queue: Vec<_> = state.queued_inputs.iter().map(String::as_str).collect();
+        assert_eq!(queue, ["/restart cut", "later"]);
+        assert_eq!(state.queued_typed.front(), Some(&true));
+        let after = app.goal_row().map(|row| (row.objective, row.turns));
+        assert_eq!(before, after);
+        assert!(app.goal.as_ref().is_some_and(Goal::is_active));
+    }
+
+    #[test]
+    fn removed_restart_does_not_freeze_children() {
+        let mut state = TuiState::default();
+        state.queue_push_back("later".into(), false);
+        let mut frozen = 0;
+        let mut released = 0;
+        assert!(queue_restart(&mut state, || frozen += 1));
+        // The text is still queued: the freeze stays.
+        assert!(!release_removed_restart(&state, || released += 1));
+        // The user took `/restart cut` out of the queue before it ran.
+        state.queued_inputs.pop_front();
+        state.queued_typed.pop_front();
+        assert!(release_removed_restart(&state, || released += 1));
+        assert_eq!((frozen, released), (1, 1));
+        // A later `/restart` freezes again.
+        assert!(queue_restart(&mut state, || frozen += 1));
+        assert_eq!(frozen, 2);
+    }
+
+    /// The report of a stop reaches the transcript once, and the goal waits.
+    #[tokio::test]
+    async fn a_stop_is_shown_once_and_pauses_the_goal() {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("HERMES_HOME");
+        std::env::set_var("HERMES_HOME", home.path());
+        let mut app = crate::app::tests::goal_app_with_silent_provider(usize::MAX, home.path());
+        let plan = home.path().join("plan.md");
+        let urgent = app.agent.urgent().clone();
+        urgent.enter(plan.clone(), chrono::Utc::now().timestamp() + 3600);
+        urgent.end_turn();
+        let (events, _kept) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = TuiState::default();
+
+        show_urgent(&mut state, &mut app, home.path(), events.clone());
+        let path = plan.display().to_string();
+        assert_eq!(
+            state.pending_transcript.len(),
+            1,
+            "{:?}",
+            state.pending_transcript
+        );
+        assert!(state.pending_transcript[0].contains(&path));
+        assert!(
+            !app.goal.as_ref().is_some_and(Goal::is_active),
+            "the goal is paused"
+        );
+
+        show_urgent(&mut state, &mut app, home.path(), events);
+        assert_eq!(state.pending_transcript.len(), 1, "the report comes once");
+        match old {
+            Some(value) => std::env::set_var("HERMES_HOME", value),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
+    }
+
+    #[test]
+    fn only_a_plain_honor_switch_waits_for_the_turn() {
+        assert!(honor_switch_waits("/honor on"));
+        assert!(honor_switch_waits("/honor off"));
+        assert!(honor_switch_waits("/score on"));
+        assert!(!honor_switch_waits("/honor on now"));
+        assert!(!honor_switch_waits("/honor off +5"));
+        assert!(!honor_switch_waits("/honor"));
+        assert!(!honor_switch_waits("/honor +5"));
+        assert!(!honor_switch_waits("/help on"));
+    }
+
     #[test]
     fn tool_result_fills_a_section_and_toggling_changes_its_rows() {
         let mut state = TuiState::default();
@@ -1691,6 +2321,95 @@ mod tests {
         state.status_message = "Interrupting…".into();
         state.apply_stream_event(Event::Message("verdict\nline two".into()), false);
         assert_eq!(state.status_message, "Interrupting…");
+    }
+
+    fn limits_until(reset: &str, used: u32) -> hermes_agent::account_usage::Limits {
+        hermes_agent::account_usage::Limits::from_payload(
+            "anthropic",
+            &serde_json::json!({"seven_day": {"utilization": used, "resets_at": reset}}),
+        )
+    }
+
+    #[test]
+    fn a_failed_limits_answer_keeps_the_old_numbers_and_asks_no_more() {
+        let now: chrono::DateTime<chrono::Utc> = "2030-01-01T10:00:00Z".parse().unwrap();
+        let mut row = None;
+
+        // The next request waits for the reset: one hour.
+        let wait = apply_limits(
+            &mut row,
+            Some(limits_until("2030-01-01T11:00:00Z", 40)),
+            now,
+        );
+        assert_eq!(wait, Some(Duration::from_secs(3600)));
+
+        // 429, a timeout or a page in place of JSON: the numbers stay, marked as old.
+        assert_eq!(apply_limits(&mut row, None, now), None);
+        let kept = row.as_ref().unwrap();
+        assert!(kept.stale);
+        assert_eq!(kept.week.as_ref().unwrap().remaining, 60.0);
+
+        // A reset time in the past gives no request loop.
+        let wait = apply_limits(
+            &mut row,
+            Some(limits_until("2030-01-01T09:00:00Z", 10)),
+            now,
+        );
+        assert_eq!(wait, None);
+        assert!(!row.as_ref().unwrap().stale);
+
+        // A failure before the first answer leaves the row without numbers.
+        let mut empty = None;
+        assert_eq!(apply_limits(&mut empty, None, now), None);
+        assert!(empty.is_none());
+    }
+
+    #[tokio::test]
+    async fn limits_follow_the_login_and_a_provider_with_a_key_has_none() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = hermes_config::GatewayConfig {
+            home_dir: Some(home.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let login = |token: &'static str| {
+            let store = hermes_agent::auth::FileTokenStore::new(home.path());
+            async move {
+                store
+                    .upsert(hermes_agent::auth::OAuthCredential {
+                        provider: "anthropic".into(),
+                        access_token: token.into(),
+                        refresh_token: None,
+                        token_type: "Bearer".into(),
+                        scope: None,
+                        expires_at: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        assert!(subscription_of("ollama", &config).is_none());
+        let mut source = subscription_of("anthropic", &config);
+        assert!(source.as_ref().unwrap().2.is_none(), "no login yet");
+        assert!(!account_changed(&mut source));
+
+        // The login changed while a request ran: its answer is of the old account.
+        login("first").await;
+        assert!(account_changed(&mut source));
+        assert!(!account_changed(&mut source));
+        login("second").await;
+        assert!(account_changed(&mut source));
+
+        // The subscription was replaced by an API key: the row shows no limits.
+        config.llm_providers.insert(
+            "anthropic".to_owned(),
+            hermes_config::config::LlmProviderConfig {
+                api_key: Some("key".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(subscription_of("anthropic", &config).is_none());
+        assert!(!account_changed(&mut None));
     }
 
     #[tokio::test]
@@ -2201,6 +2920,87 @@ mod tests {
     }
 
     #[test]
+    fn a_click_inside_a_picture_chip_lands_on_its_nearest_edge() {
+        use super::super::PasteToken;
+
+        let mut state = TuiState::default();
+        for label in ["[Image #1]", "[Image #2]"] {
+            state.paste_tokens.push(PasteToken {
+                label: label.to_owned(),
+                text: format!("<{label}>"),
+                expanded: false,
+            });
+        }
+        // Display columns: "Дом " is 0..4, the first chip 4..14, the second 14..24.
+        state.input = "Дом [Image #1][Image #2] текст".to_owned();
+        state.input_area = Some(ratatui::layout::Rect::new(0, 5, 40, 3));
+        let first = state.input.find("[Image #1]").unwrap();
+        let second = first + "[Image #1]".len();
+        let after = second + "[Image #2]".len();
+
+        // The text starts after the two-cell gutter of the field.
+        let click = |state: &mut TuiState, column: u16| {
+            state.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                column + 2,
+                5,
+            ));
+            state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), column + 2, 5));
+            state.cursor_position
+        };
+        // Column -> stop: the nearest edge of the chip, the left one when both are as far.
+        let expected = [
+            (0, 0),
+            (3, first - 1),
+            (4, first),
+            (5, first),
+            (9, first),
+            (10, second),
+            (13, second),
+            (14, second),
+            (15, second),
+            (19, second),
+            (20, after),
+            (24, after),
+            (25, after + 1),
+        ];
+        for (column, stop) in expected {
+            assert_eq!(click(&mut state, column), stop, "click on column {column}");
+            assert_eq!(
+                state.selection_anchor,
+                Some(stop),
+                "anchor at column {column}"
+            );
+            assert!(state.input.is_char_boundary(stop));
+        }
+
+        // A drag takes the chip as a whole: its end is an edge as well.
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 5));
+        assert_eq!(state.selection_anchor, Some(0));
+        for (column, stop) in [(8, first), (11, second), (17, second), (21, after)] {
+            state.handle_mouse(mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                column + 2,
+                5,
+            ));
+            assert_eq!(state.cursor_position, stop, "drag to column {column}");
+        }
+        assert_eq!(
+            state.selected_range().map(|range| &state.input[range]),
+            Some("Дом [Image #1][Image #2]")
+        );
+        state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 23, 5));
+
+        // The same click on text without a chip stays on its own cell.
+        let mut plain = TuiState {
+            input: "Дом [Image #1]".to_owned(),
+            input_area: state.input_area,
+            ..TuiState::default()
+        };
+        assert_eq!(click(&mut plain, 6), first + 2);
+    }
+
+    #[test]
     fn mouse_click_outside_the_input_area_does_not_select() {
         let mut state = TuiState::default();
         state.paste("abc");
@@ -2208,6 +3008,77 @@ mod tests {
         state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 0));
         assert!(state.selection_anchor.is_none());
         assert!(!state.mouse_dragging);
+    }
+
+    #[test]
+    fn enter_submits_the_selected_export_command() {
+        let mut state = TuiState::default();
+        state.insert_text("/ex");
+        assert_eq!(state.completions[0], "/export");
+        assert_eq!(state.take_draft(), "/export");
+
+        state.insert_text("/ex");
+        state.completion_index = Some(1);
+        assert_eq!(state.take_draft(), "/exit");
+
+        state.insert_text("/ex");
+        state.accept_completion();
+        state.insert_text(" my chat.md");
+        assert_eq!(state.take_draft(), "/export my chat.md");
+
+        for command in ["/export", "/exit", "/quit"] {
+            state.insert_text(command);
+            assert_eq!(state.take_draft(), command);
+        }
+    }
+
+    /// Enter runs the row that the menu shows, and nothing after the menu is closed.
+    #[test]
+    fn enter_runs_only_the_command_that_the_menu_shows() {
+        let press = |state: &mut TuiState, code| {
+            state.handle_key(key_event(code, KeyModifiers::NONE));
+        };
+        let mut state = TuiState::default();
+
+        state.insert_text("/ex");
+        press(&mut state, KeyCode::Down);
+        assert_eq!(state.completions[state.completion_index.unwrap()], "/exit");
+        press(&mut state, KeyCode::Up);
+        assert_eq!(state.take_draft(), "/export");
+
+        state.insert_text("/ex");
+        press(&mut state, KeyCode::Tab);
+        assert_eq!(state.input, "/export");
+        assert_eq!(state.take_draft(), "/export");
+
+        // A prefix of other commands runs the first row, not `/export` and not `/exit`.
+        state.insert_text("/st");
+        let first = state.completions[0].clone();
+        assert!(state.completions.len() > 1 && first.starts_with("/st"));
+        assert_eq!(state.take_draft(), first);
+
+        // The menu is closed: the typed text goes as it is.
+        state.insert_text("/ex");
+        press(&mut state, KeyCode::Esc);
+        assert!(state.completions.is_empty());
+        assert_eq!(state.take_draft(), "/ex");
+
+        // `/exit` inside a text is text.
+        state.insert_text("do not /exit");
+        assert_eq!(state.take_draft(), "do not /exit");
+        state.insert_text("do not /ex");
+        assert_eq!(state.take_draft(), "do not /ex");
+    }
+
+    /// `/export` during a turn waits in the queue: the turn goes on and the file is
+    /// written from the whole chat after it.
+    #[test]
+    fn an_export_during_a_turn_waits_for_its_end() {
+        let mut state = TuiState::default();
+        for send_now in [false, true] {
+            assert!(!queue_during_turn(&mut state, "/export".into(), send_now));
+        }
+        assert_eq!(state.queued_inputs, ["/export", "/export"]);
     }
 
     #[test]

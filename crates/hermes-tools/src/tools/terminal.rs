@@ -119,13 +119,22 @@ impl ToolHandler for TerminalHandler {
             .backend
             .execute_command(command, timeout, workdir, background, pty)
             .await;
+        let mut hint = String::new();
         if let Some(processes) = &self.processes {
             for job in self.backend.take_background_jobs() {
-                processes.adopt(job).await;
+                // The job of a parallel call can be in the list too.
+                let is_ours = job.command == command;
+                let name = processes.adopt(job).await.name;
+                if is_ours {
+                    hint = format!(
+                        "\nIt is process {name}. To wait for its end, call process_registry \
+                         {{\"action\":\"wait\",\"name\":\"{name}\"}} one time instead of repeated checks."
+                    );
+                }
             }
         }
         match result {
-            Ok(output) => Ok(bounded(format_command_output(&output))),
+            Ok(output) => Ok(bounded(format_command_output(&output)) + &hint),
             Err(e) => Err(ToolError::ExecutionFailed(bounded(e.to_string()))),
         }
     }
@@ -157,7 +166,7 @@ impl ToolHandler for TerminalHandler {
             "background".into(),
             json!({
                 "type": "boolean",
-                "description": "Run command in background (default: false). It becomes process bg-<pid> of process_registry: read it with action output, stop it with action stop",
+                "description": "Run command in background (default: false). It becomes process bg-<pid> of process_registry: wait for its end with action wait, read it with action output, stop it with action stop",
                 "default": false
             }),
         );
@@ -393,8 +402,20 @@ mod tests {
     async fn a_background_command_is_managed_by_the_process_tool() {
         use crate::tools::process_registry::{ProcessManager, ProcessRegistryHandler};
 
+        /// The next test of this binary must not get the folder of this one, which is gone.
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HERMES_HOME", home),
+                    None => std::env::remove_var("HERMES_HOME"),
+                }
+            }
+        }
+
         let _env = hermes_config::managed_gateway::test_lock::lock();
         let home = tempfile::tempdir().unwrap();
+        let _restore = Restore(std::env::var_os("HERMES_HOME"));
         std::env::set_var("HERMES_HOME", home.path());
         let manager = std::sync::Arc::new(ProcessManager::new());
         let terminal = TerminalHandler::new(std::sync::Arc::new(
@@ -426,6 +447,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(output.contains("alive"), "{output}");
+        // The model learns the way to wait from the result itself.
+        let hint = format!(r#"{{"action":"wait","name":"{name}"}}"#);
+        assert!(started.contains(&hint), "{started}");
 
         let stopped = processes
             .execute(serde_json::json!({"action": "stop", "name": name, "timeout": 1}))

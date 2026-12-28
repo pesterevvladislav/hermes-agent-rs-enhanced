@@ -109,6 +109,16 @@ pub enum Event {
     Interrupt,
     /// The `@` file search has new results (walk or match progress).
     FileSearch,
+    /// A background sub-agent ended. Its result waits in the child registry; the event only
+    /// wakes the main loop.
+    ChildFinished,
+    /// A person wrote in the Telegram topic of the chat `chat`. `again`: a process of the chat
+    /// took the messages before and ended without a save.
+    Topic {
+        chat: String,
+        messages: Vec<hermes_tools::topic_store::TopicMessage>,
+        again: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +454,13 @@ pub(crate) enum Chord {
     SendNow(Option<String>),
 }
 
+/// The two scores of the honor mark: this session and the long-term one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HonorMark {
+    pub(crate) session: i32,
+    pub(crate) long_term: Option<i32>,
+}
+
 /// Mutable state for the TUI rendering loop.
 pub struct TuiState {
     /// Reasoning effort of the current model, shown in the status line.
@@ -481,6 +498,11 @@ pub struct TuiState {
     pub stream_needs_break: bool,
     pub(crate) pending_input: Option<String>,
     pub(crate) queued_inputs: VecDeque<String>,
+    /// For each queued text: the key handler put it there. Only that handler sets a mark; a
+    /// missing mark is false. Never saved or restored.
+    pub(crate) queued_typed: VecDeque<bool>,
+    /// The mark of the queue entry that `take_queue_edit` took out; an edit keeps it.
+    pub(crate) edit_typed: bool,
     /// Queue item loaded into the composer for editing, if any.
     pub queue_edit_index: Option<usize>,
     /// Ctrl+X was pressed and waits for the second key of the chord (Ctrl+S sends now).
@@ -491,9 +513,15 @@ pub struct TuiState {
     pub(crate) extended_keys: bool,
     /// Collapsed pastes, restored to full text when the draft is taken.
     paste_tokens: Vec<PasteToken>,
+    /// The draft goes to a model that cannot see: its pictures turn into notes.
+    blind_draft: bool,
+    /// Pictures that are being checked and copied on a blocking thread: the chip appears when
+    /// the copy is done, and a submit waits for all of them.
+    attaching: Vec<tokio::task::JoinHandle<Result<hermes_core::ImageAttachment, String>>>,
     pub(crate) usage: Option<hermes_core::UsageStats>,
     /// Model context limit in tokens, when the caller knows it.
     pub context_max: Option<usize>,
+    pub(crate) limits: Option<hermes_agent::account_usage::Limits>,
     /// When the running turn started, for the busy indicator.
     pub turn_started_at: Option<std::time::Instant>,
     /// Whether the live screen draws the reasoning text, not only its header row.
@@ -536,8 +564,12 @@ pub struct TuiState {
     pub agents_overlay: bool,
     /// Cursor of the agents overlay list.
     pub agents_selected: usize,
-    /// Enter in the overlay shows the full record of the selected agent.
+    /// Enter in the overlay opens the window of the selected agent.
     pub agents_detail: bool,
+    /// Work of the agent whose window is open.
+    pub agents_steps: subagents::Steps,
+    /// Position in that window. The drawing measures it, the keys move it.
+    pub agents_scroll: subagents::Scroll,
     /// Kill requested by the overlay (`id`, subtree); drained by the runtime.
     pub agents_kill: Option<(String, bool)>,
     /// Child id while `e` types mid-run guidance in the overlay.
@@ -572,8 +604,15 @@ pub struct TuiState {
     pub(crate) title: Option<String>,
     /// Git branch of the working folder, read at the start and after each turn.
     pub(crate) git_branch: Option<String>,
+    /// The honor mark above the input; `None` while the feature is off. Refreshed after a
+    /// turn, an owner command and a change of the chat, never read per frame.
+    pub(crate) honor: Option<HonorMark>,
+    /// The mode `urgent_finalization` of this chat is on: the title rule names it.
+    pub(crate) urgent: bool,
     /// When this TUI opened: the agents dock shows only children that started later.
     pub(crate) agents_since: chrono::DateTime<chrono::Utc>,
+    /// The chat whose agents the dock shows; another chat clears the dock at the next poll.
+    pub(crate) agents_chat: Option<String>,
 }
 
 /// A collapsed paste: the chip shown in the composer and the text it stands for.
@@ -687,13 +726,18 @@ impl Default for TuiState {
             stream_needs_break: false,
             pending_input: None,
             queued_inputs: VecDeque::new(),
+            queued_typed: VecDeque::new(),
+            edit_typed: false,
             queue_edit_index: None,
             ctrl_x_pending: false,
             chord: ChordMemory::default(),
             extended_keys: false,
             paste_tokens: Vec::new(),
+            blind_draft: false,
+            attaching: Vec::new(),
             usage: None,
             context_max: None,
+            limits: None,
             turn_started_at: None,
             show_reasoning: false,
             hide_tools: false,
@@ -716,6 +760,8 @@ impl Default for TuiState {
             agents_overlay: false,
             agents_selected: 0,
             agents_detail: false,
+            agents_steps: subagents::Steps::default(),
+            agents_scroll: subagents::Scroll::default(),
             agents_kill: None,
             agents_steering: None,
             agents_steer_text: String::new(),
@@ -733,7 +779,10 @@ impl Default for TuiState {
             request_timing: None,
             title: None,
             git_branch: None,
+            honor: None,
+            urgent: false,
             agents_since: chrono::Utc::now(),
+            agents_chat: None,
         }
     }
 }
@@ -1030,10 +1079,80 @@ impl TuiState {
         }
     }
 
-    /// Put a picture into the draft as a chip. On submit the chip becomes the note of the
-    /// reference's text mode, which sends the model to `vision_analyze`.
+    /// Put a picture into the draft as a chip. The file is checked and copied into the picture
+    /// folder of the home; on submit the chip becomes the picture itself (or, for a model that
+    /// cannot see, the note for `vision_analyze`).
     pub(crate) fn attach_image(&mut self, path: &std::path::Path) {
+        self.attach_image_from(path, false);
+    }
+
+    /// Like `attach_image`; with `temporary` the source file is removed after the copy is
+    /// done, on success and on error, unless the stored copy is the source itself.
+    fn attach_image_from(&mut self, path: &std::path::Path, temporary: bool) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let home = hermes_config::hermes_home();
+        let work = move || {
+            let result = hermes_agent::images::attach_file(&home, &path);
+            if temporary {
+                let same = result.as_ref().is_ok_and(|image| {
+                    let stored = std::path::Path::new(&image.path);
+                    stored == path
+                        || matches!(
+                            (stored.canonicalize(), path.canonicalize()),
+                            (Ok(a), Ok(b)) if a == b
+                        )
+                });
+                if !same {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            result
+        };
+        match tokio::runtime::Handle::try_current() {
+            // The checks and the copy may take long for a big file: not on the event loop.
+            Ok(runtime) => self.attaching.push(runtime.spawn_blocking(work)),
+            Err(_) => {
+                let result = work();
+                self.finish_attachment(result);
+            }
+        }
+    }
+
+    /// True while a picture is still being copied.
+    pub(crate) fn is_attaching(&self) -> bool {
+        !self.attaching.is_empty()
+    }
+
+    /// Put the chips of the pictures that are done into the draft; the others stay pending.
+    pub(crate) fn poll_attachments(&mut self) {
+        use futures::FutureExt;
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attaching)
+            .into_iter()
+            .partition(|task| task.is_finished());
+        self.attaching = waiting;
+        for task in done {
+            if let Some(result) = task.now_or_never() {
+                self.finish_attachment(result.unwrap_or_else(|e| Err(e.to_string())));
+            }
+        }
+    }
+
+    /// Wait for every picture that is being copied: a submit sends the chips of the draft.
+    pub(crate) async fn finish_attachments(&mut self) {
+        for task in std::mem::take(&mut self.attaching) {
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            self.finish_attachment(result);
+        }
+    }
+
+    fn finish_attachment(&mut self, result: Result<hermes_core::ImageAttachment, String>) {
+        let image = match result {
+            Ok(image) => image,
+            Err(error) => {
+                self.status_message = crate::i18n::active_text("images.attachFailed", &[&error]);
+                return;
+            }
+        };
         let number = self
             .paste_tokens
             .iter()
@@ -1043,29 +1162,57 @@ impl TuiState {
         let label = format!("[Image #{number}]");
         self.paste_tokens.push(PasteToken {
             label: label.clone(),
-            text: images::image_note(&path),
+            text: images::register_attachment(&image),
             expanded: false,
         });
         self.insert_text(&label);
-        // The tool is registered only with this key.
-        if std::env::var_os("OPENAI_API_KEY").is_none() {
-            self.status_message =
-                "The model cannot view the image: vision_analyze needs OPENAI_API_KEY".into();
+    }
+
+    /// Put a draft that `/undo` gave back into the composer; each picture marker of it becomes
+    /// a chip again.
+    pub(crate) fn restore_draft(&mut self, draft: String) {
+        let mut chips = Vec::new();
+        let text = images::chips_of(&draft, &mut chips);
+        for (label, marker) in chips {
+            self.paste_tokens.push(PasteToken {
+                label,
+                text: marker,
+                expanded: false,
+            });
         }
+        self.cursor_position = text.len();
+        self.input = text;
+    }
+
+    /// True when the draft holds a chip of an attached picture.
+    pub(crate) fn draft_has_pictures(&self) -> bool {
+        self.paste_tokens
+            .iter()
+            .any(|token| token.label.starts_with("[Image #") && self.input.contains(&token.label))
     }
 
     /// `/paste` and `/image PATH`: attach a picture from the clipboard or from a file.
     async fn attach_command(&mut self, command: &str) {
+        if command == "/image" {
+            // No path yet: leave the command in the draft so that the path can be typed.
+            self.insert_text("/image ");
+            return;
+        }
+        let from_clipboard = command.strip_prefix("/image ").is_none();
         let path = match command.strip_prefix("/image ") {
             Some(path) => images::image_path(path),
             None => clipboard::save_image(&hermes_config::hermes_home()).await,
         };
         match path {
-            Some(path) => self.attach_image(&path),
-            None if command.starts_with("/image ") => {
-                self.status_message = "Not an image file".into();
+            Some(path) => {
+                // The copy by hash replaces the temporary clipboard file, which the
+                // background work removes after the copy.
+                self.attach_image_from(&path, from_clipboard);
             }
-            None => self.status_message = "No image found in clipboard".into(),
+            None if !from_clipboard => {
+                self.status_message = crate::i18n::active_text("images.notImage", &[]);
+            }
+            None => self.status_message = crate::i18n::active_text("images.noClipboard", &[]),
         }
     }
 
@@ -1099,6 +1246,9 @@ impl TuiState {
             }
         } else {
             for token in self.paste_tokens.iter_mut() {
+                if token.label.starts_with("[Image #") {
+                    continue;
+                }
                 if self.input.contains(&token.label) {
                     self.input = self.input.replacen(&token.label, &token.text, 1);
                     token.expanded = true;
@@ -1114,6 +1264,65 @@ impl TuiState {
         let anchor = self.selection_anchor?;
         (anchor != self.cursor_position)
             .then_some(anchor.min(self.cursor_position)..anchor.max(self.cursor_position))
+    }
+
+    /// Byte ranges of the collapsed chips that are in the input now, in text order. A token
+    /// takes the first occurrence of its label that no earlier token took, so two equal
+    /// labels (the same long paste twice) are two chips. A label typed by hand, without a
+    /// token, is plain text, and so is the label of an expanded token.
+    fn chip_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for token in self
+            .paste_tokens
+            .iter()
+            .filter(|token| !token.expanded && !token.label.is_empty())
+        {
+            let taken = self
+                .input
+                .match_indices(&token.label)
+                .map(|(start, label)| start..start + label.len())
+                .find(|range| {
+                    !ranges
+                        .iter()
+                        .any(|other| other.start < range.end && range.start < other.end)
+                });
+            ranges.extend(taken);
+        }
+        ranges.sort_by_key(|range| range.start);
+        ranges
+    }
+
+    /// The chip that holds `position` strictly inside, if any: an edge is not inside.
+    fn chip_around(&self, position: usize) -> Option<std::ops::Range<usize>> {
+        self.chip_ranges()
+            .into_iter()
+            .find(|range| range.start < position && position < range.end)
+    }
+
+    /// `position`, or the left edge of the chip that holds it: the stop of a move to the left.
+    fn chip_edge_left(&self, position: usize) -> usize {
+        self.chip_around(position)
+            .map_or(position, |chip| chip.start)
+    }
+
+    /// `position`, or the right edge of the chip that holds it: the stop of a move to the right.
+    fn chip_edge_right(&self, position: usize) -> usize {
+        self.chip_around(position).map_or(position, |chip| chip.end)
+    }
+
+    /// `position`, or the nearest edge of the chip that holds it, measured in screen cells.
+    /// With the same distance to both edges the left one wins.
+    fn chip_edge_nearest(&self, position: usize) -> usize {
+        let Some(chip) = self.chip_around(position) else {
+            return position;
+        };
+        let cells =
+            |range: std::ops::Range<usize>| self.input.get(range).map_or(0, |text| text.width());
+        if cells(position..chip.end) < cells(chip.start..position) {
+            chip.end
+        } else {
+            chip.start
+        }
     }
 
     fn move_cursor(&mut self, position: usize, select: bool) {
@@ -1183,7 +1392,7 @@ impl TuiState {
         };
         let current = std::mem::replace(&mut self.input, input);
         self.redo_stack.push((current, self.cursor_position));
-        self.cursor_position = cursor.min(self.input.len());
+        self.cursor_position = self.chip_edge_nearest(cursor.min(self.input.len()));
         self.selection_anchor = None;
         self.clear_completions();
     }
@@ -1194,7 +1403,7 @@ impl TuiState {
         };
         let current = std::mem::replace(&mut self.input, input);
         self.undo_stack.push((current, self.cursor_position));
-        self.cursor_position = cursor.min(self.input.len());
+        self.cursor_position = self.chip_edge_nearest(cursor.min(self.input.len()));
         self.selection_anchor = None;
         self.clear_completions();
     }
@@ -1298,7 +1507,37 @@ impl TuiState {
     /// edit never goes out with its old text: at index `i > 0` at most `i`
     /// items are taken, and the edit follows its item. At index 0 the first
     /// item is taken alone and its edit ends (as before the merge existed).
+    #[cfg(test)]
     pub(crate) fn take_next_queued(&mut self) -> Option<String> {
+        self.take_next_queued_marked().map(|(text, _)| text)
+    }
+
+    /// Marks of the queue, one per text: a missing mark is false.
+    fn align_queue_marks(&mut self) {
+        let len = self.queued_inputs.len();
+        self.queued_typed.truncate(len);
+        while self.queued_typed.len() < len {
+            self.queued_typed.push_back(false);
+        }
+    }
+
+    /// Put a text at the back of the queue; `typed` is set only by the key handler.
+    pub(crate) fn queue_push_back(&mut self, text: String, typed: bool) {
+        self.align_queue_marks();
+        self.queued_inputs.push_back(text);
+        self.queued_typed.push_back(typed);
+    }
+
+    /// Put a text at the front of the queue; `typed` is set only by the key handler.
+    pub(crate) fn queue_push_front(&mut self, text: String, typed: bool) {
+        self.align_queue_marks();
+        self.queued_inputs.push_front(text);
+        self.queued_typed.push_front(typed);
+    }
+
+    /// Like [`Self::take_next_queued`], and whether the owner typed every taken text.
+    pub(crate) fn take_next_queued_marked(&mut self) -> Option<(String, bool)> {
+        self.align_queue_marks();
         let merged = if self
             .queued_inputs
             .front()
@@ -1321,8 +1560,9 @@ impl TuiState {
             return None;
         }
         let taken: Vec<String> = self.queued_inputs.drain(..count).collect();
+        let typed = self.queued_typed.drain(..count).all(|mark| mark);
         self.shift_queue_edit(count);
-        Some(taken.join("\n"))
+        Some((taken.join("\n"), typed))
     }
 
     /// Ctrl+X in the composer. A selection is cut; with none, the queue item
@@ -1406,8 +1646,11 @@ impl TuiState {
         let index = self.queue_edit_index?;
         let text = self.take_expanded_input();
         self.clear_draft();
+        self.align_queue_marks();
+        self.edit_typed = false;
         if index < self.queued_inputs.len() {
             self.queued_inputs.remove(index);
+            self.edit_typed = self.queued_typed.remove(index).unwrap_or(false);
         }
         Some(text)
     }
@@ -1498,12 +1741,48 @@ impl TuiState {
         self.todo_snapshot = TodoSnapshot::from_items(items);
     }
 
-    /// Reload the agents dock from the lineage directory. Returns true when
-    /// the rows changed.
-    pub fn poll_subagents(&mut self, dir: &std::path::Path) -> bool {
+    /// Reload the agents dock from the lineage directory, and the steps of the agent whose
+    /// window is open. The dock shows the agents of the chat `chat_id` only. Returns true when
+    /// something changed.
+    pub fn poll_subagents(&mut self, dir: &std::path::Path, chat_id: &str) -> bool {
+        let left_chat = self.follow_agents_chat(chat_id);
+        let new_rows = self.poll_lineage(dir, chat_id);
+        let shown = self.agents_detail_row();
+        let new_steps = shown.is_some_and(|row| self.agents_steps.follow(dir, &row.id));
+        left_chat || new_rows || new_steps
+    }
+
+    /// Drop what the dock holds of the previous chat when another chat opens: rows, cursor,
+    /// snapshots and the window. The files stay, so the chat shows its agents again when it is
+    /// open again. Returns true when something of the old chat was on the screen.
+    fn follow_agents_chat(&mut self, chat_id: &str) -> bool {
+        if self.agents_chat.as_deref() == Some(chat_id) {
+            return false;
+        }
+        // The first poll opens the chat: the dock holds nothing of another chat yet.
+        if self.agents_chat.replace(chat_id.to_owned()).is_none() {
+            return false;
+        }
+        let shown = !self.subagents.is_empty()
+            || !self.agents_history.is_empty()
+            || self.agents_detail
+            || self.agents_history_index.is_some();
+        self.subagents.clear();
+        self.agents_history.clear();
+        self.agents_history_index = None;
+        self.agents_selected = 0;
+        self.agents_detail = false;
+        self.agents_steps = subagents::Steps::default();
+        self.agents_scroll = subagents::Scroll::default();
+        self.agents_steering = None;
+        self.agents_steer_text.clear();
+        shown
+    }
+
+    fn poll_lineage(&mut self, dir: &std::path::Path, chat_id: &str) -> bool {
         // Records of earlier runs stay on disk; a child that an earlier, killed
         // process left as «started» would otherwise look like a live agent.
-        let mut rows = subagents::read_lineage(dir);
+        let mut rows = subagents::read_chat_lineage(dir, chat_id);
         rows.retain(|row| row.started_at >= self.agents_since);
         if rows == self.subagents {
             return false;
@@ -1515,9 +1794,32 @@ impl TuiState {
                 self.agents_history_index = Some(index.saturating_sub(1));
             }
         }
+        // A new agent or another status can move the rows: the cursor stays on its agent.
+        let selected = self.agents_rows().into_iter().nth(self.agents_selected);
         self.subagents = rows;
+        if let Some(selected) = selected {
+            let find = |state: &Self| {
+                let rows = state.agents_rows();
+                rows.iter().position(|row| row.id == selected.id)
+            };
+            let mut index = find(self);
+            if index.is_none() && self.agents_detail {
+                // The filter hides an agent that has just ended; its window stays open.
+                self.agents_filter = subagents::FilterMode::All;
+                index = find(self);
+            }
+            self.agents_selected = index.unwrap_or(self.agents_selected);
+        }
         self.clamp_agents_selected();
         true
+    }
+
+    /// The agent whose window is open.
+    pub fn agents_detail_row(&self) -> Option<subagents::SubagentRow> {
+        if !(self.agents_overlay && self.agents_detail) {
+            return None;
+        }
+        self.agents_rows().into_iter().nth(self.agents_selected)
     }
 
     /// Rows of the agents overlay after the `s`/`f` ordering and filter,
@@ -1552,9 +1854,23 @@ impl TuiState {
         self.agents_selected = self.agents_selected.min(len.saturating_sub(1));
     }
 
-    /// Keys of the Ctrl+T agents overlay: move, detail, sort, filter, steer,
-    /// kill, close (reference `agentsOverlay.tsx`).
+    /// Selects the next (+1) or the previous (-1) agent, round the ends of the list.
+    fn step_agent(&mut self, delta: isize) {
+        let len = self.agents_rows().len().max(1) as isize;
+        self.agents_selected = (self.agents_selected as isize + delta).rem_euclid(len) as usize;
+    }
+
+    /// Keys of the Ctrl+T agents overlay. The window of another agent opens at its newest step.
     fn agents_overlay_key(&mut self, key: crossterm::event::KeyEvent) {
+        let shown = self.agents_detail_row().map(|row| row.id);
+        self.agents_key(key);
+        if self.agents_detail_row().map(|row| row.id) != shown {
+            self.agents_scroll = subagents::Scroll::default();
+        }
+    }
+
+    /// Move, detail, sort, filter, steer, kill, close (reference `agentsOverlay.tsx`).
+    fn agents_key(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode as Key, KeyModifiers};
 
         if let Some(id) = self.agents_steering.clone() {
@@ -1584,6 +1900,25 @@ impl TuiState {
                 _ => {}
             }
             return;
+        }
+
+        if self.agents_detail {
+            let page = self.agents_scroll.page();
+            match key.code {
+                Key::Up | Key::Char('k') => return self.agents_scroll.by(-1),
+                Key::Down | Key::Char('j') => return self.agents_scroll.by(1),
+                Key::PageUp => return self.agents_scroll.by(-page),
+                Key::PageDown => return self.agents_scroll.by(page),
+                Key::Home | Key::Char('g') => return self.agents_scroll.by(isize::MIN),
+                Key::End | Key::Char('G') => return self.agents_scroll.by(isize::MAX),
+                Key::Tab => return self.step_agent(1),
+                Key::BackTab => return self.step_agent(-1),
+                Key::Esc | Key::Left => {
+                    self.agents_detail = false;
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
@@ -1673,9 +2008,16 @@ impl TuiState {
             return;
         };
         let start = self.completion_start;
-        let end = self.input[self.cursor_position..]
+        let word_end = self.input[self.cursor_position..]
             .find(char::is_whitespace)
             .map_or(self.input.len(), |end| self.cursor_position + end);
+        // A chip is no part of the word: the word ends in front of the next chip.
+        let end = self
+            .chip_ranges()
+            .iter()
+            .map(|chip| chip.start)
+            .find(|&chip_start| chip_start >= self.cursor_position)
+            .map_or(word_end, |chip_start| word_end.min(chip_start));
         self.replace_text(start..end, &text);
         self.clear_completions();
     }
@@ -1687,6 +2029,8 @@ impl TuiState {
         let start = before.rfind(char::is_whitespace).map_or(0, |index| {
             index + before[index..].chars().next().map_or(0, char::len_utf8)
         });
+        // The whitespace inside a chip does not start a word: the word starts after the chip.
+        let start = self.chip_edge_right(start).min(self.cursor_position);
         let word = &before[start..];
         self.completion_start = start;
 
@@ -1701,7 +2045,10 @@ impl TuiState {
         if start > 0 && word.starts_with('/') && !word[1..].contains('/') {
             self.completions = complete_skill(&hermes_config::hermes_home().join("skills"), word);
         }
-        if matches!(before[..start].trim_end(), "/load" | "/resume") {
+        if before[..start].trim_end() == "/image" && !before[..start].ends_with("/image") {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            self.completions = complete_image_path(&cwd, word);
+        } else if matches!(before[..start].trim_end(), "/load" | "/resume") {
             self.completions =
                 complete_session(&hermes_config::hermes_home().join("sessions"), word);
         } else if self.completions.is_empty()
@@ -1769,7 +2116,8 @@ impl TuiState {
             }
             position += grapheme.len();
         }
-        position
+        // A chip is one unit: the cursor never stops inside it.
+        self.chip_edge_nearest(position)
     }
 
     fn cursor_up(&self) -> Option<usize> {
@@ -1795,11 +2143,13 @@ impl TuiState {
         if self.cursor_position == start {
             return start.saturating_sub(1);
         }
-        self.input[start..self.cursor_position]
+        let target = self.input[start..self.cursor_position]
             .graphemes(true)
             .next_back()
             .map(str::len)
-            .map_or(start, |len| self.cursor_position - len)
+            .map_or(start, |len| self.cursor_position - len);
+        // A chip is crossed in one step.
+        self.chip_edge_left(target)
     }
 
     fn right_edge(&self) -> usize {
@@ -1807,31 +2157,35 @@ impl TuiState {
         if self.cursor_position == end {
             return (end + 1).min(self.input.len());
         }
-        self.input[self.cursor_position..end]
+        let target = self.input[self.cursor_position..end]
             .graphemes(true)
             .next()
             .map(str::len)
-            .map_or(end, |len| self.cursor_position + len)
+            .map_or(end, |len| self.cursor_position + len);
+        self.chip_edge_right(target)
     }
 
     fn word_left(&self) -> usize {
-        self.input[..self.cursor_position]
+        let target = self.input[..self.cursor_position]
             .grapheme_indices(true)
             .rev()
             .skip_while(|(_, grapheme)| whitespace_grapheme(grapheme))
             .take_while(|(_, grapheme)| !whitespace_grapheme(grapheme))
             .last()
-            .map_or(0, |(position, _)| position)
+            .map_or(0, |(position, _)| position);
+        // The space inside a chip is no word break.
+        self.chip_edge_left(target)
     }
 
     fn word_right(&self) -> usize {
-        self.input[self.cursor_position..]
+        let target = self.input[self.cursor_position..]
             .grapheme_indices(true)
             .skip_while(|(_, grapheme)| whitespace_grapheme(grapheme))
             .find(|(_, grapheme)| whitespace_grapheme(grapheme))
             .map_or(self.input.len(), |(position, _)| {
                 self.cursor_position + position
-            })
+            });
+        self.chip_edge_right(target)
     }
 
     /// Get the spinner character for the current frame.
@@ -2010,6 +2364,26 @@ fn at_query(word: &str) -> Option<(Option<bool>, &str)> {
 }
 
 fn complete_path(cwd: &std::path::Path, word: &str) -> Vec<String> {
+    complete_path_filtered(cwd, word, false)
+}
+
+/// Folders and picture files (`png`, `jpg`, `jpeg`, `gif`, `webp`) for `/image`.
+fn complete_image_path(cwd: &std::path::Path, word: &str) -> Vec<String> {
+    complete_path_filtered(cwd, word, true)
+}
+
+fn is_picture_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["png", "jpg", "jpeg", "gif", "webp"]
+                .iter()
+                .any(|picture| extension.eq_ignore_ascii_case(picture))
+        })
+}
+
+fn complete_path_filtered(cwd: &std::path::Path, word: &str, pictures_only: bool) -> Vec<String> {
     use std::path::{Path, PathBuf};
 
     let (kind, path) = if let Some(path) = word.strip_prefix("@file:") {
@@ -2053,6 +2427,9 @@ fn complete_path(cwd: &std::path::Path, word: &str) -> Vec<String> {
                 .ok()
                 .is_some_and(|kind| kind.is_dir() || kind.is_symlink() && entry.path().is_dir());
             if kind.is_some_and(|expected| expected != directory) {
+                return None;
+            }
+            if pictures_only && !directory && !is_picture_name(&name) {
                 return None;
             }
             let marker = if word.starts_with('@') {
@@ -2126,13 +2503,15 @@ fn complete_skill(skills: &std::path::Path, word: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 pub mod clipboard;
+pub(crate) mod closed_chat;
 mod cursor_backend;
 mod history;
 pub mod images;
 mod overlays;
 /// Render the full TUI frame.
-mod runtime;
+pub(crate) mod runtime;
 pub mod subagents;
+mod topic_inbox;
 mod view;
 
 use cursor_backend::{CursorTrackingBackend, TuiTerminal};
@@ -2143,7 +2522,7 @@ pub(crate) use overlays::{DELETE_SESSION, NEW_SESSION};
 pub use runtime::{run, run_mode, run_native};
 
 pub fn render(frame: &mut Frame, app: &App, state: &mut TuiState) {
-    let goal = app.goal.as_ref().map(crate::goal::Goal::row);
+    let goal = app.goal_row();
     view::View::new(&crate::skin_engine::terminal_theme()).render(
         frame,
         state,
@@ -2166,6 +2545,10 @@ pub struct StreamHandle {
 impl StreamHandle {
     pub(crate) fn send_status(&self, message: String) {
         let _ = self.sender.send(Event::Message(message));
+    }
+
+    pub(crate) fn send_child_finished(&self) {
+        let _ = self.sender.send(Event::ChildFinished);
     }
 
     pub(crate) fn send_activity(&self, message: String) {
@@ -2431,26 +2814,458 @@ mod tests {
         assert_eq!(state.input, chip);
     }
 
+    /// A real 1x1 PNG.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// Run `body` with a temporary home; the picture folder lands there.
+    fn with_temp_home(body: impl FnOnce(&std::path::Path)) {
+        let _lock = hermes_config::managed_gateway::test_lock::lock();
+        let home = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("HERMES_HOME");
+        std::env::set_var("HERMES_HOME", home.path());
+        body(home.path());
+        match old {
+            Some(value) => std::env::set_var("HERMES_HOME", value),
+            None => std::env::remove_var("HERMES_HOME"),
+        }
+    }
+
+    // The chip does not carry the `vision_analyze` note; it carries a
+    // marker that `split_pictures` turns into an attached picture (the note is only for a
+    // model that cannot see, see `blind_text`).
     #[test]
     fn a_pasted_image_path_attaches_the_picture() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("my cat.png");
-        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        with_temp_home(|home| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("my cat.png");
+            std::fs::write(&path, TINY_PNG).unwrap();
+            let mut state = TuiState::default();
+
+            // A dropped file arrives quoted or with escaped spaces.
+            state.paste(&format!("'{}'", path.display()));
+            state.paste(&path.display().to_string().replace(' ', "\\ "));
+            assert_eq!(state.input, "[Image #1][Image #2]");
+            assert!(state.draft_has_pictures());
+
+            let sent = state.take_expanded_input();
+            let (text, pictures) = images::split_pictures(&sent);
+            assert_eq!(text, "[Image #1][Image #2]");
+            assert_eq!(pictures.len(), 2);
+            assert_eq!(std::fs::read(&pictures[0].path).unwrap(), TINY_PNG);
+            assert!(pictures[0]
+                .path
+                .starts_with(&home.join("images").display().to_string()));
+            let blind = images::blind_text(&sent);
+            assert!(blind.contains("vision_analyze"), "{blind}");
+
+            // A path to anything else stays text.
+            state.clear_draft();
+            state.paste("/nowhere/cat.png");
+            assert_eq!(state.input, "/nowhere/cat.png");
+        });
+    }
+
+    #[test]
+    fn a_picture_chip_appears_when_the_copy_is_done_and_a_submit_waits_for_it() {
+        with_temp_home(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.png");
+            std::fs::write(&path, TINY_PNG).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut state = TuiState::default();
+                state.attach_image(&path);
+                assert!(state.is_attaching(), "the copy runs apart");
+                assert!(state.input.is_empty(), "no chip before the copy is done");
+                state.finish_attachments().await;
+                assert!(!state.is_attaching());
+                assert_eq!(state.input, "[Image #1]");
+                assert!(state.draft_has_pictures());
+            });
+        });
+    }
+
+    #[test]
+    fn an_undone_draft_gets_its_chips_back() {
+        with_temp_home(|_| {
+            let image = hermes_core::ImageAttachment {
+                path: "/images/dddd.png".into(),
+                media_type: "image/png".into(),
+            };
+            let marker = images::register_attachment(&image);
+            let mut state = TuiState::default();
+            state.restore_draft(format!("see {marker}"));
+            assert_eq!(state.input, "see [Image #1]");
+            assert!(state.draft_has_pictures());
+            let sent = state.take_expanded_input();
+            assert_eq!(images::split_pictures(&sent).1, vec![image]);
+        });
+    }
+
+    #[test]
+    fn a_deleted_chip_sends_nothing() {
+        with_temp_home(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.png");
+            std::fs::write(&path, TINY_PNG).unwrap();
+            let mut state = TuiState::default();
+            state.attach_image(&path);
+            state.input = "hello".into();
+            assert!(!state.draft_has_pictures());
+            let sent = state.take_expanded_input();
+            assert_eq!(sent, "hello");
+            assert!(images::split_pictures(&sent).1.is_empty());
+        });
+    }
+
+    /// A composer that holds `input` and, for each label, a collapsed chip whose text is
+    /// `<label>`. The cursor stands at the start.
+    fn state_with_chips(input: &str, labels: &[&str]) -> TuiState {
         let mut state = TuiState::default();
+        for label in labels {
+            state.paste_tokens.push(PasteToken {
+                label: (*label).to_owned(),
+                text: format!("<{label}>"),
+                expanded: false,
+            });
+        }
+        state.input = input.to_owned();
+        state.cursor_position = 0;
+        state
+    }
 
-        // A dropped file arrives quoted or with escaped spaces.
-        state.paste(&format!("'{}'", path.display()));
-        state.paste(&path.display().to_string().replace(' ', "\\ "));
-        assert_eq!(state.input, "[Image #1][Image #2]");
+    /// Press one key in a composer that has no history to browse.
+    fn tap(
+        state: &mut TuiState,
+        code: crossterm::event::KeyCode,
+        modifiers: crossterm::event::KeyModifiers,
+    ) {
+        press(state, code, modifiers, &[], &mut 0);
+    }
 
-        let sent = state.take_expanded_input();
-        let note = format!("vision_analyze tool using image_url: {}]", path.display());
-        assert_eq!(sent.matches(&note).count(), 2, "{sent}");
+    /// True when `position` lies strictly inside one of the chips of the draft.
+    fn inside_a_chip(state: &TuiState, position: usize) -> bool {
+        state
+            .chip_ranges()
+            .iter()
+            .any(|range| range.start < position && position < range.end)
+    }
 
-        // A path to anything else stays text.
-        state.clear_draft();
-        state.paste("/nowhere/cat.png");
-        assert_eq!(state.input, "/nowhere/cat.png");
+    #[test]
+    fn arrows_step_over_a_picture_chip_as_one_unit() {
+        use crossterm::event::{KeyCode, KeyModifiers as Mod};
+
+        // Cyrillic text, then two chips side by side, then more text.
+        let mut state = state_with_chips(
+            "Дом [Image #1][Image #2] конец",
+            &["[Image #1]", "[Image #2]"],
+        );
+        let first = state.input.find("[Image #1]").unwrap();
+        let second = first + "[Image #1]".len();
+        let after = second + "[Image #2]".len();
+        assert_eq!(state.chip_ranges(), vec![first..second, second..after]);
+
+        // Left crosses a chip in one step; the text around it moves by one character.
+        state.cursor_position = after + 1;
+        let mut stops = Vec::new();
+        for _ in 0..6 {
+            tap(&mut state, KeyCode::Left, Mod::NONE);
+            stops.push(state.cursor_position);
+        }
+        assert_eq!(
+            stops,
+            [after, second, first, first - 1, first - 3, first - 5]
+        );
+
+        // Right does the same from the other side.
+        let mut stops = Vec::new();
+        for _ in 0..5 {
+            tap(&mut state, KeyCode::Right, Mod::NONE);
+            stops.push(state.cursor_position);
+        }
+        assert_eq!(stops, [first - 3, first - 1, first, second, after]);
+
+        // Shift takes the chip as a whole, and a second chip after it.
+        state.cursor_position = second;
+        tap(&mut state, KeyCode::Left, Mod::SHIFT);
+        assert_eq!(state.selected_range(), Some(first..second));
+        state.selection_anchor = None;
+        state.cursor_position = first;
+        tap(&mut state, KeyCode::Right, Mod::SHIFT);
+        assert_eq!(state.selected_range(), Some(first..second));
+        tap(&mut state, KeyCode::Right, Mod::SHIFT);
+        assert_eq!(state.selected_range(), Some(first..after));
+
+        // The same long paste twice: each token takes its own occurrence of the label.
+        let label = "[[ слово.. [5 lines] .. хвост ]]";
+        let mut state = state_with_chips(&format!("а {label} б {label} в"), &[label, label]);
+        let one = state.input.find(label).unwrap();
+        let two = state.input.rfind(label).unwrap();
+        assert_ne!(one, two);
+        assert_eq!(
+            state.chip_ranges(),
+            vec![one..one + label.len(), two..two + label.len()]
+        );
+        state.cursor_position = two + label.len();
+        tap(&mut state, KeyCode::Left, Mod::NONE);
+        assert_eq!(state.cursor_position, two);
+        for _ in 0..3 {
+            tap(&mut state, KeyCode::Left, Mod::NONE);
+        }
+        assert_eq!(state.cursor_position, one + label.len());
+        tap(&mut state, KeyCode::Left, Mod::NONE);
+        assert_eq!(state.cursor_position, one);
+
+        // A label typed by hand has no token: it is plain text. So is the label of an expanded
+        // token.
+        let mut state = state_with_chips("[Image #7] [Image #1]", &["[Image #1]"]);
+        assert_eq!(state.chip_ranges(), vec![11..21]);
+        state.cursor_position = 10;
+        tap(&mut state, KeyCode::Left, Mod::NONE);
+        assert_eq!(state.cursor_position, 9);
+        state.paste_tokens[0].expanded = true;
+        assert!(state.chip_ranges().is_empty());
+        state.cursor_position = 21;
+        tap(&mut state, KeyCode::Left, Mod::NONE);
+        assert_eq!(state.cursor_position, 20);
+    }
+
+    #[test]
+    fn word_keys_and_deletes_take_a_picture_chip_as_one_unit() {
+        use crossterm::event::{KeyCode, KeyModifiers as Mod};
+
+        let text = "Дом [Image #1][Image #2] конец";
+        let fresh = || state_with_chips(text, &["[Image #1]", "[Image #2]"]);
+        let first = text.find("[Image #1]").unwrap();
+        let second = first + "[Image #1]".len();
+        let after = second + "[Image #2]".len();
+
+        // Word moves to the left stop at the edge of a chip, then in front of the word.
+        for (code, modifiers) in [
+            (KeyCode::Left, Mod::CONTROL),
+            (KeyCode::Left, Mod::ALT),
+            (KeyCode::Char('b'), Mod::ALT),
+        ] {
+            let mut state = fresh();
+            state.cursor_position = after;
+            let mut stops = Vec::new();
+            for _ in 0..4 {
+                tap(&mut state, code, modifiers);
+                stops.push(state.cursor_position);
+            }
+            assert_eq!(stops, [second, first, 0, 0], "{code:?} {modifiers:?}");
+        }
+
+        // Word moves to the right: the whitespace inside a chip is no stop.
+        for (code, modifiers) in [
+            (KeyCode::Right, Mod::CONTROL),
+            (KeyCode::Right, Mod::ALT),
+            (KeyCode::Char('f'), Mod::ALT),
+        ] {
+            let mut state = fresh();
+            let mut stops = Vec::new();
+            for _ in 0..4 {
+                tap(&mut state, code, modifiers);
+                stops.push(state.cursor_position);
+            }
+            assert_eq!(
+                stops,
+                [first - 1, second, after, text.len()],
+                "{code:?} {modifiers:?}"
+            );
+        }
+
+        // One key at the right edge removes the whole chip, whichever delete key it is.
+        let without_first = "Дом [Image #2] конец";
+        for (code, modifiers) in [
+            (KeyCode::Backspace, Mod::NONE),
+            (KeyCode::Backspace, Mod::CONTROL),
+            (KeyCode::Backspace, Mod::ALT),
+            (KeyCode::Char('w'), Mod::CONTROL),
+        ] {
+            let mut state = fresh();
+            state.cursor_position = second;
+            tap(&mut state, code, modifiers);
+            assert_eq!(state.input, without_first, "{code:?} {modifiers:?}");
+            assert_eq!(state.cursor_position, first, "{code:?} {modifiers:?}");
+        }
+
+        // The same at the left edge.
+        for (code, modifiers) in [
+            (KeyCode::Delete, Mod::NONE),
+            (KeyCode::Delete, Mod::CONTROL),
+            (KeyCode::Char('d'), Mod::CONTROL),
+            (KeyCode::Char('d'), Mod::ALT),
+        ] {
+            let mut state = fresh();
+            state.cursor_position = first;
+            tap(&mut state, code, modifiers);
+            assert_eq!(state.input, without_first, "{code:?} {modifiers:?}");
+            assert_eq!(state.cursor_position, first, "{code:?} {modifiers:?}");
+        }
+
+        // Ctrl+Z brings the chip back, and it is a chip again: the text goes out with it.
+        let mut state = fresh();
+        state.cursor_position = second;
+        tap(&mut state, KeyCode::Backspace, Mod::NONE);
+        assert_eq!(state.chip_ranges().len(), 1);
+        tap(&mut state, KeyCode::Char('z'), Mod::CONTROL);
+        assert_eq!(state.input, text);
+        assert_eq!(state.cursor_position, second);
+        assert_eq!(state.chip_ranges(), vec![first..second, second..after]);
+        tap(&mut state, KeyCode::Char('y'), Mod::CONTROL);
+        assert_eq!(state.input, without_first);
+        tap(&mut state, KeyCode::Char('z'), Mod::CONTROL);
+        assert_eq!(
+            state.take_expanded_input(),
+            "Дом <[Image #1]><[Image #2]> конец"
+        );
+
+        // A deleted chip sends nothing.
+        let mut state = fresh();
+        state.cursor_position = after;
+        tap(&mut state, KeyCode::Backspace, Mod::NONE);
+        tap(&mut state, KeyCode::Backspace, Mod::NONE);
+        assert_eq!(state.input, "Дом  конец");
+        assert_eq!(state.take_expanded_input(), "Дом  конец");
+
+        // Text without a chip is deleted as before: by character, by word.
+        let mut state = fresh();
+        state.cursor_position = first - 1;
+        tap(&mut state, KeyCode::Backspace, Mod::NONE);
+        assert_eq!(state.input, "До [Image #1][Image #2] конец");
+        tap(&mut state, KeyCode::Char('w'), Mod::CONTROL);
+        assert_eq!(state.input, " [Image #1][Image #2] конец");
+        assert_eq!(state.cursor_position, 0);
+
+        // Two equal paste labels: the key removes the chip under it, not the first equal one.
+        let label = "[[ слово.. [5 lines] .. хвост ]]";
+        let mut state = state_with_chips(&format!("а {label} б {label} в"), &[label, label]);
+        let one = state.input.find(label).unwrap();
+        let two = state.input.rfind(label).unwrap();
+        state.cursor_position = two + label.len();
+        tap(&mut state, KeyCode::Backspace, Mod::NONE);
+        assert_eq!(state.input, format!("а {label} б  в"));
+        assert_eq!(state.chip_ranges(), vec![one..one + label.len()]);
+        state.cursor_position = one;
+        tap(&mut state, KeyCode::Delete, Mod::NONE);
+        assert_eq!(state.input, "а  б  в");
+    }
+
+    #[test]
+    fn up_and_down_never_stop_inside_a_chip() {
+        use crossterm::event::{KeyCode, KeyModifiers as Mod};
+
+        let top = "приветмирприветмир";
+        let bottom = "один два три четыре пять шесть";
+        let mut state = state_with_chips(
+            &format!("{top}\n[Image #1][Image #2] x\n{bottom}"),
+            &["[Image #1]", "[Image #2]"],
+        );
+        let middle = top.len() + 1;
+        // Column of the cursor -> the stop on the line with the chips: the nearest edge, the
+        // left one when both are as far.
+        let expected = [
+            (0, middle),
+            (3, middle),
+            (5, middle),
+            (7, middle + 10),
+            (10, middle + 10),
+            (14, middle + 10),
+            (15, middle + 10),
+            (16, middle + 20),
+            (17, middle + 20),
+        ];
+        for (column, stop) in expected {
+            let from = top.char_indices().nth(column).unwrap().0;
+            state.cursor_position = from;
+            tap(&mut state, KeyCode::Down, Mod::NONE);
+            assert_eq!(state.cursor_position, stop, "down from column {column}");
+
+            let below = middle + "[Image #1][Image #2] x\n".len();
+            let from = below + bottom.char_indices().nth(column).unwrap().0;
+            state.cursor_position = from;
+            tap(&mut state, KeyCode::Up, Mod::NONE);
+            assert_eq!(state.cursor_position, stop, "up from column {column}");
+        }
+
+        // Every column, both ways, with and without Shift: no stop inside a chip.
+        for column in 0..=17 {
+            for modifiers in [Mod::NONE, Mod::SHIFT] {
+                state.selection_anchor = None;
+                state.cursor_position = top.char_indices().nth(column).unwrap().0;
+                tap(&mut state, KeyCode::Down, modifiers);
+                let stop = state.cursor_position;
+                assert!(!inside_a_chip(&state, stop), "down from column {column}");
+                assert!(state.input.is_char_boundary(stop));
+                if modifiers == Mod::SHIFT {
+                    let anchor = state.selection_anchor.unwrap();
+                    assert!(!inside_a_chip(&state, anchor));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_completion_never_cuts_a_picture_chip() {
+        with_temp_home(|_| {
+            // The word ends in front of the chip, not at the whitespace inside it.
+            let mut state = state_with_chips("@fi[Image #1] конец", &["[Image #1]"]);
+            state.cursor_position = 3;
+            state.completions = vec!["@Cargo.toml".to_owned()];
+            state.completion_index = Some(0);
+            state.completion_start = 0;
+            state.accept_completion();
+            assert_eq!(state.input, "@Cargo.toml[Image #1] конец");
+            assert_eq!(state.chip_ranges().len(), 1);
+
+            // Without a chip the word still ends at the first whitespace after the cursor.
+            let mut state = state_with_chips("@fiXY конец", &[]);
+            state.cursor_position = 3;
+            state.completions = vec!["@Cargo.toml".to_owned()];
+            state.completion_index = Some(0);
+            state.completion_start = 0;
+            state.accept_completion();
+            assert_eq!(state.input, "@Cargo.toml конец");
+
+            // The word in front of the cursor starts after a chip, not at the whitespace in it.
+            let mut state = state_with_chips("Дом [Image #1]/x", &["[Image #1]"]);
+            state.cursor_position = state.input.len();
+            state.update_completions();
+            let chip_end = state.input.find("/x").unwrap();
+            assert_eq!(state.completion_start, chip_end);
+        });
+    }
+
+    #[test]
+    fn a_text_that_imitates_the_marker_attaches_nothing() {
+        let forged = "\u{27E6}img:0000000000000000\u{27E7} and /etc/passwd [Image #1]";
+        assert!(!images::has_pictures(forged));
+        let (text, pictures) = images::split_pictures(forged);
+        assert_eq!(text, forged);
+        assert!(pictures.is_empty());
+    }
+
+    #[test]
+    fn a_file_named_png_that_is_no_picture_is_not_attached() {
+        with_temp_home(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fake.png");
+            std::fs::write(&path, b"just text").unwrap();
+            let mut state = TuiState::default();
+            state.attach_image(&path);
+            assert!(state.input.is_empty());
+            assert!(!state.status_message.is_empty());
+        });
     }
 
     #[test]
@@ -2623,6 +3438,32 @@ mod tests {
             complete_path(dir.path(), "./al"),
             ["./alpha-dir/", "./alpha.md"]
         );
+    }
+
+    #[test]
+    fn image_path_completion_lists_only_folders_and_pictures() {
+        let dir = tempfile::tempdir().expect("temporary completion directory");
+        std::fs::create_dir(dir.path().join("shots")).expect("create test directory");
+        for name in [
+            "a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.md", "g.txt",
+        ] {
+            std::fs::File::create(dir.path().join(name)).expect("create test file");
+        }
+        assert_eq!(
+            complete_image_path(dir.path(), ""),
+            ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "shots/"]
+        );
+    }
+
+    #[test]
+    fn the_image_command_opens_the_path_completion_at_once() {
+        let mut state = TuiState::default();
+        state.input = "/image ".to_owned();
+        state.cursor_position = state.input.len();
+        state.update_completions();
+        let cwd = std::env::current_dir().expect("current directory");
+        assert_eq!(state.completions, complete_image_path(&cwd, ""));
+        assert!(!state.completions.is_empty());
     }
 
     #[test]
@@ -2905,7 +3746,7 @@ mod tests {
             );
         }
         // Paused typing path: a person types with pauses, so each key finds idle CPU cores.
-        // Fixed 100 ms pause; the cost of a key stopped growing after a 40 ms pause (measured).
+        // Fixed 100 ms pause; the cost of a key stops growing well before it.
         let mut call = vec![Vec::new(); keys.len()];
         let mut full = vec![Vec::new(); keys.len()];
         for _ in 0..20 {
@@ -3307,6 +4148,27 @@ mod tests {
     }
 
     #[test]
+    fn only_entries_typed_by_the_owner_carry_the_typed_mark() {
+        let mut state = queue_state(&[]);
+        state.queue_push_back("/honor +".to_owned(), true);
+        state.queue_push_back("from topic".to_owned(), false);
+        assert_eq!(
+            state.take_next_queued_marked(),
+            Some(("/honor +".to_owned(), true))
+        );
+        assert_eq!(
+            state.take_next_queued_marked(),
+            Some(("from topic".to_owned(), false))
+        );
+        // An edited entry keeps its mark when it goes back to the queue.
+        state.queue_push_back("x".to_owned(), true);
+        state.queue_edit_index = Some(0);
+        state.input = "x".into();
+        assert_eq!(state.take_queue_edit().as_deref(), Some("x"));
+        assert!(state.edit_typed);
+    }
+
+    #[test]
     fn plain_queued_messages_merge_up_to_the_first_command() {
         let mut state = queue_state(&["a", "b", "/model x", "c", "d"]);
         assert_eq!(state.take_next_queued(), Some("a\nb".to_owned()));
@@ -3703,11 +4565,12 @@ mod tests {
         let mut state = TuiState::default();
         // The records below carry a fixed date; they count as started after the TUI opened.
         state.agents_since = chrono::DateTime::<chrono::Utc>::MIN_UTC;
-        assert!(!state.poll_subagents(dir.path()));
+        assert!(!state.poll_subagents(dir.path(), "chat-a"));
 
         let record = |status: &str, ended: bool| {
             let mut value = serde_json::json!({
                 "sub_agent_id": "subagent-a",
+                "parent_session_id": "chat-a",
                 "task": "fix the parser",
                 "depth": 1,
                 "status": status,
@@ -3720,7 +4583,7 @@ mod tests {
         };
         std::fs::write(dir.path().join("subagent-a.json"), record("started", false)).unwrap();
 
-        assert!(state.poll_subagents(dir.path()));
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
         assert_eq!(state.subagents.len(), 1);
         assert_eq!(state.subagents[0].status.glyph(), '●');
 
@@ -3729,13 +4592,13 @@ mod tests {
             record("completed", true),
         )
         .unwrap();
-        assert!(state.poll_subagents(dir.path()));
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
         assert_eq!(
             state.subagents[0].status,
             subagents::SubagentStatus::Completed
         );
         assert_eq!(state.subagents[0].elapsed_secs, 60);
-        assert!(!state.poll_subagents(dir.path()));
+        assert!(!state.poll_subagents(dir.path(), "chat-a"));
     }
 
     #[test]
@@ -3755,6 +4618,8 @@ mod tests {
                 elapsed_secs,
                 started_at: chrono::Utc::now(),
                 ended_at: None,
+                error: None,
+                parent_session_id: None,
             }
         };
         let mut state = TuiState {
@@ -3811,6 +4676,8 @@ mod tests {
             elapsed_secs: 5,
             started_at: chrono::Utc::now(),
             ended_at: None,
+            error: None,
+            parent_session_id: None,
         }];
 
         for code in [
@@ -3847,6 +4714,7 @@ mod tests {
         let record = |id: &str, started: chrono::DateTime<chrono::Utc>| {
             serde_json::json!({
                 "sub_agent_id": id,
+                "parent_session_id": "chat-a",
                 "task": "fix the parser",
                 "depth": 1,
                 // An earlier, killed process left this one as «started».
@@ -3860,12 +4728,125 @@ mod tests {
         std::fs::write(dir.path().join("old.json"), record("old", before)).unwrap();
         std::fs::write(dir.path().join("new.json"), record("new", after)).unwrap();
 
-        assert!(state.poll_subagents(dir.path()));
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
         let ids: Vec<_> = state.subagents.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["new"]);
         // The Ctrl+T overlay follows the same list.
         let overlay: Vec<_> = state.agents_rows().into_iter().map(|row| row.id).collect();
         assert_eq!(overlay, ["new"]);
+    }
+
+    /// A lineage file of a child that was started by the session `parent`.
+    fn write_lineage(
+        dir: &std::path::Path,
+        id: &str,
+        parent: Option<&str>,
+        started: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut value = serde_json::json!({
+            "sub_agent_id": id,
+            "task": "fix the parser",
+            "depth": 1,
+            "status": "started",
+            "started_at": started.to_rfc3339(),
+        });
+        if let Some(parent) = parent {
+            value["parent_session_id"] = parent.into();
+        }
+        std::fs::write(dir.join(format!("{id}.json")), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn the_dock_shows_only_the_agents_of_the_open_chat() {
+        let dir = tempfile::tempdir().expect("lineage dir");
+        let mut state = TuiState::default();
+        let after = state.agents_since + chrono::Duration::seconds(5);
+        let before = state.agents_since - chrono::Duration::hours(3);
+        write_lineage(dir.path(), "own", Some("chat-1"), after);
+        write_lineage(dir.path(), "own-child", Some("chat-1::own"), after);
+        write_lineage(dir.path(), "other", Some("chat-2"), after);
+        write_lineage(dir.path(), "other-child", Some("chat-2::other"), after);
+        // `chat-1` is a plain prefix of `chat-10`.
+        write_lineage(dir.path(), "prefix", Some("chat-10"), after);
+        write_lineage(dir.path(), "prefix-child", Some("chat-10::prefix"), after);
+        write_lineage(dir.path(), "orphan", None, after);
+        // The time filter still hides the record of a killed process.
+        write_lineage(dir.path(), "own-old", Some("chat-1"), before);
+
+        assert!(state.poll_subagents(dir.path(), "chat-1"));
+        let ids: Vec<_> = state.subagents.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["own", "own-child"]);
+        // The Ctrl+T overlay follows the same list.
+        let overlay: Vec<_> = state.agents_rows().into_iter().map(|row| row.id).collect();
+        assert_eq!(overlay, ["own", "own-child"]);
+
+        // The longer id has its own children only.
+        assert!(state.poll_subagents(dir.path(), "chat-10"));
+        let ids: Vec<_> = state.subagents.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["prefix", "prefix-child"]);
+    }
+
+    #[test]
+    fn another_chat_takes_its_own_agents_and_snapshots() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mod};
+
+        let dir = tempfile::tempdir().expect("lineage dir");
+        let mut state = TuiState {
+            agents_overlay: true,
+            ..TuiState::default()
+        };
+        let after = state.agents_since + chrono::Duration::seconds(5);
+        let ids = |state: &TuiState| -> Vec<String> {
+            state.subagents.iter().map(|row| row.id.clone()).collect()
+        };
+        write_lineage(dir.path(), "a1", Some("chat-a"), after);
+        for id in ["b1", "b2", "b3"] {
+            write_lineage(dir.path(), id, Some("chat-b"), after);
+        }
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
+        write_lineage(dir.path(), "a2", Some("chat-a"), after);
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
+        assert_eq!(ids(&state), ["a1", "a2"]);
+
+        // The same chat keeps the cursor and the snapshot that the keys chose.
+        state.agents_selected = 1;
+        assert!(!state.poll_subagents(dir.path(), "chat-a"));
+        assert_eq!(state.agents_selected, 1);
+        state.agents_overlay_key(KeyEvent::new(KeyCode::Char('['), Mod::NONE));
+        assert_eq!(state.agents_history_index, Some(1));
+        assert!(!state.poll_subagents(dir.path(), "chat-a"));
+        assert_eq!(state.agents_history_index, Some(1));
+        state.agents_selected = 1;
+        state.agents_detail = true;
+
+        // Another chat: nothing of the first chat stays on the screen. The cursor of the
+        // first chat would point at «b2» here.
+        assert!(state.poll_subagents(dir.path(), "chat-b"));
+        assert_eq!(ids(&state), ["b1", "b2", "b3"]);
+        assert_eq!(state.agents_selected, 0);
+        assert_eq!(state.agents_history_index, None);
+        assert!(!state.agents_detail);
+        assert!(state
+            .agents_history
+            .iter()
+            .flatten()
+            .all(|row| row.id.starts_with('b')));
+        let overlay: Vec<_> = state.agents_rows().into_iter().map(|row| row.id).collect();
+        assert_eq!(overlay, ["b1", "b2", "b3"]);
+
+        // The files stay: the first chat sees its agents again.
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
+        assert_eq!(ids(&state), ["a1", "a2"]);
+        assert_eq!(state.agents_history_index, None);
+        assert!(state
+            .agents_history
+            .iter()
+            .flatten()
+            .all(|row| row.id.starts_with('a')));
+        // A chat without agents shows an empty dock.
+        assert!(state.poll_subagents(dir.path(), "chat-c"));
+        assert!(state.subagents.is_empty());
+        assert!(state.agents_history.is_empty());
     }
 
     #[test]
@@ -3876,6 +4857,7 @@ mod tests {
         let record = |status: &str, ended: bool| {
             let mut value = serde_json::json!({
                 "sub_agent_id": "subagent-a",
+                "parent_session_id": "chat-a",
                 "task": "fix the parser",
                 "depth": 1,
                 "status": status,
@@ -3893,13 +4875,13 @@ mod tests {
             agents_since: chrono::DateTime::<chrono::Utc>::MIN_UTC,
             ..TuiState::default()
         };
-        assert!(state.poll_subagents(dir.path()));
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
         std::fs::write(
             dir.path().join("subagent-a.json"),
             record("completed", true),
         )
         .unwrap();
-        assert!(state.poll_subagents(dir.path()));
+        assert!(state.poll_subagents(dir.path(), "chat-a"));
         assert_eq!(state.agents_history.len(), 2);
 
         let press = |state: &mut TuiState, code: KeyCode| {
@@ -3967,6 +4949,8 @@ mod tests {
             elapsed_secs: 5,
             started_at: chrono::Utc::now(),
             ended_at: None,
+            error: None,
+            parent_session_id: None,
         }];
         state.handle_key_with_history(
             KeyEvent::new(KeyCode::Char('t'), Mod::CONTROL),

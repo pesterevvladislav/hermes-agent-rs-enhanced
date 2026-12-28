@@ -403,6 +403,32 @@ mod tests {
         assert!(diff(path, &["staged"]).await.contains("+one"));
     }
 
+    /// git compares any two files of the disk when one of the paths leaves the repository. It
+    /// then exits with code 1, which `git` here reports as an error without the content.
+    #[tokio::test]
+    async fn diff_shows_no_file_from_outside_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let secret = dir.path().join(".env");
+        std::fs::write(&secret, "OUTSIDE\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let secret = secret.to_str().unwrap();
+
+        for args in [["/dev/null", secret], ["/dev/null", "../.env"]] {
+            let report = diff(&repo, &args).await;
+            assert!(!report.contains("+OUTSIDE"), "{report}");
+        }
+        // Outside a repository the same pair of paths is compared too.
+        let report = diff(dir.path(), &["/dev/null", secret]).await;
+        assert!(!report.contains("+OUTSIDE"), "{report}");
+    }
+
     #[test]
     fn history_numbers_the_user_and_the_agent_only() {
         let messages = [

@@ -147,6 +147,18 @@ pub struct Message {
     /// so the system prompt stays the same between turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<String>,
+    /// Pictures the user attached to this message. The providers send them next to the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
+}
+
+/// A picture attached to a user message: a stored copy and its checked media type.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageAttachment {
+    /// Path of the stored copy.
+    pub path: String,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
 }
 
 impl Message {
@@ -163,6 +175,7 @@ impl Message {
             reasoning_signature: None,
             finish_reason: None,
             sent_at: None,
+            images: Vec::new(),
         }
     }
 
@@ -179,6 +192,7 @@ impl Message {
             reasoning_signature: None,
             finish_reason: None,
             sent_at: None,
+            images: Vec::new(),
         }
     }
 
@@ -195,6 +209,7 @@ impl Message {
             reasoning_signature: None,
             finish_reason: None,
             sent_at: None,
+            images: Vec::new(),
         }
     }
 
@@ -211,6 +226,7 @@ impl Message {
             reasoning_signature: None,
             finish_reason: None,
             sent_at: None,
+            images: Vec::new(),
         }
     }
 
@@ -227,6 +243,7 @@ impl Message {
             reasoning_signature: None,
             finish_reason: None,
             sent_at: None,
+            images: Vec::new(),
         }
     }
 }

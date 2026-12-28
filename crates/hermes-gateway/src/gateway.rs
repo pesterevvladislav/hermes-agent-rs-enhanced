@@ -37,8 +37,10 @@ use crate::stream::{
     chat_error_text, with_typing, StreamConfig, StreamManager, TurnMessage, TurnReporter,
     INTERRUPTED_MARK,
 };
+use crate::terminal_topic::{hand_to_terminal, ForTerminal};
 use crate::turn_control::{
     classify_busy, Admitted, BusyInput, SessionQueue, TurnControl, TurnGuard, TurnRegistry,
+    UserAnchor,
 };
 
 // ---------------------------------------------------------------------------
@@ -123,6 +125,8 @@ pub struct IncomingMessage {
     pub message_id: Option<String>,
     /// Whether this is a DM (direct message) or group message.
     pub is_dm: bool,
+    /// Platform id of the message that this one answers.
+    pub reply_to_message_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +161,9 @@ pub struct GatewayRuntimeContext {
     pub yolo: bool,
     pub reasoning: bool,
     pub mcp_reload_generation: u64,
+    /// When the session of this chat began (`created_at` of the session). `/new` and an idle
+    /// reset start another session with another time.
+    pub session_started: chrono::DateTime<chrono::Utc>,
     /// Messages queued by handlers to be delivered only after the main reply.
     pub deferred_post_delivery_messages: Option<Arc<StdMutex<Vec<String>>>>,
     /// Release flag shared with handlers for post-delivery gating.
@@ -169,6 +176,9 @@ pub struct GatewayRuntimeContext {
     /// marks `control` interrupted when it did. A background task has a handle that no
     /// message can reach.
     pub control: TurnControl,
+    /// The sender may give the proof of the owner and have his text read for bans (see
+    /// `DmManager::is_owner_on`).
+    pub sender_is_owner: bool,
 }
 
 /// Context-aware callback type for processing messages through the agent loop.
@@ -644,6 +654,12 @@ impl Gateway {
     // Message routing
     // -----------------------------------------------------------------------
 
+    /// The id that the model provider knows the conversation of a session by: the same for
+    /// each turn, so that the provider can keep its prompt cache.
+    pub async fn conversation_id(&self, session_key: &str) -> Option<String> {
+        self.session_manager.conversation_id(session_key).await
+    }
+
     /// The session key of a message: the worker, the turn and the history of a session
     /// share it.
     fn session_key_of(&self, incoming: &IncomingMessage) -> String {
@@ -766,6 +782,14 @@ impl Gateway {
             .map_or_else(String::new, |session| session.created_at.to_rfc3339())
     }
 
+    /// Whether the sender may change what every chat shares: with `admin_users` set on the
+    /// platform only they may, without them every user of the bot.
+    async fn may_administer(&self, incoming: &IncomingMessage) -> bool {
+        let dm = self.dm_manager.read().await;
+        !dm.has_admins_on(&incoming.platform)
+            || dm.is_admin_on(&incoming.user_id, &incoming.platform)
+    }
+
     /// What a chat command needs to know about the chat of `incoming`.
     async fn chat_call(
         &self,
@@ -780,6 +804,7 @@ impl Gateway {
         let session_started = session
             .as_ref()
             .map_or_else(Utc::now, |session| session.created_at);
+        let sender_is_admin = context.sender_is_owner;
         ChatCall {
             context,
             session_started,
@@ -790,6 +815,7 @@ impl Gateway {
                 .read()
                 .await
                 .is_admin_on(&incoming.user_id, &incoming.platform),
+            sender_is_admin,
         }
     }
 
@@ -881,6 +907,7 @@ impl Gateway {
             return;
         };
         if control.was_interrupted() {
+            commands.drop_turn_state(session_key);
             return;
         }
         let end = if answered {
@@ -963,6 +990,28 @@ impl Gateway {
     ) {
         // Asked before the lock of the queue: nothing waits under it.
         let allowed = self.may_talk(&msg).await;
+        // The topic of a terminal chat: that chat gets the message, the bot starts none.
+        // Only a private Telegram topic can belong to one: any other message gets no wait
+        // here, so the texts that come together reach the queue together.
+        if allowed
+            && msg.platform == "telegram"
+            && hermes_tools::topic_store::is_private_topic(&msg.chat_id)
+        {
+            let (home, message) = (hermes_config::hermes_home(), msg.clone());
+            // The database is a file: the pump does not wait for the disk on its own thread.
+            let verdict =
+                tokio::task::spawn_blocking(move || hand_to_terminal(&home, &message, allowed))
+                    .await;
+            match verdict {
+                Ok(ForTerminal::No) => {}
+                Ok(ForTerminal::Stored) => return,
+                Ok(ForTerminal::Refused(why)) => return self.tell_in_background(&msg, why),
+                Err(error) => {
+                    warn!(%error, "the check of a terminal topic failed");
+                    return self.tell_in_background(&msg, crate::terminal_topic::NOT_SAVED);
+                }
+            }
+        }
         // The text answers a question of the running turn; a command stays a command.
         if allowed && matches!(classify_busy(&msg.text), BusyInput::Text) {
             let waiter = {
@@ -1040,6 +1089,17 @@ impl Gateway {
         // allow list of its platform. A message of our own (the result of a background
         // sub-agent) is no message of a chat user: it passes no check.
         let internal = turn.as_ref().is_some_and(TurnGuard::is_internal);
+        if let Some(turn) = &turn {
+            // Only the text of a sender who may prove being the owner is read for bans; a
+            // message of our own (a goal step, a child report) never is.
+            let owner = !internal
+                && self
+                    .dm_manager
+                    .read()
+                    .await
+                    .is_owner_on(&incoming.user_id, &incoming.platform);
+            turn.control().set_owner_typed(owner);
+        }
         let access = if internal {
             Access::Allowed
         } else {
@@ -1128,6 +1188,7 @@ impl Gateway {
         incoming: &IncomingMessage,
         session_key: &str,
     ) -> Result<bool, GatewayError> {
+        tracing::info!(session = %session_key, text = %incoming.text, "slash command");
         let result = handle_command(&incoming.text);
         if let Some(command_name) = Self::extract_command_name(&incoming.text) {
             let line = incoming.text.trim();
@@ -1263,10 +1324,16 @@ impl Gateway {
                 Ok(true)
             }
             GatewayCommandResult::ResetSession(reply) => {
+                if let Some(commands) = self.chat_commands() {
+                    commands.drop_turn_state(session_key);
+                }
                 self.reset_in_place(incoming, session_key, &reply).await?;
                 Ok(true)
             }
             GatewayCommandResult::NewSession { topic } => {
+                if let Some(commands) = self.chat_commands() {
+                    commands.drop_turn_state(session_key);
+                }
                 self.start_new_session(incoming, session_key, &topic)
                     .await?;
                 Ok(true)
@@ -1469,11 +1536,7 @@ impl Gateway {
                 Ok(true)
             }
             GatewayCommandResult::SetHomeChat => {
-                let may = {
-                    let dm = self.dm_manager.read().await;
-                    !dm.has_admins_on(&incoming.platform)
-                        || dm.is_admin_on(&incoming.user_id, &incoming.platform)
-                };
+                let may = self.may_administer(incoming).await;
                 let reply = match &self.config.home_dir {
                     _ if !may => "🚫 /sethome requires admin privileges.".to_string(),
                     None => "This program keeps no home folder: the chat is not saved.".to_string(),
@@ -1863,6 +1926,17 @@ impl Gateway {
                 Ok(true)
             }
             GatewayCommandResult::Chat { command, args } => {
+                // With an argument these reach past the chat: `/cd` moves the one folder of all
+                // chats, `/export` names a file on the computer of the bot.
+                if matches!(command.as_str(), "/cd" | "/export")
+                    && !args.is_empty()
+                    && !self.may_administer(incoming).await
+                {
+                    let refused = format!("🚫 {command} with a path requires admin privileges.");
+                    self.send_message(&incoming.platform, &incoming.chat_id, &refused, None)
+                        .await?;
+                    return Ok(true);
+                }
                 let Some(commands) = self.chat_commands() else {
                     // Nobody runs it here: the chat hears that, as for any unknown command.
                     self.send_message(
@@ -1906,6 +1980,22 @@ impl Gateway {
     ) -> Result<(), GatewayError> {
         let started = std::time::Instant::now();
         self.keep_settings(session_key).await;
+        // Where the user message of this turn lies: the runner may change it, and the change
+        // goes back only to this place.
+        let anchor = match messages.iter().rposition(|m| m.role == MessageRole::User) {
+            Some(position) => {
+                self.session_manager
+                    .conversation_id(session_key)
+                    .await
+                    .map(|conversation_id| UserAnchor {
+                        conversation_id,
+                        position,
+                        content: messages[position].content.clone(),
+                    })
+            }
+            None => None,
+        };
+        control.set_anchor(anchor);
         // The mark stays in the session file while the turn runs: the next start goes on
         // with a turn that a crash or a shutdown cut.
         let running = RunningTurn {
@@ -1927,9 +2017,24 @@ impl Gateway {
                 .set_running_turn(session_key, None)
                 .await;
         }
+        if control.was_declined() {
+            self.drop_declined_text(session_key, &incoming.text).await;
+        }
         self.after_turn(incoming, session_key, &control, started, routed.is_ok())
             .await;
         routed
+    }
+
+    /// Take the text that the model declined out of the history: a chat that still holds it is
+    /// declined again at the next message.
+    async fn drop_declined_text(&self, session_key: &str, text: &str) {
+        let messages = self.session_manager.get_messages(session_key).await;
+        let is_last = messages
+            .last()
+            .is_some_and(|m| m.role == MessageRole::User && m.content.as_deref() == Some(text));
+        if is_last {
+            self.session_manager.pop_last_message(session_key).await;
+        }
     }
 
     /// Go on with the turns `cut` by the end of the last run, as the Python gateway does.
@@ -1963,6 +2068,7 @@ impl Gateway {
                 text: NOTE.to_string(),
                 message_id: None,
                 is_dm: turn.is_dm,
+                reply_to_message_id: None,
             };
             if self.deliver_internal(incoming) {
                 woken += 1;
@@ -2008,6 +2114,8 @@ impl Gateway {
             // The agent ended through the interrupt: the text it wrote so far is all there is.
             Err(_) if control.was_interrupted() => String::new(),
             Err(e) => {
+                // The turn failed: the picture of its message is not lost with it.
+                self.keep_user_message(session_key, &control).await;
                 self.flush_post_delivery_messages(
                     &incoming.platform,
                     &incoming.chat_id,
@@ -2201,6 +2309,8 @@ impl Gateway {
         let response = match response_result {
             Ok(text) => text,
             Err(e) => {
+                // The turn failed: the picture of its message is not lost with it.
+                self.keep_user_message(session_key, &control).await;
                 self.flush_post_delivery_messages(
                     &incoming.platform,
                     &incoming.chat_id,
@@ -2238,9 +2348,33 @@ impl Gateway {
         self.tell_undelivered(incoming, delivery).await
     }
 
+    /// The user message of this turn, as the runner changed it, replaces the saved one: the
+    /// next request then sends the same message, with its pictures. It goes only to the place
+    /// where the turn began, and only while that message is still there as it was: a message
+    /// that came in during the turn, or a new session, is left alone. The check and the
+    /// replacement are one change under the lock of the sessions.
+    async fn keep_user_message(&self, session_key: &str, control: &TurnControl) {
+        let Some(changed) = control.take_user_message() else {
+            return;
+        };
+        let Some(anchor) = control.anchor() else {
+            return;
+        };
+        self.session_manager
+            .replace_user_message(
+                session_key,
+                &anchor.conversation_id,
+                anchor.position,
+                anchor.content.as_deref(),
+                changed,
+            )
+            .await;
+    }
+
     /// Add a finished turn to the history: its tool calls with their results, then the
     /// reply as the chat got it.
     async fn keep_turn(&self, session_key: &str, control: &TurnControl, reply: &str) {
+        self.keep_user_message(session_key, control).await;
         for message in kept_of_turn(control.take_messages()) {
             self.session_manager.add_message(session_key, message).await;
         }
@@ -2302,8 +2436,20 @@ impl Gateway {
             .cloned()
             .unwrap_or_default();
         let mcp_reload_generation = *self.mcp_reload_generation.read().await;
+        let sender_is_owner = self
+            .dm_manager
+            .read()
+            .await
+            .is_owner_on(&incoming.user_id, &incoming.platform);
+        // A chat without a session yet has the epoch: the value stays the same between calls.
+        let session_started = self
+            .session_manager
+            .get_session(session_key)
+            .await
+            .map_or_else(Default::default, |session| session.created_at);
 
         GatewayRuntimeContext {
+            sender_is_owner,
             session_key: session_key.to_string(),
             platform: incoming.platform.clone(),
             chat_id: incoming.chat_id.clone(),
@@ -2318,6 +2464,7 @@ impl Gateway {
             yolo: state.yolo,
             reasoning: state.reasoning.unwrap_or(self.config.show_reasoning),
             mcp_reload_generation,
+            session_started,
             deferred_post_delivery_messages: None,
             deferred_post_delivery_released: None,
             reporter: None,
@@ -2638,6 +2785,19 @@ impl Gateway {
         adapter.send_message(chat_id, text, parse_mode).await
     }
 
+    /// Send a text message and return the ids of its parts, when the platform gives them.
+    pub async fn send_message_parts(
+        &self,
+        platform: &str,
+        chat_id: &str,
+        text: &str,
+    ) -> Result<Vec<String>, GatewayError> {
+        let adapter = self.get_adapter(platform).await.ok_or_else(|| {
+            GatewayError::Platform(format!("No adapter registered for platform: {}", platform))
+        })?;
+        adapter.send_message_parts(chat_id, text).await
+    }
+
     /// Edit an existing message on a specific platform chat.
     pub async fn edit_message(
         &self,
@@ -2666,14 +2826,15 @@ impl Gateway {
         adapter.send_file(chat_id, file_path, caption).await
     }
 
-    /// Send several files to a chat; a platform with albums groups the pictures.
+    /// Send several files to a chat; a platform with albums groups the pictures. The answer
+    /// has the ids of the sent messages when the platform gives them.
     pub async fn send_files(
         &self,
         platform: &str,
         chat_id: &str,
         file_paths: &[String],
         caption: Option<&str>,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<Vec<String>, GatewayError> {
         let adapter = self.get_adapter(platform).await.ok_or_else(|| {
             GatewayError::Platform(format!("No adapter registered for platform: {}", platform))
         })?;
@@ -3063,6 +3224,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
 
         // Should succeed (deny silently)
@@ -3084,6 +3246,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
 
         // Should fail because no message handler is set
@@ -3104,6 +3267,7 @@ mod tests {
             text: "hello group".into(),
             message_id: None,
             is_dm: false, // Group message, no DM check
+            reply_to_message_id: None,
         };
 
         // Should fail because no handler, but DM check is skipped
@@ -3162,6 +3326,7 @@ mod tests {
             text: text.into(),
             message_id: None,
             is_dm: false,
+            reply_to_message_id: None,
         }
     }
 
@@ -3254,6 +3419,7 @@ mod tests {
             text: "/status".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
 
         let result = gw.route_message(&incoming).await;
@@ -3273,6 +3439,7 @@ mod tests {
             text: text.into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         })
         .await
         .unwrap();
@@ -3439,6 +3606,7 @@ mod tests {
             text: "/background ping".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&start).await.is_ok());
 
@@ -3465,6 +3633,7 @@ mod tests {
             text: format!("/background status {}", task_id),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&status).await.is_ok());
 
@@ -3492,6 +3661,7 @@ mod tests {
             text: "/approve user2".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&approve).await.is_ok());
 
@@ -3503,6 +3673,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&authorized_dm).await.is_err());
 
@@ -3513,6 +3684,7 @@ mod tests {
             text: "/deny user2".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&deny).await.is_ok());
 
@@ -3524,6 +3696,7 @@ mod tests {
             text: "hello again".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&denied_dm).await.is_ok());
     }
@@ -3595,6 +3768,7 @@ mod tests {
             text: text.into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         }
     }
 
@@ -3803,6 +3977,7 @@ mod tests {
             text: "/provider openrouter".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&provider).await.is_ok());
 
@@ -3813,6 +3988,7 @@ mod tests {
             text: "/profile prod".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&profile).await.is_ok());
 
@@ -3823,6 +3999,7 @@ mod tests {
             text: "/reload_mcp".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&reload).await.is_ok());
 
@@ -3833,6 +4010,7 @@ mod tests {
             text: "/status".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&status).await.is_ok());
 
@@ -3960,6 +4138,7 @@ mod tests {
             text: "/provider openai".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&set_provider).await.is_ok());
 
@@ -3970,6 +4149,7 @@ mod tests {
             text: "/model gpt-4o".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&set_model).await.is_ok());
 
@@ -3980,6 +4160,7 @@ mod tests {
             text: "/profile prod".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&set_profile).await.is_ok());
 
@@ -3990,6 +4171,7 @@ mod tests {
             text: "/branch feature/parity".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&set_branch).await.is_ok());
 
@@ -4000,6 +4182,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&normal).await.is_ok());
 
@@ -4070,6 +4253,7 @@ mod tests {
                 text: cmd.to_string(),
                 message_id: None,
                 is_dm: true,
+                reply_to_message_id: None,
             };
             assert!(gw.route_message(&incoming).await.is_ok());
         }
@@ -4081,6 +4265,7 @@ mod tests {
             text: "run".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&normal).await.is_ok());
 
@@ -4145,6 +4330,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&incoming).await.is_ok());
 
@@ -4202,6 +4388,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&incoming).await.is_ok());
 
@@ -4260,6 +4447,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&incoming).await.is_ok());
 
@@ -4307,6 +4495,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&incoming).await.is_ok());
 
@@ -4391,6 +4580,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&incoming).await.is_ok());
 
@@ -4442,6 +4632,7 @@ mod tests {
             text: "/status".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&incoming).await.is_ok());
 
@@ -4480,6 +4671,7 @@ mod tests {
             text: "  /nosuchplugincmd_xyz arg  ".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&incoming).await.is_ok());
 
@@ -4539,6 +4731,7 @@ mod tests {
             text: "hello".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&normal).await.is_ok());
 
@@ -4549,6 +4742,7 @@ mod tests {
             text: "/reset".into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         };
         assert!(gw.route_message(&reset).await.is_ok());
 
@@ -4727,8 +4921,29 @@ mod tests {
             let result = if text.contains("tool") {
                 ctx.control.keep_messages(turn_with_a_tool());
                 Ok(format!("answer to {text}"))
+            } else if text.contains("replaced note") {
+                // The runner turned the note of a photo into a picture: the history keeps that.
+                let mut kept = Message::user("The picture is attached.");
+                kept.images.push(hermes_core::ImageAttachment {
+                    path: "/images/a.png".into(),
+                    media_type: "image/png".into(),
+                });
+                ctx.control.keep_user_message(kept);
+                Ok(format!("answer to {text}"))
+            } else if text.contains("photo fail") {
+                // The runner turned the note into a picture, then the model failed.
+                let mut kept = Message::user("The picture is attached.");
+                kept.images.push(hermes_core::ImageAttachment {
+                    path: "/images/a.png".into(),
+                    media_type: "image/png".into(),
+                });
+                ctx.control.keep_user_message(kept);
+                Err(GatewayError::Platform("model down".into()))
             } else if text.contains("quick") {
                 Ok(format!("answer to {text}"))
+            } else if text.contains("declined") {
+                ctx.control.mark_declined();
+                Err(GatewayError::Platform("model declined the request".into()))
             } else if text.contains("fail") {
                 Err(GatewayError::Platform("model down".into()))
             } else if text.contains("panic") {
@@ -4932,6 +5147,120 @@ mod tests {
                 fx.finished(4).await;
                 fx
             }
+        }
+
+        /// A kept user message with `count` pictures, as the runner of a turn hands it over.
+        fn kept_with(count: usize) -> Message {
+            let mut kept = Message::user("The picture is attached.");
+            for n in 0..count {
+                kept.images.push(hermes_core::ImageAttachment {
+                    path: format!("/images/{n}.png"),
+                    media_type: "image/png".into(),
+                });
+            }
+            kept
+        }
+
+        /// A session with the user message `text`, and the control of a turn anchored on it.
+        async fn anchored_turn(fx: &Fixture, text: &str) -> (String, TurnControl) {
+            let key = fx
+                .gw
+                .session_manager
+                .compose_session_key("test", "chat-user1", "user1");
+            fx.gw
+                .session_manager
+                .get_or_create_session("test", "chat-user1", "user1")
+                .await;
+            fx.gw
+                .session_manager
+                .add_message(&key, Message::user(text))
+                .await;
+            let control = TurnControl::default();
+            control.set_anchor(Some(UserAnchor {
+                conversation_id: fx.gw.session_manager.conversation_id(&key).await.unwrap(),
+                position: 0,
+                content: Some(text.to_string()),
+            }));
+            (key, control)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_message_that_came_in_during_the_turn_keeps_its_text() {
+            let fx = Fixture::new(false, true).await;
+            let (key, control) = anchored_turn(&fx, "photo note").await;
+            fx.gw
+                .session_manager
+                .add_message(&key, Message::user("typed meanwhile"))
+                .await;
+            control.keep_user_message(kept_with(1));
+            fx.gw.keep_user_message(&key, &control).await;
+            let history = fx.gw.session_manager.get_messages(&key).await;
+            assert_eq!(history[0].images.len(), 1, "{history:?}");
+            assert_eq!(history[1].content.as_deref(), Some("typed meanwhile"));
+            assert!(history[1].images.is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_joined_turn_keeps_both_pictures() {
+            let fx = Fixture::new(false, true).await;
+            let (key, control) = anchored_turn(&fx, "two notes joined").await;
+            control.keep_user_message(kept_with(2));
+            fx.gw.keep_user_message(&key, &control).await;
+            let history = fx.gw.session_manager.get_messages(&key).await;
+            assert_eq!(history[0].images.len(), 2, "{history:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_new_session_during_the_turn_is_left_alone() {
+            let fx = Fixture::new(false, true).await;
+            let (key, control) = anchored_turn(&fx, "photo note").await;
+            fx.gw.session_manager.reset_session(&key).await;
+            fx.gw
+                .session_manager
+                .add_message(&key, Message::user("photo note"))
+                .await;
+            control.keep_user_message(kept_with(1));
+            fx.gw.keep_user_message(&key, &control).await;
+            let history = fx.gw.session_manager.get_messages(&key).await;
+            assert!(history.iter().all(|m| m.images.is_empty()), "{history:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_turn_keeps_the_picture_of_its_message() {
+            for streaming in [false, true] {
+                let fx = Fixture::new(streaming, true).await;
+                fx.user("a photo fail").await;
+                fx.finished(1).await;
+                let history = fx.gw.session_manager.get_messages(&fx.key()).await;
+                assert_eq!(
+                    history[0].images.len(),
+                    1,
+                    "streaming {streaming}: {history:?}"
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_next_turn_sees_the_user_message_as_the_runner_changed_it() {
+            let fx = Fixture::new(false, true).await;
+            fx.user("a replaced note").await;
+            fx.finished(2).await;
+            fx.user("then quick").await;
+            fx.finished(4).await;
+            assert_eq!(
+                fx.history(1),
+                vec![
+                    "user: The picture is attached.",
+                    "assistant: answer to a replaced note",
+                    "user: then quick",
+                ]
+            );
+            let key = fx
+                .gw
+                .session_manager
+                .compose_session_key("test", "chat-user1", "user1");
+            let kept = fx.gw.session_manager.get_messages(&key).await;
+            assert_eq!(kept[0].images.len(), 1, "{kept:?}");
         }
 
         #[tokio::test(start_paused = true)]
@@ -5570,6 +5899,24 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_declined_text_leaves_the_history_and_a_failed_one_stays() {
+            for streaming in [true, false] {
+                for (first, next_history) in [
+                    ("declined a", vec!["user: next quick"]),
+                    ("fail a", vec!["user: fail a", "user: next quick"]),
+                ] {
+                    let fx = Fixture::new(streaming, true).await;
+                    fx.user(first).await;
+                    fx.wait_log(&format!("end {first}")).await;
+                    eventually("the turn ends", || fx.gw.turns.running_count() == 0).await;
+                    fx.user("next quick").await;
+                    fx.wait_log("end next quick").await;
+                    assert_eq!(fx.history(1), next_history, "streaming {streaming}");
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn stopping_the_bot_ends_the_turn_with_its_own_notice_and_starts_no_more() {
             let fx = Fixture::new(true, false).await;
             fx.user("run a").await;
@@ -5775,6 +6122,8 @@ mod tests {
         #[derive(Default)]
         struct Probe {
             ended: Mutex<Vec<TurnEnd>>,
+            /// The sessions whose turn state the gateway told to drop.
+            dropped: Mutex<Vec<String>>,
             calls: Mutex<Vec<(String, String, String)>>,
             /// The length of the history that each call got.
             seen: Mutex<Vec<usize>>,
@@ -5791,6 +6140,14 @@ mod tests {
                     crate::commands::ExtensionCommandInfo {
                         usage: "/probe_swap".into(),
                         description: "probe that changes the history".into(),
+                    },
+                    crate::commands::ExtensionCommandInfo {
+                        usage: "/cd [path]".into(),
+                        description: "probe of the folder command".into(),
+                    },
+                    crate::commands::ExtensionCommandInfo {
+                        usage: "/export [path]".into(),
+                        description: "probe of the export command".into(),
                     },
                 ]
             }
@@ -5828,6 +6185,10 @@ mod tests {
                 self.ended.lock().unwrap().push(end);
                 ChatReply::default()
             }
+
+            fn drop_turn_state(&self, session_key: &str) {
+                self.dropped.lock().unwrap().push(session_key.to_string());
+            }
         }
 
         async fn fixture_with_probe() -> (Fixture, Arc<Probe>) {
@@ -5835,6 +6196,33 @@ mod tests {
             let probe = Arc::new(Probe::default());
             fx.gw.set_chat_commands(probe.clone());
             (fx, probe)
+        }
+
+        #[tokio::test]
+        async fn with_admins_set_only_an_admin_names_a_path_on_the_computer_of_the_bot() {
+            let block = pair_block(&["5", "9"], &["9"]);
+            let platforms = std::collections::HashMap::from([("test".to_string(), block)]);
+            let (gw, sent, _turns) = gateway_over(DmManager::from_platforms(&platforms)).await;
+            let probe = Arc::new(Probe::default());
+            gw.set_chat_commands(probe.clone());
+            let message = |user: &str, text: &str| IncomingMessage {
+                platform: "test".into(),
+                chat_id: format!("chat-{user}"),
+                user_id: user.into(),
+                text: text.into(),
+                message_id: None,
+                is_dm: true,
+                reply_to_message_id: None,
+            };
+
+            for text in ["/cd /srv", "/export /srv/chat.md"] {
+                gw.route_message(&message("5", text)).await.unwrap();
+                assert!(probe.calls.lock().unwrap().is_empty(), "{text}");
+                assert!(sent.lock().unwrap().last().unwrap().1.contains("admin"));
+            }
+            gw.route_message(&message("5", "/export")).await.unwrap();
+            gw.route_message(&message("9", "/cd /srv")).await.unwrap();
+            assert_eq!(probe.calls.lock().unwrap().len(), 2);
         }
 
         #[tokio::test(start_paused = true)]
@@ -5884,6 +6272,35 @@ mod tests {
                     TurnEnd::Failed
                 ]
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn chat_commands_drop_turn_state_on_new_reset_and_an_interrupt() {
+            let (fx, probe) = fixture_with_probe().await;
+            fx.user("/new").await;
+            eventually("the drop after /new", || {
+                probe.dropped.lock().unwrap().len() == 1
+            })
+            .await;
+            fx.user("/reset").await;
+            eventually("the drop after /reset", || {
+                probe.dropped.lock().unwrap().len() == 2
+            })
+            .await;
+            fx.user("run a").await;
+            fx.wait_log("start run a").await;
+            fx.user("second quick").await;
+            fx.finished(4).await;
+            eventually("the drop after an interrupt", || {
+                probe.dropped.lock().unwrap().len() == 3
+            })
+            .await;
+            assert!(probe
+                .dropped
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|key| *key == fx.key()));
         }
 
         #[tokio::test(start_paused = true)]

@@ -153,6 +153,7 @@ impl TerminalBackend for SingularityBackend {
             cmd.args(&args);
             // `exec` hands our environment into the container.
             hermes_core::secret_env::scrub_secret_env(&mut cmd);
+            hermes_core::agent_mark::mark_agent_process(&mut cmd);
 
             if background {
                 cmd.stdin(std::process::Stdio::null());

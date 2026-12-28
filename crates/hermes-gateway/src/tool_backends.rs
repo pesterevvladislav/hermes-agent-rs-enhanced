@@ -40,16 +40,47 @@ impl GatewayMessagingBackend {
     }
 }
 
+pub async fn create_private_topic(
+    adapter: &dyn hermes_core::PlatformAdapter,
+    chat: &str,
+    name: &str,
+) -> Result<String, hermes_core::AgentError> {
+    use hermes_core::AgentError;
+    let name = name.trim();
+    if name.is_empty() || !chat.parse::<i64>().is_ok_and(|n| n > 0) {
+        return Err(AgentError::Config(
+            "A private chat and topic name are required".into(),
+        ));
+    }
+    adapter
+        .create_topic(chat, name)
+        .await
+        .map_err(|e| AgentError::Gateway(format!("telegram topic was not created: {e}")))?
+        .ok_or_else(|| AgentError::Gateway(format!("telegram:{chat} is a chat without topics")))
+}
+
 #[async_trait]
 impl MessagingBackend for GatewayMessagingBackend {
+    async fn create_topic(&self, chat: &str, name: &str) -> Result<String, ToolError> {
+        let adapter = self
+            .gateway
+            .get_adapter("telegram")
+            .await
+            .ok_or_else(|| ToolError::ExecutionFailed("Telegram is unavailable".into()))?;
+        create_private_topic(adapter.as_ref(), chat, name)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
+    }
+
     async fn send(
         &self,
         platform: &str,
         recipient: &str,
         message: &str,
     ) -> Result<String, ToolError> {
-        self.gateway
-            .send_message(platform, recipient, message, None)
+        let message_ids = self
+            .gateway
+            .send_message_parts(platform, recipient, message)
             .await
             .map_err(|e| {
                 let text = format!("gateway send failed: {e}");
@@ -67,6 +98,7 @@ impl MessagingBackend for GatewayMessagingBackend {
             "platform": platform,
             "recipient": recipient,
             "status": "sent",
+            "message_ids": message_ids,
         })
         .to_string())
     }
@@ -99,7 +131,8 @@ impl MessagingBackend for GatewayMessagingBackend {
         file_paths: &[String],
         caption: Option<&str>,
     ) -> Result<String, ToolError> {
-        self.gateway
+        let message_ids = self
+            .gateway
             .send_files(platform, recipient, file_paths, caption)
             .await
             .map_err(|e| ToolError::ExecutionFailed(format!("gateway send failed: {}", e)))?;
@@ -109,6 +142,7 @@ impl MessagingBackend for GatewayMessagingBackend {
             "recipient": recipient,
             "files": file_paths,
             "status": "sent",
+            "message_ids": message_ids,
         })
         .to_string())
     }

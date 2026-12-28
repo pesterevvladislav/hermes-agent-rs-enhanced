@@ -78,7 +78,7 @@ impl HttpServerState {
         let terminal_backend: Arc<dyn hermes_core::TerminalBackend> =
             Arc::new(hermes_environments::LocalBackend::default());
         let skill_store = Arc::new(hermes_skills::FileSkillStore::new(
-            hermes_skills::FileSkillStore::default_dir(),
+            hermes_skills::FileSkillStore::dir_in(config.home_dir.as_deref()),
         ));
         let skill_provider: Arc<dyn hermes_core::SkillProvider> =
             Arc::new(hermes_skills::SkillManager::new(skill_store));
@@ -109,9 +109,10 @@ impl HttpServerState {
         ));
 
         // Initialize skill store
-        let skill_store: Arc<dyn hermes_skills::SkillStore> = Arc::new(
-            hermes_skills::FileSkillStore::new(hermes_skills::FileSkillStore::default_dir()),
-        );
+        let skill_store: Arc<dyn hermes_skills::SkillStore> =
+            Arc::new(hermes_skills::FileSkillStore::new(
+                hermes_skills::FileSkillStore::dir_in(config.home_dir.as_deref()),
+            ));
 
         Ok(Self {
             config: Arc::new(config),
@@ -134,7 +135,7 @@ impl HttpServerState {
         let terminal_backend: Arc<dyn hermes_core::TerminalBackend> =
             Arc::new(hermes_environments::LocalBackend::default());
         let skill_store = Arc::new(hermes_skills::FileSkillStore::new(
-            hermes_skills::FileSkillStore::default_dir(),
+            hermes_skills::FileSkillStore::dir_in(config.home_dir.as_deref()),
         ));
         let skill_provider: Arc<dyn hermes_core::SkillProvider> =
             Arc::new(hermes_skills::SkillManager::new(skill_store));
@@ -158,9 +159,10 @@ impl HttpServerState {
         ));
 
         // Initialize skill store
-        let skill_store: Arc<dyn hermes_skills::SkillStore> = Arc::new(
-            hermes_skills::FileSkillStore::new(hermes_skills::FileSkillStore::default_dir()),
-        );
+        let skill_store: Arc<dyn hermes_skills::SkillStore> =
+            Arc::new(hermes_skills::FileSkillStore::new(
+                hermes_skills::FileSkillStore::dir_in(config.home_dir.as_deref()),
+            ));
 
         Ok(Self {
             config: Arc::new(config),

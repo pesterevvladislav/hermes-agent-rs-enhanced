@@ -251,9 +251,11 @@ fn load_yaml_layer(path: &Path) -> Result<ConfigLayer, ConfigError> {
     })
 }
 
-/// Python keys that the normalization copies to their Rust place and leaves behind.
+/// Python keys that the normalization copies to their Rust place and leaves behind, and
+/// the notes that the Python version writes for itself.
 const LIFTED_KEYS: &[&str] = &[
     "_config_version",
+    "_default_plugins_installed",
     "agent.max_turns",
     "agent.reasoning_effort",
     "agent.reasoning_overrides",
@@ -325,7 +327,7 @@ pub fn load_user_config_file(path: &Path) -> Result<GatewayConfig, ConfigError> 
     }
 }
 
-const CONFIG_PATCH_HELP: &str = "model, personality, max_turns, system_prompt, budget.max_result_size_chars, budget.max_aggregate_chars, proxy.http, proxy.socks, llm.<provider>.api_key|base_url|model|command|args|oauth_token_url|oauth_client_id, smart_model_routing.enabled|max_simple_chars|max_simple_words|cheap_model.model|cheap_model.provider";
+const CONFIG_PATCH_HELP: &str = "model, personality, max_turns, system_prompt, budget.max_result_size_chars, budget.max_aggregate_chars, proxy.http, proxy.socks, llm.<provider>.api_key|base_url|model|command|args|oauth_token_url|oauth_client_id, smart_model_routing.enabled|max_simple_chars|max_simple_words|cheap_model.model|cheap_model.provider, limits.stop_at|warn_at, honor.enabled";
 
 fn mask_secret(s: &str) -> String {
     if s.is_empty() {
@@ -491,6 +493,15 @@ fn apply_user_config_patch_dotted(
                 .get_or_insert_with(crate::CheapModelRouteConfig::default);
             cheap.provider = Some(value.to_string());
         }
+        ["limits", "stop_at"] => {
+            config.limits.stop_at = parse_percent("limits.stop_at", value)?;
+        }
+        ["limits", "warn_at"] => {
+            config.limits.warn_at = parse_percent("limits.warn_at", value)?;
+        }
+        ["honor", "enabled"] => {
+            config.honor.enabled = parse_flag("honor.enabled", value)?;
+        }
         _ => {
             return Err(ConfigError::NotFound(format!(
                 "unknown config key: {} (supported: {})",
@@ -499,6 +510,30 @@ fn apply_user_config_patch_dotted(
         }
     }
     Ok(())
+}
+
+/// A share in percent, from 0 to 100.
+fn parse_percent(key: &str, value: &str) -> Result<u32, ConfigError> {
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n <= 100)
+        .ok_or_else(|| {
+            ConfigError::ValidationError(format!(
+                "{key} must be a whole number from 0 to 100: {value}"
+            ))
+        })
+}
+
+fn parse_flag(key: &str, value: &str) -> Result<bool, ConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(ConfigError::ValidationError(format!(
+            "{key} must be a boolean: {value}"
+        ))),
+    }
 }
 
 /// Display a single config field for `hermes config get` (same keys as [`apply_user_config_patch`]).
@@ -603,6 +638,9 @@ pub fn user_config_field_display(config: &GatewayConfig, key: &str) -> Result<St
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| "(not set)".to_string())),
+        ["limits", "stop_at"] => Ok(config.limits.stop_at.to_string()),
+        ["limits", "warn_at"] => Ok(config.limits.warn_at.to_string()),
+        ["honor", "enabled"] => Ok(config.honor.enabled.to_string()),
         ["smart_model_routing", "enabled"] => Ok(config.smart_model_routing.enabled.to_string()),
         ["smart_model_routing", "max_simple_chars"] => {
             Ok(config.smart_model_routing.max_simple_chars.to_string())
@@ -641,8 +679,127 @@ pub fn save_config_yaml(path: &Path, config: &GatewayConfig) -> Result<(), Confi
     let mut to_save = config.clone();
     to_save.home_dir = None;
     let yaml = serde_yaml::to_string(&to_save).map_err(yaml_to_config_error)?;
-    crate::paths::write_secret_file(path, yaml).map_err(io_to_config_error)?;
+    write_config_text(path, &yaml)
+}
+
+/// Write the text for the owner only. A symbolic link stays a link: the target is written.
+/// The write goes through a temporary file and a rename. Where that is refused (a folder
+/// without write permission, a file that is mounted by itself) and the file exists, the text
+/// goes straight into the file.
+fn write_config_text(path: &Path, text: &str) -> Result<(), ConfigError> {
+    let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            // The link points to a file that does not exist yet: follow the chain of links.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => link_target(path, e)?,
+            Err(e) => return Err(io_to_config_error(e)),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let Err(error) = hermes_core::private_file::write_private(&target, text.as_bytes()) else {
+        return Ok(());
+    };
+    // The temporary file can hold keys: it never stays.
+    let _ = std::fs::remove_file(target.with_extension("tmp"));
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
+    // Any other kind (a full disk too) would leave a cut file after a direct write.
+    if matches!(
+        error.kind(),
+        PermissionDenied | ReadOnlyFilesystem | ResourceBusy
+    ) && target.is_file()
+    {
+        write_in_place(&target, text.as_bytes()).map_err(io_to_config_error)
+    } else {
+        Err(io_to_config_error(error))
+    }
+}
+
+/// Write straight into an existing file. The file is made private before its old text is
+/// cut, so that the new text never sits in a file that others can read. A failed chmod is
+/// no error; it is logged with the path and the cause, never with the text.
+fn write_in_place(target: &Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(%error, path = %target.display(), "the config file is not made private");
+        }
+    }
+    file.set_len(0)?;
+    file.write_all(text)?;
+    file.sync_all()?;
     Ok(())
+}
+
+/// The file that a link at `path` leads to, also when it does not exist yet. A chain of
+/// links is followed to its last link; a relative link is read against the folder of the
+/// link that holds it. After 40 steps the original error is given.
+fn link_target(path: &Path, original: std::io::Error) -> Result<std::path::PathBuf, ConfigError> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        if !std::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(current);
+        }
+        let link = std::fs::read_link(&current).map_err(io_to_config_error)?;
+        current = if link.is_absolute() {
+            link
+        } else {
+            current.parent().unwrap_or_else(|| Path::new("")).join(link)
+        };
+    }
+    Err(io_to_config_error(original))
+}
+
+/// Set one boolean `section.key` in the file and keep every other key as it is. A missing or
+/// empty file is an empty mapping. The file stays as it was when the result does not parse.
+pub fn set_config_bool(
+    path: &Path,
+    section: &str,
+    key: &str,
+    value: bool,
+) -> Result<(), ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io_to_config_error(e)),
+    };
+    let mut root: serde_yaml::Value = if text.trim().is_empty() {
+        serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+    } else {
+        serde_yaml::from_str(&text).map_err(yaml_to_config_error)?
+    };
+    if root.is_null() {
+        root = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    let top = root
+        .as_mapping_mut()
+        .ok_or_else(|| ConfigError::ValidationError("config.yaml is not a mapping".to_string()))?;
+    let section_key = serde_yaml::Value::String(section.to_string());
+    let entry = top
+        .entry(section_key)
+        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    if entry.is_null() {
+        *entry = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    let inner = entry.as_mapping_mut().ok_or_else(|| {
+        ConfigError::ValidationError(format!("config.yaml: `{section}` is not a mapping"))
+    })?;
+    inner.insert(
+        serde_yaml::Value::String(key.to_string()),
+        serde_yaml::Value::Bool(value),
+    );
+    // The check reads the file the way the loader does: a Python-format file is normalized first.
+    // The raw value is written, so the file keeps its own format.
+    let mut checked = root.clone();
+    if let serde_yaml::Value::Mapping(ref mut m) = checked {
+        crate::python_yaml_compat::normalize_config_yaml_root(m);
+    }
+    serde_yaml::from_value::<GatewayConfig>(checked).map_err(yaml_to_config_error)?;
+    let yaml = serde_yaml::to_string(&root).map_err(yaml_to_config_error)?;
+    write_config_text(path, &yaml)
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +981,65 @@ pub fn validate_config(config: &GatewayConfig) -> Result<(), ConfigError> {
         }
     }
 
+    if !matches!(config.honor.mode.as_str(), "enforce" | "observe") {
+        return Err(ConfigError::ValidationError(
+            "honor.mode must be \"enforce\" or \"observe\"".into(),
+        ));
+    }
+    if config
+        .honor
+        .lessons_dir
+        .as_ref()
+        .is_some_and(|dir| dir.trim().is_empty())
+    {
+        return Err(ConfigError::ValidationError(
+            "honor.lessons_dir must not be blank when set".into(),
+        ));
+    }
+
+    // The first step comes before the stop; `0` turns a step off.
+    for (field, value) in [
+        ("limits.stop_at", config.limits.stop_at),
+        ("limits.warn_at", config.limits.warn_at),
+    ] {
+        if value > 100 {
+            return Err(ConfigError::ValidationError(format!(
+                "{field} is a share in percent from 0 to 100: {value}"
+            )));
+        }
+    }
+    if config.limits.stop_at > 0
+        && config.limits.warn_at > 0
+        && config.limits.warn_at < config.limits.stop_at
+    {
+        return Err(ConfigError::ValidationError(
+            "limits.warn_at must not be below limits.stop_at".into(),
+        ));
+    }
+
+    // A limit of 0 would rotate the log on every line or keep no old line.
+    for (field, value) in [
+        ("logging.max_size_mb", config.logging.max_size_mb),
+        ("logging.backup_count", config.logging.backup_count.into()),
+    ] {
+        if value == 0 {
+            return Err(ConfigError::ValidationError(format!(
+                "{field} must be greater than 0"
+            )));
+        }
+    }
+
+    // A text such as "yes" would count as "not set" and give the default.
+    if let Some(telegram) = config.platforms.get("telegram") {
+        for key in ["report_turns", "autostart"] {
+            if telegram.extra.get(key).is_some_and(|v| !v.is_boolean()) {
+                return Err(ConfigError::ValidationError(format!(
+                    "platforms.telegram.{key} must be true or false"
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -840,6 +1056,50 @@ mod tests {
     fn validate_valid_config() {
         let config = GatewayConfig::default();
         assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn a_switch_of_the_telegram_block_is_true_or_false() {
+        let config = |key: &str, value: serde_json::Value| {
+            let mut config = GatewayConfig::default();
+            let block = config.platforms.entry("telegram".into()).or_default();
+            block.extra.insert(key.into(), value);
+            config
+        };
+        for key in ["report_turns", "autostart"] {
+            let on = config(key, true.into());
+            assert!(validate_config(&on).is_ok());
+            assert!(on.platforms["telegram"].switch(key, false));
+            let error = validate_config(&config(key, "yes".into())).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("platforms.telegram.{key}")),
+                "{error}"
+            );
+        }
+        // A key that is not set keeps the default of its caller.
+        let block = crate::PlatformConfig::default();
+        assert!(block.switch("autostart", true));
+        assert!(!block.switch("report_turns", false));
+    }
+
+    #[test]
+    fn honor_mode_and_lessons_dir_are_checked() {
+        let mut config = GatewayConfig::default();
+        assert_eq!(config.honor.mode, "enforce");
+        assert!(config.honor.lessons_dir.is_none());
+        assert!(validate_config(&config).is_ok());
+        config.honor.mode = "observe".into();
+        config.honor.lessons_dir = Some("~/lessons".into());
+        assert!(validate_config(&config).is_ok());
+        config.honor.mode = "strict".into();
+        let error = validate_config(&config).unwrap_err();
+        assert!(error.to_string().contains("honor.mode"), "{error}");
+        config.honor.mode = "enforce".into();
+        config.honor.lessons_dir = Some("  ".into());
+        let error = validate_config(&config).unwrap_err();
+        assert!(error.to_string().contains("honor.lessons_dir"), "{error}");
     }
 
     #[test]
@@ -869,6 +1129,92 @@ mod tests {
         );
         config.llm_providers = providers;
         assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn urgent_finalization_limits_default_to_six_and_ten() {
+        let config = GatewayConfig::default();
+        assert_eq!((config.limits.stop_at, config.limits.warn_at), (6, 10));
+        let parsed: GatewayConfig = serde_yaml::from_str("limits:\n  stop_at: 3\n").unwrap();
+        assert_eq!((parsed.limits.stop_at, parsed.limits.warn_at), (3, 10));
+    }
+
+    #[test]
+    fn urgent_finalization_config_set_accepts_the_limit_and_honor_keys() {
+        let mut config = GatewayConfig::default();
+        apply_user_config_patch(&mut config, "limits.stop_at", "4").unwrap();
+        apply_user_config_patch(&mut config, "limits.warn_at", "0").unwrap();
+        apply_user_config_patch(&mut config, "honor.enabled", "true").unwrap();
+        assert_eq!((config.limits.stop_at, config.limits.warn_at), (4, 0));
+        assert!(config.honor.enabled);
+        assert_eq!(
+            user_config_field_display(&config, "limits.stop_at").unwrap(),
+            "4"
+        );
+        assert_eq!(
+            user_config_field_display(&config, "honor.enabled").unwrap(),
+            "true"
+        );
+        assert!(apply_user_config_patch(&mut config, "limits.stop_at", "101").is_err());
+        assert!(apply_user_config_patch(&mut config, "limits.warn_at", "x").is_err());
+        assert!(apply_user_config_patch(&mut config, "honor.enabled", "maybe").is_err());
+    }
+
+    #[test]
+    fn urgent_finalization_validate_checks_the_limit_steps() {
+        let mut config = GatewayConfig::default();
+        config.limits.stop_at = 101;
+        assert!(validate_config(&config).is_err());
+        config.limits.stop_at = 10;
+        config.limits.warn_at = 7;
+        assert!(
+            validate_config(&config).is_err(),
+            "the first step comes before the stop"
+        );
+        config.limits.warn_at = 0;
+        assert!(validate_config(&config).is_ok(), "0 turns a step off");
+        config.limits.stop_at = 0;
+        config.limits.warn_at = 7;
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn logging_limits_default_to_5_mb_and_3_copies_and_read_from_yaml() {
+        let config = GatewayConfig::default();
+        assert_eq!(
+            (config.logging.max_size_mb, config.logging.backup_count),
+            (5, 3)
+        );
+        let parsed: GatewayConfig = serde_yaml::from_str("logging:\n  max_size_mb: 1\n").unwrap();
+        assert_eq!(
+            (parsed.logging.max_size_mb, parsed.logging.backup_count),
+            (1, 3)
+        );
+        let parsed: GatewayConfig = serde_yaml::from_str("logging:\n  backup_count: 7\n").unwrap();
+        assert_eq!(
+            (parsed.logging.max_size_mb, parsed.logging.backup_count),
+            (5, 7)
+        );
+    }
+
+    #[test]
+    fn logging_limits_refuse_zero_and_a_negative_number() {
+        let mut config = GatewayConfig::default();
+        assert!(validate_config(&config).is_ok());
+        config.logging.max_size_mb = 0;
+        assert!(validate_config(&config).is_err(), "a log of 0 MB");
+        config.logging.max_size_mb = 5;
+        config.logging.backup_count = 0;
+        assert!(validate_config(&config).is_err(), "no old copy");
+        for text in [
+            "logging:\n  max_size_mb: -1\n",
+            "logging:\n  backup_count: -1\n",
+        ] {
+            assert!(
+                serde_yaml::from_str::<GatewayConfig>(text).is_err(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -931,6 +1277,173 @@ mod tests {
         let loaded = load_user_config_file(&path).unwrap();
         assert_eq!(loaded.model.as_deref(), Some("openai:gpt-4o-mini"));
         assert_eq!(loaded.max_turns, 15);
+    }
+
+    #[test]
+    fn one_key_is_saved_and_unknown_keys_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "model: x:y\nmy_extra:\n  deep: [1, 2]\nhonor:\n  enabled: false\n",
+        )
+        .unwrap();
+        set_config_bool(&path, "honor", "enabled", true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(value["my_extra"]["deep"][1], serde_yaml::Value::from(2));
+        assert_eq!(value["honor"]["enabled"], serde_yaml::Value::Bool(true));
+        assert!(load_user_config_file(&path).unwrap().honor.enabled);
+        // A missing file is an empty mapping.
+        let fresh = dir.path().join("fresh.yaml");
+        set_config_bool(&fresh, "honor", "enabled", true).unwrap();
+        assert!(load_user_config_file(&fresh).unwrap().honor.enabled);
+        // A section that is not a mapping is an error and the file stays.
+        let odd = dir.path().join("odd.yaml");
+        std::fs::write(&odd, "honor: 5\n").unwrap();
+        assert!(set_config_bool(&odd, "honor", "enabled", true).is_err());
+        assert_eq!(std::fs::read_to_string(&odd).unwrap(), "honor: 5\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn one_key_is_saved_in_a_file_of_the_python_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        // A mapping as `fallback_model` is the Python shape: only the loader accepts it.
+        let before =
+            "fallback_model:\n  provider: openrouter\n  model: spare\nhonor:\n  enabled: false\n";
+        std::fs::write(&path, before).unwrap();
+        set_config_bool(&path, "honor", "enabled", true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(value["honor"]["enabled"], serde_yaml::Value::Bool(true));
+        assert!(
+            value["fallback_model"].is_mapping(),
+            "the raw shape stays: {text}"
+        );
+        assert!(load_user_config_file(&path).unwrap().honor.enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_config_keeps_its_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.yaml");
+        let link = dir.path().join("config.yaml");
+        std::fs::write(&real, "model: a:b\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut c = GatewayConfig::default();
+        c.honor.enabled = true;
+        save_config_yaml(&link, &c).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(load_user_config_file(&real).unwrap().honor.enabled);
+        set_config_bool(&link, "honor", "enabled", false).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!load_user_config_file(&real).unwrap().honor.enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_keeps_every_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.yaml");
+        let b = dir.path().join("b.yaml");
+        let missing = dir.path().join("missing.yaml");
+        // a -> b -> a file that does not exist yet; both links are relative.
+        std::os::unix::fs::symlink("b.yaml", &a).unwrap();
+        std::os::unix::fs::symlink("missing.yaml", &b).unwrap();
+        let mut c = GatewayConfig::default();
+        c.honor.enabled = true;
+        save_config_yaml(&a, &c).unwrap();
+        assert!(std::fs::symlink_metadata(&a)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&b)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(missing.is_file(), "the end of the chain holds the text");
+        assert!(load_user_config_file(&missing).unwrap().honor.enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rename_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The path of the config is a folder that is not empty: the rename cannot replace it.
+        let path = dir.path().join("config.yaml");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"x").unwrap();
+        let mut c = GatewayConfig::default();
+        c.honor.enabled = true;
+        assert!(save_config_yaml(&path, &c).is_err());
+        assert!(!dir.path().join("config.tmp").exists());
+        assert!(path.join("keep").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_config_creates_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.yaml");
+        let real = dir.path().join("real.yaml");
+        // A relative link is read against the folder of the link.
+        std::os::unix::fs::symlink("real.yaml", &link).unwrap();
+        let mut c = GatewayConfig::default();
+        c.honor.enabled = true;
+        save_config_yaml(&link, &c).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(real.is_file(), "the target of the link is created");
+        assert!(load_user_config_file(&real).unwrap().honor.enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_in_a_read_only_folder_is_still_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("etc");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("config.yaml");
+        std::fs::write(&path, "model: a:b\n").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // The owner of the process may write anywhere (root): there is nothing to check.
+        let is_root = std::fs::write(folder.join("probe"), b"x").is_ok();
+        let mut c = GatewayConfig::default();
+        c.honor.enabled = true;
+        let saved = if is_root {
+            Ok(())
+        } else {
+            save_config_yaml(&path, &c)
+        };
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if is_root {
+            return;
+        }
+        saved.unwrap();
+        assert!(load_user_config_file(&path).unwrap().honor.enabled);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(
+            !folder.join("config.tmp").exists(),
+            "no temporary file stays"
+        );
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub mod session;
 pub mod ssrf;
 pub mod sticker_cache;
 pub mod stream;
+mod terminal_topic;
 pub mod tool_backends;
 pub mod turn_control;
 pub mod voice;

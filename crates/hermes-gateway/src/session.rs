@@ -5,7 +5,7 @@
 //! per-user isolation.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use hermes_config::session::{SessionResetPolicy, SessionType};
-use hermes_core::types::Message;
+use hermes_core::types::{Message, MessageRole};
 
 // ---------------------------------------------------------------------------
 // Re-export session types from hermes-config for convenience
@@ -73,6 +73,15 @@ pub struct Session {
     /// The reset policy dropped messages and the chat has not heard of it yet.
     #[serde(default)]
     pub policy_reset: bool,
+
+    /// The id that the model provider knows this conversation by: the same for each turn, new
+    /// after a reset. It names nothing of the chat, so it may leave the machine.
+    #[serde(default = "new_conversation_id")]
+    pub conversation_id: String,
+}
+
+fn new_conversation_id() -> String {
+    Uuid::new_v4().to_string()
 }
 
 /// Who started a turn: the rest of the address is in the session.
@@ -118,6 +127,7 @@ impl Session {
             settings: serde_json::Value::Null,
             running_turn: None,
             policy_reset: false,
+            conversation_id: new_conversation_id(),
         }
     }
 
@@ -129,6 +139,7 @@ impl Session {
     /// Drop the messages and begin anew.
     fn reset(&mut self) {
         self.messages.clear();
+        self.conversation_id = new_conversation_id();
         self.created_at = Utc::now();
         self.last_active_at = self.created_at;
     }
@@ -353,29 +364,7 @@ impl StoreWrite {
     }
 }
 
-/// Write `text` to `path` in one step: a crash leaves the old file or the new one. The folder
-/// and the file are for the owner only, because a chat can hold secrets.
-fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let mut folder = std::fs::DirBuilder::new();
-    folder.recursive(true);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    }
-    if let Some(dir) = path.parent() {
-        folder.create(dir)?;
-    }
-    let aside = path.with_extension("tmp");
-    let mut file = options.open(&aside)?;
-    file.write_all(text)?;
-    file.sync_all()?;
-    std::fs::rename(&aside, path)
-}
+pub use hermes_core::private_file::write_private;
 
 impl SessionManager {
     /// Create a new `SessionManager` with the given config.
@@ -671,6 +660,12 @@ impl SessionManager {
         self.change(session_id, Session::reset).await;
     }
 
+    /// The id that the model provider knows the conversation of a session by.
+    pub async fn conversation_id(&self, session_id: &str) -> Option<String> {
+        let sessions = self.sessions.read().await;
+        sessions.get(session_id).map(|s| s.conversation_id.clone())
+    }
+
     /// Add a message to a session.
     pub async fn add_message(&self, session_id: &str, message: Message) {
         self.add_messages(session_id, vec![message]).await;
@@ -702,6 +697,37 @@ impl SessionManager {
         })
         .await
         .is_some()
+    }
+
+    /// Replace the user message at `position` of the session `key` with `changed`, in one
+    /// change under the lock of the sessions. It happens only when the session still holds the
+    /// conversation `conversation_id` and the message there is a user message whose text is
+    /// still `original`. False when something else was there.
+    pub async fn replace_user_message(
+        &self,
+        key: &str,
+        conversation_id: &str,
+        position: usize,
+        original: Option<&str>,
+        changed: Message,
+    ) -> bool {
+        self.change(key, |session| {
+            if session.conversation_id != conversation_id {
+                return false;
+            }
+            match session.messages.get_mut(position) {
+                Some(slot)
+                    if slot.role == MessageRole::User && slot.content.as_deref() == original =>
+                {
+                    *slot = changed;
+                    session.touch();
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Pop the latest message from a session.
@@ -860,6 +886,7 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn session_new() {
@@ -1160,5 +1187,25 @@ mod tests {
 
         manager.reset_session(&sid).await;
         assert!(manager.get_messages(&sid).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_provider_knows_a_conversation_by_one_id_until_a_reset() {
+        let manager = SessionManager::new(SessionConfig::default());
+        manager
+            .get_or_create_session("telegram", "chat1", "user1")
+            .await;
+        let first = manager.conversation_id("telegram:chat1").await.unwrap();
+        let again = manager
+            .get_or_create_session("telegram", "chat1", "user1")
+            .await;
+        assert_eq!(again.conversation_id, first);
+        assert!(!first.contains("chat1"), "{first}");
+
+        manager.reset_session("telegram:chat1").await;
+        assert_ne!(
+            manager.conversation_id("telegram:chat1").await.unwrap(),
+            first
+        );
     }
 }

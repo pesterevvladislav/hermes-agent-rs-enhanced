@@ -111,6 +111,35 @@ impl FileTodoBackend {
     }
 }
 
+/// Finds an item by id: an exact id wins, else a prefix that fits one item.
+/// Returns the index of the item in `items`.
+fn find_item(items: &[TodoItem], id: &str) -> Result<usize, ToolError> {
+    if let Some(at) = items.iter().position(|i| !id.is_empty() && i.id == id) {
+        return Ok(at);
+    }
+    let hits: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| !id.is_empty() && i.id.starts_with(id))
+        .map(|(at, _)| at)
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(ToolError::InvalidParams(format!(
+            "no todo item has the id '{}'. List the items to get the full ids.",
+            id
+        ))),
+        many => Err(ToolError::InvalidParams(format!(
+            "the id '{}' fits several todo items: {}. Use a full id.",
+            id,
+            many.iter()
+                .map(|at| items[*at].id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
 #[async_trait]
 impl TodoBackend for FileTodoBackend {
     async fn create(
@@ -129,6 +158,11 @@ impl TodoBackend for FileTodoBackend {
                 )));
             }
         }
+        let parent = match parent {
+            Some(p) => Some(items[find_item(&items, p)?].id.clone()),
+            None => None,
+        };
+        let parent = parent.as_deref();
         let id = uuid::Uuid::new_v4().to_string();
         let item = TodoItem {
             id: id.clone(),
@@ -154,23 +188,20 @@ impl TodoBackend for FileTodoBackend {
         parent: Option<&str>,
     ) -> Result<String, ToolError> {
         let (_guard, mut items) = self.items()?;
-        if let Some(p) = parent {
-            if p == id {
-                return Err(ToolError::InvalidParams(
-                    "A todo cannot be its own parent".into(),
-                ));
-            }
-            if !items.iter().any(|i| i.id == p) {
-                return Err(ToolError::InvalidParams(format!(
-                    "Parent todo '{}' not found",
-                    p
-                )));
-            }
+        let at = find_item(&items, id)?;
+        let id = items[at].id.clone();
+        let id = id.as_str();
+        let parent = match parent {
+            Some(p) => Some(items[find_item(&items, p)?].id.clone()),
+            None => None,
+        };
+        let parent = parent.as_deref();
+        if parent == Some(id) {
+            return Err(ToolError::InvalidParams(
+                "A todo cannot be its own parent".into(),
+            ));
         }
-        let item = items
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or_else(|| ToolError::NotFound(format!("Todo '{}' not found", id)))?;
+        let item = &mut items[at];
 
         if let Some(t) = title {
             item.title = t.to_string();
@@ -194,9 +225,8 @@ impl TodoBackend for FileTodoBackend {
 
     async fn delete(&self, id: &str) -> Result<String, ToolError> {
         let (_guard, mut items) = self.items()?;
-        if !items.iter().any(|i| i.id == id) {
-            return Err(ToolError::NotFound(format!("Todo '{}' not found", id)));
-        }
+        let id = items[find_item(&items, id)?].id.clone();
+        let id = id.as_str();
         // Collect the subtree, then drop it in one pass.
         let mut gone = vec![id.to_string()];
         let mut grew = true;
@@ -219,10 +249,8 @@ impl TodoBackend for FileTodoBackend {
 
     async fn move_to(&self, id: &str, position: usize) -> Result<String, ToolError> {
         let (_guard, mut items) = self.items()?;
-        let from = items
-            .iter()
-            .position(|i| i.id == id)
-            .ok_or_else(|| ToolError::NotFound(format!("Todo '{}' not found", id)))?;
+        let from = find_item(&items, id)?;
+        let id = items[from].id.clone();
         let item = items.remove(from);
         let to = position.min(items.len());
         items.insert(to, item);
@@ -287,6 +315,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_id_names_the_item_not_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+        b.create("One", None, None, None).await.unwrap();
+        let errors = [
+            b.update("nope", None, None, Some("completed"), None, None)
+                .await
+                .unwrap_err(),
+            b.delete("nope").await.unwrap_err(),
+            b.move_to("nope", 0).await.unwrap_err(),
+        ];
+        for e in errors {
+            let text = e.to_string();
+            assert!(text.contains("nope"), "{text}");
+            assert!(!text.contains("Tool not found"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unique_id_prefix_selects_the_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(&dir);
+        let id = created_id(&b.create("One", None, None, None).await.unwrap());
+        b.create("Two", None, None, None).await.unwrap();
+        let short: String = id.chars().take(8).collect();
+        let out = b
+            .update(&short, None, None, Some("completed"), None, None)
+            .await
+            .unwrap();
+        assert!(out.contains(&id), "{out}");
+        assert_eq!(saved_items(&dir)[0].status, "completed");
+
+        assert!(b.delete("").await.is_err());
+
+        // Two ids that share a prefix: the prefix is ambiguous.
+        let path = dir.path().join("todos.json");
+        let row = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","title":"T","description":null,"status":"pending","priority":"medium","created_at":"2020-01-01T00:00:00Z"}}"#
+            )
+        };
+        std::fs::write(&path, format!("[{},{}]", row("abc-1"), row("abc-2"))).unwrap();
+        let err = b.delete("abc").await.unwrap_err().to_string();
+        assert!(err.contains("abc-1") && err.contains("abc-2"), "{err}");
+        assert!(b.delete("abc-1").await.is_ok());
+    }
+
+    #[tokio::test]
     async fn create_with_parent_carries_parent_in_snapshot_and_file() {
         let dir = tempfile::tempdir().unwrap();
         let b = backend(&dir);
@@ -345,6 +421,20 @@ mod tests {
 
         assert_eq!(in_session("a").await.unwrap().len(), 1);
         assert!(in_session("b").await.unwrap().is_empty());
+
+        // The background review has its own list, also for an item with the id of the chat.
+        let item = in_session("a").await.unwrap().remove(0);
+        let review = session_file(&dir.path().join("todos.json"), "review-a");
+        std::fs::copy(session_file(&dir.path().join("todos.json"), "a"), &review).unwrap();
+        hermes_core::session_scope::SESSION
+            .scope(
+                "review-a".to_string(),
+                b.update(&item.id, None, None, Some("completed"), None, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_session("review-a").await.unwrap()[0].status, "completed");
+        assert_eq!(in_session("a").await.unwrap()[0].status, item.status);
 
         let damaged = session_file(&dir.path().join("todos.json"), "a");
         std::fs::write(&damaged, "[{").unwrap();

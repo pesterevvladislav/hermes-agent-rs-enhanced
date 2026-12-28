@@ -57,6 +57,7 @@ fn strip_budget_tool_message_matches_python_fixture() {
         cache_control: None,
         reasoning_signature: None,
         sent_at: None,
+        images: Vec::new(),
         finish_reason: None,
     }];
     python_alignment::strip_budget_warnings_from_messages(&mut messages);

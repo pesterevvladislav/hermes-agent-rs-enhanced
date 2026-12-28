@@ -115,6 +115,18 @@ pub(crate) fn qualify<'a>(config: &GatewayConfig, model: &'a str) -> Cow<'a, str
 // build_agent_config
 // ---------------------------------------------------------------------------
 
+/// The private chat of the only person in `allowed_users`: the id of a user is the id of the
+/// private chat with them. With two people nobody can tell which of them runs the terminal.
+fn only_telegram_user(config: &GatewayConfig) -> Option<String> {
+    let [user] = config.platforms.get("telegram")?.allowed_users.as_slice() else {
+        return None;
+    };
+    let id = user.trim();
+    id.parse::<i64>()
+        .is_ok_and(|id| id > 0)
+        .then(|| id.to_string())
+}
+
 /// Build an [`AgentConfig`] from a [`GatewayConfig`] and a model string.
 ///
 /// `platform` lets callers tag the config with their origin (`"cli"`,
@@ -137,6 +149,14 @@ pub fn build_agent_config(
         limit(memory.memory_enabled, memory.memory_char_limit, 2200),
         limit(memory.user_profile_enabled, memory.user_char_limit, 1375),
     );
+    // The honor guards of the tools are process-wide too.
+    let config_home = home(config);
+    let honor_root = hermes_config::root_home(&config_home);
+    if config.honor.enabled {
+        hermes_tools::honor_switch::enable(honor_root);
+    } else {
+        hermes_tools::honor_switch::disable(honor_root);
+    }
     agent_config(config, model, platform)
 }
 
@@ -192,7 +212,8 @@ pub(crate) fn agent_config(
                     .trim()
                     .to_string()
             })
-            .filter(|id| !id.is_empty()),
+            .filter(|id| !id.is_empty())
+            .or_else(|| only_telegram_user(config)),
         provider: provider_from_model.clone(),
         api_mode: if responses {
             crate::ApiMode::CodexResponses
@@ -254,17 +275,28 @@ pub(crate) fn agent_config(
             .unwrap_or(config.agent.memory_nudge_interval),
         skill_creation_nudge_interval: config.agent.skill_creation_nudge_interval,
         background_review_enabled: config.agent.background_review_enabled,
-        extra_body: config.effective_reasoning_effort(model).map(|effort| {
+        extra_body: config.effective_reasoning_effort(model).and_then(|effort| {
+            let provider = provider_from_model.as_deref().unwrap_or_default();
             let bare = model.rsplit(':').next().unwrap_or(model);
-            let supported = crate::reasoning_effort::supported_efforts(
-                provider_from_model.as_deref().unwrap_or_default(),
-                bare,
-            );
+            let supported = crate::reasoning_effort::supported_efforts(provider, bare);
+            // "none" for a model without that level means "send no field": a clamp
+            // would turn thinking on.
+            if effort == "none"
+                && (provider == "openrouter" || provider.starts_with("opencode"))
+                && supported.is_some_and(|levels| !levels.contains(&"none"))
+            {
+                return None;
+            }
             let effort = supported.map_or(effort.clone(), |s| {
                 crate::reasoning_effort::clamp_effort(&effort, s)
             });
-            serde_json::json!({ "reasoning_effort": effort })
+            Some(serde_json::json!({ "reasoning_effort": effort }))
         }),
+        honor_enabled: config.honor.enabled,
+        honor_lessons_dir: config.honor.lessons_dir.clone(),
+        honor_observe: config.honor.mode == "observe",
+        urgent_stop_at: config.limits.stop_at,
+        urgent_warn_at: config.limits.warn_at,
         ..AgentConfig::default()
     }
 }
@@ -300,11 +332,20 @@ fn bridge_tools(tools: &ToolRegistry, keep: impl Fn(&str) -> bool) -> AgentToolR
         if !keep(&name) {
             continue;
         }
-        let tools = tools.clone();
+        let (blocking, awaited) = (tools.clone(), tools.clone());
+        let called = name.clone();
         agent_registry.register(
             name.clone(),
             schema,
-            Arc::new(move |params| Ok(tools.dispatch(&name, params))),
+            Arc::new(move |params| Ok(blocking.dispatch(&called, params))),
+        );
+        let called = name.clone();
+        agent_registry.set_async_handler(
+            &name,
+            Arc::new(move |params| {
+                let (tools, name) = (awaited.clone(), called.clone());
+                Box::pin(async move { Ok(tools.dispatch_async(&name, params).await) })
+            }),
         );
     }
     agent_registry
@@ -432,6 +473,52 @@ pub fn provider_api_key_from_env(provider: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// run_key_cmd
+// ---------------------------------------------------------------------------
+
+/// Run a provider `key_cmd` and return its access token.
+pub async fn run_key_cmd(command: &str, timeout: Duration) -> Result<String, AgentError> {
+    let argv = shlex::split(command)
+        .filter(|args| !args.is_empty())
+        .ok_or_else(|| AgentError::Config("Invalid provider key_cmd".into()))?;
+    let output = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AgentError::Timeout("Provider key_cmd timed out".into()))?
+    .map_err(|e| AgentError::AuthFailed(format!("Could not run provider key_cmd: {e}")))?;
+    if !output.status.success() {
+        return Err(AgentError::AuthFailed(format!(
+            "Provider key_cmd exited with {}",
+            output.status
+        )));
+    }
+    let output = std::str::from_utf8(&output.stdout)
+        .map_err(|_| AgentError::AuthFailed("Provider key_cmd returned invalid UTF-8".into()))?
+        .trim();
+    let token = if output.starts_with('{') {
+        serde_json::from_str::<Value>(output)
+            .ok()
+            .and_then(|value| value.get("access_token")?.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    } else {
+        output.to_owned()
+    };
+    if token.trim().is_empty() {
+        return Err(AgentError::AuthFailed(
+            "Provider key_cmd returned no access token".into(),
+        ));
+    }
+    Ok(token)
+}
+
+// ---------------------------------------------------------------------------
 // build_provider
 // ---------------------------------------------------------------------------
 
@@ -512,6 +599,7 @@ fn build_bare_provider(
             base_url.clone(),
             order.clone(),
             false,
+            session_id,
         ) {
             return provider;
         }
@@ -522,6 +610,7 @@ fn build_bare_provider(
         model: model_name.into(),
         base_url,
         order,
+        session_id: session_id.into(),
     })
 }
 
@@ -532,6 +621,7 @@ fn keyed_provider(
     base_url: Option<String>,
     order: Vec<String>,
     oauth: bool,
+    session_id: &str,
 ) -> Result<Arc<dyn LlmProvider>, AgentError> {
     Ok(match provider_name {
         "openai" => {
@@ -556,6 +646,9 @@ fn keyed_provider(
             // `claude setup-token` gives an OAuth token; the API refuses it as a key.
             if oauth || api_key.starts_with("sk-ant-oat") {
                 p = p.with_oauth();
+            }
+            if !session_id.is_empty() {
+                p = p.with_session_id(session_id);
             }
             if let Some(url) = base_url {
                 p = p.with_base_url(url);
@@ -768,6 +861,18 @@ pub(crate) fn check_endpoint(provider: &str, url: Option<&str>) -> Result<(), Ag
     }
 }
 
+/// The latest window of each login, see [`StoredProvider::remember_window`].
+fn stored_windows() -> &'static std::sync::Mutex<
+    std::collections::HashMap<(PathBuf, String), hermes_core::SubscriptionWindow>,
+> {
+    static WINDOWS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(PathBuf, String), hermes_core::SubscriptionWindow>,
+        >,
+    > = std::sync::OnceLock::new();
+    WINDOWS.get_or_init(Default::default)
+}
+
 #[derive(Clone)]
 pub(crate) struct StoredProvider {
     pub home: PathBuf,
@@ -775,9 +880,38 @@ pub(crate) struct StoredProvider {
     pub model: String,
     pub base_url: Option<String>,
     pub order: Vec<String>,
+    pub session_id: String,
 }
 
 impl StoredProvider {
+    /// The window slot of this account: one per home and provider, shared by every chat that
+    /// uses the login, because the window belongs to the account.
+    fn window_slot(&self) -> (PathBuf, String) {
+        (self.home.clone(), self.provider.clone())
+    }
+
+    /// Keep the window that `backend` saw. The backend is built again for each request, so the
+    /// window has to outlive it.
+    fn remember_window(&self, backend: &dyn LlmProvider) {
+        if let Some(window) = backend.subscription_window() {
+            stored_windows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(self.window_slot(), window);
+        }
+    }
+
+    /// The server refused with a 429: the number in the slot is the one that it refused, so it
+    /// must not count any more. Other errors keep the number.
+    fn forget_window_on_429<T>(&self, result: &Result<T, AgentError>) {
+        if matches!(result, Err(AgentError::RateLimited { .. })) {
+            stored_windows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.window_slot());
+        }
+    }
+
     async fn backend(
         &self,
         rejected: Option<&str>,
@@ -793,6 +927,7 @@ impl StoredProvider {
             self.base_url.clone(),
             self.order.clone(),
             cred.token_type.eq_ignore_ascii_case("bearer"),
+            &self.session_id,
         )?;
         Ok((backend, cred.access_token))
     }
@@ -810,15 +945,20 @@ impl LlmProvider for StoredProvider {
         extra_body: Option<&Value>,
     ) -> Result<LlmResponse, AgentError> {
         let (backend, key) = self.backend(None).await?;
-        match backend
+        let first = backend
             .chat_completion(messages, tools, max_tokens, temperature, model, extra_body)
-            .await
-        {
+            .await;
+        self.remember_window(backend.as_ref());
+        self.forget_window_on_429(&first);
+        match first {
             Err(AgentError::AuthFailed(_)) => {
                 let (retry, _) = self.backend(Some(&key)).await?;
-                retry
+                let second = retry
                     .chat_completion(messages, tools, max_tokens, temperature, model, extra_body)
-                    .await
+                    .await;
+                self.remember_window(retry.as_ref());
+                self.forget_window_on_429(&second);
+                second
             }
             result => result,
         }
@@ -846,16 +986,38 @@ impl LlmProvider for StoredProvider {
                 provider.chat_completion_stream(&messages, &tools, max_tokens, temperature, model.as_deref(), extra_body.as_ref())
             };
             let mut stream = request(backend.as_ref());
+            let mut used = backend.clone();
             match stream.next().await {
                 Some(Err(AgentError::AuthFailed(_))) => {
                     let (retry, _) = this.backend(Some(&key)).await?;
                     stream = request(retry.as_ref());
+                    used = retry.clone();
                 }
-                Some(chunk) => yield chunk?,
+                Some(chunk) => {
+                    this.remember_window(backend.as_ref());
+                    this.forget_window_on_429(&chunk);
+                    yield chunk?
+                }
                 None => return,
             }
-            while let Some(chunk) = stream.next().await { yield chunk?; }
+            while let Some(chunk) = stream.next().await {
+                this.forget_window_on_429(&chunk);
+                yield chunk?;
+            }
+            this.remember_window(used.as_ref());
         }.boxed()
+    }
+
+    fn subscription_window(&self) -> Option<hermes_core::SubscriptionWindow> {
+        stored_windows()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.window_slot())
+            .copied()
+    }
+
+    fn subscription_account(&self) -> Option<(PathBuf, String)> {
+        Some((self.home.clone(), self.provider.clone()))
     }
 
     /// The window does not depend on the credential, so ask a backend built without
@@ -868,6 +1030,7 @@ impl LlmProvider for StoredProvider {
             self.base_url.clone(),
             self.order.clone(),
             false,
+            &self.session_id,
         )
         .ok()?
         .context_window(model)
@@ -968,6 +1131,48 @@ impl LlmProvider for StubProvider {
 mod build_provider_tests {
     use super::*;
 
+    struct EchoTool;
+
+    #[async_trait::async_trait]
+    impl hermes_core::ToolHandler for EchoTool {
+        async fn execute(
+            &self,
+            params: serde_json::Value,
+        ) -> Result<String, hermes_core::ToolError> {
+            Ok(params.to_string())
+        }
+        fn schema(&self) -> hermes_core::ToolSchema {
+            hermes_core::tool_schema("echo", "Echo", hermes_core::JsonSchema::new("object"))
+        }
+    }
+
+    /// One thread, as in this test: a tool call must not need a second thread to wait on.
+    #[tokio::test]
+    async fn a_bridged_tool_runs_without_blocking_its_thread() {
+        use hermes_core::ToolHandler;
+        let tools = ToolRegistry::new();
+        tools.register(
+            "echo",
+            "test",
+            EchoTool.schema(),
+            Arc::new(EchoTool),
+            Arc::new(|| true),
+            vec![],
+            true,
+            "Echo",
+            "",
+            None,
+        );
+        let bridged = bridge_tools(&tools, |_| true);
+        let result = bridged
+            .get("echo")
+            .unwrap()
+            .run(serde_json::json!({"a": 1}))
+            .await
+            .unwrap();
+        assert!(result.contains(r#""a":1"#), "{result}");
+    }
+
     #[test]
     fn a_bare_model_name_and_an_alias_find_their_provider() {
         let mut config = GatewayConfig::default();
@@ -1055,6 +1260,212 @@ mod build_provider_tests {
         );
     }
 
+    /// A stored login may use one local address only: a billion-context proxy. The test
+    /// server stands there and answers 401, 200 and 429 in this order.
+    #[tokio::test]
+    async fn a_stored_login_handles_401_429_and_an_expired_token() {
+        use crate::auth::{FileTokenStore, OAuthCredential};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let login = |token: &str, expires_at| OAuthCredential {
+            provider: "anthropic".into(),
+            access_token: token.into(),
+            refresh_token: None,
+            token_type: "api_key".into(),
+            scope: None,
+            expires_at,
+        };
+        let store = FileTokenStore::new(home.path());
+        store.upsert(login("first-token", None)).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let home_path = home.path().to_path_buf();
+        let rotated = login("second-token", None);
+        tokio::spawn(async move {
+            let ok = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m",
+                "content":[{"type":"text","text":"done"}],"stop_reason":"end_turn",
+                "usage":{"input_tokens":1,"output_tokens":1}}"#;
+            for (status, headers, body) in [
+                ("401 Unauthorized", "", "{}"),
+                ("200 OK", "content-type: application/json\r\n", ok),
+                ("429 Too Many Requests", "retry-after: 7\r\n", "{}"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut part = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut part).await.unwrap();
+                    request.extend_from_slice(&part[..read]);
+                    let text = String::from_utf8_lossy(&request).to_lowercase();
+                    let Some(head_end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = text
+                        .split("content-length:")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if read == 0 || request.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+                seen.send(String::from_utf8_lossy(&request).into_owned())
+                    .unwrap();
+                // Another process renews the login while the first request runs.
+                if status.starts_with("401") {
+                    FileTokenStore::new(&home_path)
+                        .upsert(rotated.clone())
+                        .await
+                        .unwrap();
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+
+        let provider = StoredProvider {
+            home: home.path().into(),
+            provider: "anthropic".into(),
+            model: "claude-sonnet-5-5".into(),
+            base_url: Some(format!(
+                "http://{address}/bili/https://api.anthropic.com/v1"
+            )),
+            order: Vec::new(),
+            session_id: String::new(),
+        };
+        let ask = [Message::user("hi")];
+        let call = || provider.chat_completion(&ask, &[], Some(64), None, None, None);
+
+        // 401: one retry with the token that the store holds now.
+        let answer = call().await.unwrap();
+        assert_eq!(answer.message.content.as_deref(), Some("done"));
+        assert!(requests.recv().await.unwrap().contains("first-token"));
+        assert!(requests.recv().await.unwrap().contains("second-token"));
+
+        // 429: the wait time of the server, and no retry with another login.
+        assert!(matches!(
+            call().await,
+            Err(AgentError::RateLimited {
+                retry_after_secs: Some(7)
+            })
+        ));
+        assert!(requests.recv().await.unwrap().contains("second-token"));
+
+        // An expired token without a refresh token never reaches the server.
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        store
+            .upsert(login("second-token", Some(past)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            call().await,
+            Err(AgentError::AuthFailed(text)) if text.contains("auth login anthropic")
+        ));
+        assert!(requests.try_recv().is_err());
+    }
+
+    /// A 429 removes the number of the login from the slot, on the request and on the stream.
+    #[tokio::test]
+    async fn a_429_forgets_the_window_of_the_login() {
+        use crate::auth::{FileTokenStore, OAuthCredential};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let home = tempfile::tempdir().unwrap();
+        FileTokenStore::new(home.path())
+            .upsert(OAuthCredential {
+                provider: "anthropic".into(),
+                access_token: "token".into(),
+                refresh_token: None,
+                token_type: "api_key".into(),
+                scope: None,
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut part = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut part).await.unwrap();
+                    request.extend_from_slice(&part[..read]);
+                    let text = String::from_utf8_lossy(&request).to_lowercase();
+                    let Some(head_end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = text
+                        .split("content-length:")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if read == 0 || request.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+                let answer = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 7\r\n\
+                              content-length: 2\r\nconnection: close\r\n\r\n{}";
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let provider = StoredProvider {
+            home: home.path().into(),
+            provider: "anthropic".into(),
+            model: "claude-sonnet-5-5".into(),
+            base_url: Some(format!(
+                "http://{address}/bili/https://api.anthropic.com/v1"
+            )),
+            order: Vec::new(),
+            session_id: String::new(),
+        };
+        let put = || {
+            stored_windows().lock().unwrap().insert(
+                provider.window_slot(),
+                hermes_core::SubscriptionWindow {
+                    left_percent: 40.0,
+                    reset_at: chrono::Utc::now().timestamp() + 3600,
+                },
+            );
+            assert!(provider.subscription_window().is_some());
+        };
+        let ask = [Message::user("hi")];
+
+        put();
+        let answer = provider
+            .chat_completion(&ask, &[], Some(64), None, None, None)
+            .await;
+        assert!(
+            matches!(answer, Err(AgentError::RateLimited { .. })),
+            "{answer:?}"
+        );
+        assert!(
+            provider.subscription_window().is_none(),
+            "the request forgets it"
+        );
+
+        put();
+        let mut stream = provider.chat_completion_stream(&ask, &[], Some(64), None, None, None);
+        let first = stream.next().await;
+        assert!(
+            matches!(first, Some(Err(AgentError::RateLimited { .. }))),
+            "{first:?}"
+        );
+        assert!(
+            provider.subscription_window().is_none(),
+            "the stream forgets it"
+        );
+    }
+
     #[tokio::test]
     async fn stored_provider_passes_the_window_of_its_backend_on() {
         let home = tempfile::tempdir().unwrap();
@@ -1064,6 +1475,7 @@ mod build_provider_tests {
             model: "gpt-5.5".into(),
             base_url: base_url.map(Into::into),
             order: Vec::new(),
+            session_id: String::new(),
         };
         // No credential is stored: the window does not need one.
         assert_eq!(
@@ -1158,6 +1570,14 @@ mod build_provider_tests {
         };
         assert_eq!(names_on("webhook").await, ["clarify", "web_search"]);
         assert_eq!(names_on("telegram").await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn run_key_cmd_plain_token() {
+        let token = run_key_cmd("printf tok1", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(token, "tok1");
     }
 
     #[test]

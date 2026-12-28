@@ -256,4 +256,26 @@ mod unix {
 
         stop_child(&mut child, file_pid, &pid_path);
     }
+
+    /// A later `serve start` writes its own pid into the file: the old one leaves it there.
+    #[test]
+    fn serve_keeps_the_pid_file_of_another_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let pid_path = home.join("serve.pid");
+        let mut child = spawn_serve(home, free_port(), &["--no-cron"]);
+        let file_pid = wait_serve_pid(&pid_path, &mut child);
+        // Let the server install its signal handler before the signal.
+        thread::sleep(StdDuration::from_secs(2));
+        fs::write(&pid_path, "1\n").unwrap();
+
+        let sent = SysCommand::new("kill")
+            .args(["-INT", &file_pid.to_string()])
+            .status()
+            .expect("kill -INT");
+        assert!(sent.success());
+        assert!(wait_child_exit(&mut child, Instant::now() + EXIT_TIMEOUT).success());
+
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), "1\n");
+    }
 }

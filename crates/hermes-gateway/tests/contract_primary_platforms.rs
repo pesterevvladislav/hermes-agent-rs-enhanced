@@ -95,6 +95,7 @@ fn incoming(platform: &str, user_id: &str, text: &str) -> IncomingMessage {
         text: text.to_string(),
         message_id: None,
         is_dm: true,
+        reply_to_message_id: None,
     }
 }
 

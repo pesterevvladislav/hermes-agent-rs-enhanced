@@ -391,7 +391,7 @@ fn grep(re: &Regex, root: &Path, file_glob: Option<&str>, max: usize) -> (Vec<Va
         let name = entry.file_name().to_string_lossy();
         // What `read_file` refuses is not shown by a search either.
         if !path.is_file()
-            || crate::credential_guard::is_protected_file(path)
+            || crate::guarded_files::is_protected_file(path)
             || file_glob.is_some_and(|glob| !matches_glob(&name, glob))
         {
             continue;

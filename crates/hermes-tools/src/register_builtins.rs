@@ -78,6 +78,7 @@ pub fn register_builtin_tools(
     // Shared with `process_registry`: a background command of `terminal` is
     // one of its processes.
     let processes = Arc::new(crate::tools::process_registry::ProcessManager::new());
+    registry.set_processes(processes.clone());
     reg(
         registry,
         "terminal",
@@ -334,6 +335,14 @@ pub fn register_builtin_tools(
         vec![],
     );
 
+    reg(
+        registry,
+        "delegation",
+        Arc::new(crate::tools::urgent_finalization::UrgentFinalizationHandler),
+        "🛑",
+        vec![],
+    );
+
     // -- Cronjob -------------------------------------------------------------
     reg(
         registry,
@@ -352,6 +361,13 @@ pub fn register_builtin_tools(
         Arc::new(crate::tools::messaging::SendMessageHandler::new(Arc::new(
             crate::backends::messaging::SignalMessagingBackend::new(),
         ))),
+        "💬",
+        vec![],
+    );
+    reg(
+        registry,
+        "messaging",
+        Arc::new(crate::tools::read_topic::ReadTopicHandler),
         "💬",
         vec![],
     );

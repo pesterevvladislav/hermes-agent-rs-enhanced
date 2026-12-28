@@ -377,8 +377,74 @@ When data is missing, state what is unknown and propose the next highest-value c
 ///
 /// Returns `None` if the file doesn't exist or can't be read.
 pub fn load_soul_md() -> Option<String> {
-    let soul_path = resolve_hermes_home(None).join("SOUL.md");
-    load_soul_md_from(&soul_path)
+    Identity::Home.load().text
+}
+
+/// Identity of a sub-agent that has no `SOUL.md` of its own.
+pub const SUB_AGENT_IDENTITY: &str = "You are a sub-agent: another agent gave you one task.";
+
+/// The rules of every sub-agent. They follow the identity text, so they also
+/// reach a sub-agent whose profile has its own `SOUL.md`.
+pub(crate) const SUB_AGENT_RULES: &str = "## Sub-agent\n\
+Another agent gave you this task. Do this task yourself with your own tools. \
+No tool starts another agent, so do not hand the task on. \
+Answer with: what you did, what you found, the files that you changed, what is still open.";
+
+/// Whose identity text opens the system prompt of an agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Identity {
+    /// The agent of the process: `SOUL.md` of its home.
+    #[default]
+    Home,
+    /// A sub-agent started with a profile: `SOUL.md` of this profile folder.
+    Profile(PathBuf),
+    /// A sub-agent without a profile.
+    SubAgent,
+}
+
+/// The identity text of an agent and the place it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityText {
+    /// `None`: the prompt opens with [`DEFAULT_AGENT_IDENTITY`].
+    pub text: Option<String>,
+    /// For the log: the path of the file, or the name of a built-in text.
+    pub source: String,
+}
+
+impl Identity {
+    /// Whether this is the agent of the process, not a sub-agent.
+    pub fn is_home(&self) -> bool {
+        *self == Self::Home
+    }
+
+    /// Read the identity text.
+    ///
+    /// A sub-agent never gets the `SOUL.md` of the agent that started it: without
+    /// a file of its own it gets [`SUB_AGENT_IDENTITY`].
+    pub fn load(&self) -> IdentityText {
+        let from_file = |file: PathBuf| {
+            load_soul_md_from(&file).map(|text| IdentityText {
+                text: Some(text),
+                source: file.display().to_string(),
+            })
+        };
+        let built_in = |source: &str| IdentityText {
+            text: Some(SUB_AGENT_IDENTITY.to_owned()),
+            source: source.to_owned(),
+        };
+        match self {
+            Self::Home => {
+                from_file(resolve_hermes_home(None).join("SOUL.md")).unwrap_or(IdentityText {
+                    text: None,
+                    source: "default identity".to_owned(),
+                })
+            }
+            Self::Profile(folder) => from_file(folder.join("SOUL.md"))
+                .unwrap_or_else(|| built_in("sub-agent identity, the profile has no SOUL.md")),
+            Self::SubAgent => built_in("sub-agent identity"),
+        }
+    }
 }
 
 fn resolve_hermes_home(hermes_home_override: Option<&str>) -> PathBuf {
@@ -1038,6 +1104,111 @@ mod tests {
             load_soul_md().as_deref(),
             Some("You are the hermes-rs test soul.")
         );
+    }
+
+    /// A home with the `SOUL.md` of the master, set as the home of the process.
+    fn home_of_the_master() -> (tempfile::TempDir, hermes_home_test_support::HermesHomeGuard) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("SOUL.md"), "You are the master.").unwrap();
+        let guard = hermes_home_test_support::HermesHomeGuard::set(home.path());
+        (home, guard)
+    }
+
+    #[test]
+    fn identity_home_reads_the_soul_of_the_process_home() {
+        let (home, _guard) = home_of_the_master();
+        let file = home.path().join("SOUL.md");
+
+        let with_file = Identity::Home.load();
+        std::fs::remove_file(&file).unwrap();
+        let without_file = Identity::Home.load();
+
+        assert_eq!(with_file.text.as_deref(), Some("You are the master."));
+        assert_eq!(with_file.source, file.display().to_string());
+        assert_eq!(without_file.text, None);
+        assert_eq!(without_file.source, "default identity");
+    }
+
+    #[test]
+    fn identity_profile_reads_the_soul_of_its_folder() {
+        let (home, _guard) = home_of_the_master();
+        let profile = home.path().join("profiles/coder");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("SOUL.md"), "You are the coder.").unwrap();
+
+        let identity = Identity::Profile(profile.clone()).load();
+
+        assert_eq!(identity.text.as_deref(), Some("You are the coder."));
+        assert_eq!(
+            identity.source,
+            profile.join("SOUL.md").display().to_string()
+        );
+    }
+
+    #[test]
+    fn identity_profile_without_a_soul_is_the_built_in_text_and_never_the_master() {
+        let (home, _guard) = home_of_the_master();
+        let profile = home.path().join("profiles/coder");
+        std::fs::create_dir_all(&profile).unwrap();
+        let missing_folder = home.path().join("profiles/nobody");
+
+        let no_file = Identity::Profile(profile.clone()).load();
+        std::fs::write(profile.join("SOUL.md"), " \n\t\n").unwrap();
+        let blank_file = Identity::Profile(profile).load();
+        let no_folder = Identity::Profile(missing_folder).load();
+
+        for identity in [no_file, blank_file, no_folder] {
+            assert_eq!(identity.text.as_deref(), Some(SUB_AGENT_IDENTITY));
+            assert_eq!(
+                identity.source,
+                "sub-agent identity, the profile has no SOUL.md"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_profile_with_a_folder_named_soul_is_the_built_in_text() {
+        let (home, _guard) = home_of_the_master();
+        let profile = home.path().join("profiles/coder");
+        std::fs::create_dir_all(profile.join("SOUL.md")).unwrap();
+
+        let identity = Identity::Profile(profile).load();
+
+        assert_eq!(identity.text.as_deref(), Some(SUB_AGENT_IDENTITY));
+        assert_eq!(
+            identity.source,
+            "sub-agent identity, the profile has no SOUL.md"
+        );
+    }
+
+    #[test]
+    fn identity_sub_agent_is_the_built_in_text_and_never_the_master() {
+        let (_home, _guard) = home_of_the_master();
+
+        let identity = Identity::SubAgent.load();
+
+        assert_eq!(identity.text.as_deref(), Some(SUB_AGENT_IDENTITY));
+        assert_eq!(identity.source, "sub-agent identity");
+    }
+
+    #[test]
+    fn identity_of_a_stored_config_without_the_key_is_home() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Stored {
+            #[serde(default, skip_serializing_if = "Identity::is_home")]
+            identity: Identity,
+        }
+
+        let old: Stored = serde_json::from_str("{}").unwrap();
+        let child = Stored {
+            identity: Identity::Profile(PathBuf::from("/home/user/profiles/coder")),
+        };
+        let text = serde_json::to_string(&child).unwrap();
+        let read: Stored = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(old.identity, Identity::Home);
+        assert_eq!(serde_json::to_string(&old).unwrap(), "{}");
+        assert_eq!(read.identity, child.identity);
     }
 
     #[test]

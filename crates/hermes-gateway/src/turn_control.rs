@@ -18,6 +18,17 @@ use crate::gateway::IncomingMessage;
 /// A chat hears at most once per this time that its message interrupts the turn.
 const ACK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The place of the user message that a turn sent, as it was when the turn began.
+#[derive(Debug, Clone)]
+pub(crate) struct UserAnchor {
+    /// The conversation of the session: `/new` and a reset give the session a new one.
+    pub conversation_id: String,
+    /// The index of the message in the history.
+    pub position: usize,
+    /// The text of the message before the runner changed it.
+    pub content: Option<String>,
+}
+
 /// The handle of one running turn. Clones act on the same turn.
 #[derive(Debug, Clone, Default)]
 pub struct TurnControl {
@@ -29,19 +40,64 @@ pub struct TurnControl {
     steer: Arc<Mutex<Option<String>>>,
     /// Set by the runner when the agent really ended through the interrupt.
     interrupted: Arc<AtomicBool>,
+    /// Set by the runner when the model declined the request of the turn.
+    declined: Arc<AtomicBool>,
     /// Set when the handler of the agent has returned: what is left of the turn is the
     /// delivery of the answer, and nothing is left to interrupt or to steer.
     ended: Arc<AtomicBool>,
     /// What the agent added to the chat in this turn. The history keeps the tool calls
     /// with their results from it.
     messages: Arc<Mutex<Vec<Message>>>,
+    /// The user message of the turn after the runner changed it, when it did.
+    user_message: Arc<Mutex<Option<Message>>>,
+    /// Which message of which conversation is the user message of the turn: the replacement
+    /// of `user_message` goes only there.
+    anchor: Arc<Mutex<Option<UserAnchor>>>,
+    /// The text of the turn comes from a sender who counts as the owner (see
+    /// `DmManager::is_owner_on`); set by the gateway before the turn runs.
+    owner_typed: Arc<AtomicBool>,
 }
 
 impl TurnControl {
+    pub fn set_owner_typed(&self, typed: bool) {
+        self.owner_typed.store(typed, Ordering::SeqCst);
+    }
+
+    /// The text of the turn may cost a ban: the owner typed it.
+    pub fn owner_typed(&self) -> bool {
+        self.owner_typed.load(Ordering::SeqCst)
+    }
+
     pub fn keep_messages(&self, messages: Vec<Message>) {
         if let Ok(mut kept) = self.messages.lock() {
             *kept = messages;
         }
+    }
+
+    /// The user message of the turn as the runner changed it (a note of a saved photo turned
+    /// into a picture). The history replaces the message it saved with this one, so every
+    /// later request sends the same message.
+    pub fn keep_user_message(&self, message: Message) {
+        if let Ok(mut kept) = self.user_message.lock() {
+            *kept = Some(message);
+        }
+    }
+
+    pub fn take_user_message(&self) -> Option<Message> {
+        self.user_message
+            .lock()
+            .ok()
+            .and_then(|mut kept| kept.take())
+    }
+
+    pub(crate) fn set_anchor(&self, anchor: Option<UserAnchor>) {
+        if let Ok(mut slot) = self.anchor.lock() {
+            *slot = anchor;
+        }
+    }
+
+    pub(crate) fn anchor(&self) -> Option<UserAnchor> {
+        self.anchor.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub fn take_messages(&self) -> Vec<Message> {
@@ -85,6 +141,15 @@ impl TurnControl {
     /// Whether the agent ended through the interrupt.
     pub fn was_interrupted(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
+    }
+
+    /// The model declined the request: its text must not stay in the history.
+    pub fn mark_declined(&self) {
+        self.declined.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn was_declined(&self) -> bool {
+        self.declined.load(Ordering::SeqCst)
     }
 
     /// The handler of the agent returned. The runner has decided `was_interrupted` by now, so
@@ -764,6 +829,7 @@ mod tests {
             text: text.into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         }
     }
 

@@ -1,8 +1,8 @@
 //! Reasoning effort vocabulary per provider and model.
 //!
-//! Port of the Anthropic and Codex parts of `agent/reasoning_effort.py` in the
-//! Python project. Other providers answer `None`, which the UI shows as
-//! "unavailable".
+//! Port of the Anthropic, Codex, OpenRouter and OpenCode parts of
+//! `agent/reasoning_effort.py` in the Python project. Other providers answer
+//! `None`, which the UI shows as "unavailable".
 
 /// Weakest to strongest.
 pub const EFFORT_LADDER: [&str; 8] = [
@@ -131,6 +131,9 @@ const CODEX_GPT56: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 const CODEX_LEGACY: &[&str] = &["none", "low", "medium", "high", "xhigh"];
 const CODEX_ASTRA: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const OLLAMA_EFFORTS: &[&str] = &["none", "low", "medium", "high"];
+const COMPAT_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const GLM52_EFFORTS: &[&str] = &["high", "max"];
+const OX_ALPHA_EFFORTS: &[&str] = &["low", "high", "max"];
 
 /// Levels the model accepts, or `None` when the route has no effort control.
 pub fn supported_efforts(provider: &str, model: &str) -> Option<&'static [&'static str]> {
@@ -157,6 +160,24 @@ pub fn supported_efforts(provider: &str, model: &str) -> Option<&'static [&'stat
                 CODEX_LEGACY
             },
         ),
+        // The catalog of a model can list fewer levels; the request then fails with a
+        // visible error of the server.
+        "openrouter" if anthropic_is_adaptive(bare) => anthropic_efforts(bare),
+        "openrouter" => Some(COMPAT_EFFORTS),
+        // Only models with a plain `reasoning_effort` field; the others need a
+        // `thinking` object that this program does not send.
+        "opencode" | "opencode-zen" | "opencode-go" | "opencode-console" => {
+            if ["glm-5.2", "glm-5-2", "glm-5p2"]
+                .iter()
+                .any(|name| bare.contains(name))
+            {
+                Some(GLM52_EFFORTS)
+            } else if bare == "x-preview-f-free" {
+                Some(OX_ALPHA_EFFORTS)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -190,6 +211,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn openrouter_and_opencode_offer_the_levels_of_the_python_project() {
+        let compat: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let openrouter = |model| supported_efforts("openrouter", model);
+        assert_eq!(openrouter("openai/gpt-5.5"), Some(compat));
+        assert_eq!(
+            openrouter("anthropic/claude-sonnet-4.6"),
+            Some(ANTHROPIC_ADAPTIVE_NO_XHIGH)
+        );
+        for provider in [
+            "opencode",
+            "opencode-zen",
+            "opencode-go",
+            "opencode-console",
+        ] {
+            let levels = |model| supported_efforts(provider, model);
+            assert_eq!(levels("glm-5.2"), Some(&["high", "max"][..]), "{provider}");
+            assert_eq!(
+                levels("x-preview-f-free"),
+                Some(&["low", "high", "max"][..])
+            );
+            assert_eq!(levels("qwen3-coder"), None);
+        }
+    }
+
+    #[test]
     fn vocabulary_follows_provider_and_model() {
         assert_eq!(
             supported_efforts("anthropic", "claude-opus-5-5"),
@@ -213,7 +259,7 @@ mod tests {
             supported_efforts("codex", "gpt-6-astra-900k"),
             Some(CODEX_ASTRA)
         );
-        assert_eq!(supported_efforts("openrouter", "x/y"), None);
+        assert_eq!(supported_efforts("deepseek", "x/y"), None);
         assert_eq!(
             supported_efforts("ollama", "qwen:latest"),
             Some(OLLAMA_EFFORTS)

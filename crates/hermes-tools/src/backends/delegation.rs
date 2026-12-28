@@ -133,7 +133,7 @@ impl DelegationBackend for RpcDelegationBackend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A turn without an orchestrator reaches this backend. It must not answer with a
@@ -167,7 +167,7 @@ mod tests {
     }
 
     /// Collects every event as a `LEVEL field=value ...` line.
-    struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    pub(crate) struct LogLines(pub(crate) std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
     impl tracing::Subscriber for LogLines {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {

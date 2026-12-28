@@ -71,6 +71,16 @@ pub fn build_tool_preview(
     ]
     .into();
 
+    if matches!(tool_name, "delegate_task" | "subagents") {
+        let text = if tool_name == "delegate_task" {
+            delegate_detail(args)
+        } else {
+            format!("{} {}", arg_str(args, &["action"]), arg_str(args, &["id"]))
+        };
+        let preview = oneline(text.trim());
+        return (!preview.is_empty()).then(|| truncate(preview, max_len));
+    }
+
     // Special handling for specific tools
     if tool_name == "process" {
         let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -266,12 +276,35 @@ const TOOL_STYLES: &[(&str, &str, &str)] = &[
 ];
 
 /// Turn a tool call into the parts of one row. `result` is the tool output (None while the
-/// call runs); `is_error` is the flag the agent loop got with it.
+/// call runs); `is_error` is the flag the agent loop got with it. The row shows the call as
+/// it is: for a screen of the user only.
 pub fn tool_row(
     name: &str,
     args: &serde_json::Value,
     result: Option<&str>,
     is_error: bool,
+) -> ToolRow {
+    build_row(name, args, result, is_error, clean_line)
+}
+
+/// [`tool_row`] without keys, tokens and passwords: for a row that leaves this computer.
+pub fn masked_tool_row(
+    name: &str,
+    args: &serde_json::Value,
+    result: Option<&str>,
+    is_error: bool,
+) -> ToolRow {
+    build_row(name, args, result, is_error, masked_line)
+}
+
+/// `line` makes one line of the row from a raw text. It runs before a text is cut: half of a
+/// token does not look like a token.
+fn build_row(
+    name: &str,
+    args: &serde_json::Value,
+    result: Option<&str>,
+    is_error: bool,
+    line: fn(&str) -> String,
 ) -> ToolRow {
     let (emoji, verb): (&'static str, &str) =
         match TOOL_STYLES.iter().find(|(tool, _, _)| *tool == name) {
@@ -288,8 +321,8 @@ pub fn tool_row(
     ToolRow {
         emoji,
         verb: clean_line(verb),
-        detail: row_line(&tool_detail(name, args)),
-        failure: tool_failure(name, result, is_error),
+        detail: line(&tool_detail(name, args)),
+        failure: tool_failure(name, result, is_error, line),
     }
 }
 
@@ -333,6 +366,30 @@ impl ToolRow {
 fn tool_detail(name: &str, args: &serde_json::Value) -> String {
     let text = |keys: &[&str]| arg_str(args, keys);
     match name {
+        "send_message"
+            if args.get("new_topic").is_some()
+                || args.get("thread_id").is_some()
+                || text(&["channel", "recipient"]).matches(':').count() >= 2
+                || (text(&["platform"]) == "telegram" && args.get("recipient").is_none()) =>
+        {
+            let address = text(&["channel", "recipient"]);
+            let platform = args["platform"]
+                .as_str()
+                .or_else(|| address.split_once(':').map(|p| p.0))
+                .unwrap_or("");
+            let topic = args["new_topic"]
+                .as_str()
+                .map(|s| format!("«{s}»"))
+                .or_else(|| args["thread_id"].as_i64().map(|id| format!("#{id}")))
+                .or_else(|| {
+                    address
+                        .rsplit_once(':')
+                        .filter(|(p, _)| p.contains(':') || p.parse::<i64>().is_ok())
+                        .map(|(_, id)| format!("#{id}"))
+                })
+                .unwrap_or_default();
+            join_nonempty(&[platform, &topic], " · ")
+        }
         // Escape sequences go first: an OSC title holds a `;` that would split the command.
         "terminal" => shell_summary(&ANSI_ESCAPE.replace_all(text(&["command"]), "")),
         "process" | "process_registry" => join_nonempty(
@@ -502,7 +559,7 @@ fn clean_line(text: &str) -> String {
     oneline(&visible)
 }
 
-fn row_line(text: &str) -> String {
+fn masked_line(text: &str) -> String {
     ROW_REDACTOR.redact(&clean_line(text))
 }
 
@@ -684,18 +741,18 @@ pub const TOOL_CANCELLED_PREFIX: &str = "[Tool execution cancelled";
 
 /// Why a call failed: None for a success or a call that still runs. hermes-rs wraps tool
 /// output as `{"result":"..."}`; the checks look at the inner text.
-fn tool_failure(name: &str, result: Option<&str>, is_error: bool) -> Option<String> {
+fn tool_failure(
+    name: &str,
+    result: Option<&str>,
+    is_error: bool,
+    line: fn(&str) -> String,
+) -> Option<String> {
     let text = result.map(inner_result).unwrap_or_default();
 
     if text.starts_with(TOOL_CANCELLED_PREFIX) {
         return Some("cancelled".to_string());
     }
-    let exit_code = match name {
-        "terminal" => exit_code_line(&text),
-        "execute_code" => json_exit_code(&text),
-        _ => None,
-    };
-    if let Some(code) = exit_code.filter(|code| *code != 0) {
+    if let Some(code) = failed_exit_code(name, &text) {
         return Some(format!("exit {code}"));
     }
     if is_error || !DATA_TOOLS.contains(&name) {
@@ -703,10 +760,39 @@ fn tool_failure(name: &str, result: Option<&str>, is_error: bool) -> Option<Stri
             .ok()
             .filter(|value| value.is_object());
         if let Some(message) = data.as_ref().and_then(json_error) {
-            return Some(failure_text(&message));
+            return Some(failure_text(&message, line));
         }
     }
-    is_error.then(|| failure_text(&text))
+    is_error.then(|| failure_text(&text, line))
+}
+
+/// The exit code of a command that failed, from the result of the tool that ran it. The call
+/// itself worked, so the result is no error.
+pub fn failed_exit_code(name: &str, result: &str) -> Option<i64> {
+    let text = inner_result(result);
+    let code = match name {
+        "terminal" => exit_code_line(&text),
+        "execute_code" | "process_registry" => json_exit_code(&text),
+        _ => None,
+    };
+    code.filter(|code| *code != 0)
+}
+
+/// The error that a tool reports in its result: the tool registry returns each failed call as
+/// `{"error":"..."}`. The output of a data tool can hold an `error` of its own, so there only
+/// an object with nothing but the error counts.
+pub fn reported_error(name: &str, result: &str) -> Option<String> {
+    let is_data = DATA_TOOLS.contains(&name);
+    let text = if is_data {
+        result.to_string()
+    } else {
+        inner_result(result)
+    };
+    let data = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    if is_data && data.as_object()?.len() != 1 {
+        return None;
+    }
+    json_error(&data)
 }
 
 /// The inner text of `{"result":"..."}`, else the text as it is.
@@ -769,14 +855,14 @@ fn error_object_reason(error: &serde_json::Map<String, serde_json::Value>) -> St
         .unwrap_or_else(|| serde_json::to_string(error).unwrap_or_default())
 }
 
-/// First line of an error text, cleaned, redacted and cut to `FAILURE_MAX_CHARS`.
-fn failure_text(text: &str) -> String {
+/// First line of an error text, made by `line` and cut to `FAILURE_MAX_CHARS`.
+fn failure_text(text: &str, line: fn(&str) -> String) -> String {
     let first = text
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    cut_chars(&row_line(first), FAILURE_MAX_CHARS)
+    cut_chars(&line(first), FAILURE_MAX_CHARS)
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,6 +1193,19 @@ mod tests {
 
     #[test]
     fn test_build_tool_preview() {
+        for args in [
+            serde_json::json!({"task":"work"}),
+            serde_json::json!({"tasks":[{"task":"work"}]}),
+        ] {
+            assert!(build_tool_preview("delegate_task", &args, 0)
+                .unwrap()
+                .contains("work"));
+        }
+        let query = serde_json::json!({"action":"result","id":"child"});
+        assert_eq!(
+            build_tool_preview("subagents", &query, 0).as_deref(),
+            Some("result child")
+        );
         let args = serde_json::json!({"command": "ls -la"});
         let preview = build_tool_preview("terminal", &args, 0);
         assert_eq!(preview, Some("ls -la".to_string()));
@@ -1161,6 +1260,12 @@ mod tests {
         let args = serde_json::json!({"todos": [{"id": "1"}, {"id": "2"}], "merge": true});
         let preview = build_tool_preview("todo", &args, 0);
         assert_eq!(preview, Some("updating 2 task(s)".to_string()));
+    }
+
+    #[test]
+    fn topic_row_omits_report_body() {
+        let args = json!({"channel":"telegram:42:7","message":"private"});
+        assert_eq!(tool_detail("send_message", &args), "telegram · #7");
     }
 
     #[test]
@@ -1460,6 +1565,15 @@ mod tests {
             fail("terminal", Some("x\n[exit code: -1]\n"), true),
             some("exit -1")
         );
+        // A background command that failed; one that runs has no code.
+        assert_eq!(
+            fail("process_registry", Some(r#"{"exit_code":3}"#), false),
+            some("exit 3")
+        );
+        assert_eq!(
+            fail("process_registry", Some(r#"{"exit_code":null}"#), false),
+            None
+        );
         // The code comes only from the last line: a JSON `exit_code` is the user's data.
         assert_eq!(
             fail("terminal", Some(r#"{"exit_code":3,"stdout":""}"#), false),
@@ -1570,7 +1684,7 @@ mod tests {
         assert!(russian.ends_with('…'));
         assert_eq!(
             fail("patch", Some("failed with password=hunter2222"), true),
-            some("failed with [REDACTED_PASSWORD]")
+            some("failed with password=hunter2222")
         );
         assert_eq!(
             fail("patch", Some("\u{1b}[31mbad\u{1b}[0m"), true),
@@ -1665,25 +1779,25 @@ mod tests {
     }
 
     #[test]
-    fn tool_row_redacts_telegram_bot_token() {
+    fn only_the_masked_row_hides_a_telegram_bot_token() {
         // A made-up token of the Bot API shape: id, colon, 35 characters.
         let token = "123456789:AAH-abcdefghijklmnopqrstuvwxyz012345";
-        let args = json!({"command": format!("curl https://api.telegram.org/bot{token}/getMe")});
-        let row = tool_row("terminal", &args, None, false);
+        let command = format!("curl https://api.telegram.org/bot{token}/getMe");
+        let args = json!({ "command": command });
+        assert_eq!(tool_row("terminal", &args, None, false).detail, command);
         assert_eq!(
-            row.detail,
+            masked_tool_row("terminal", &args, None, false).detail,
             "curl https://api.telegram.org/[REDACTED_BOT_TOKEN]/getMe"
         );
-        // The failure text of a row is cleaned the same way.
-        let failure = tool_row(
-            "web_search",
-            &json!({}),
-            Some(&format!("GET /bot{token}/getMe failed")),
-            true,
-        )
-        .failure
-        .unwrap();
-        assert_eq!(failure, "GET /[REDACTED_BOT_TOKEN]/getMe failed");
+        // The failure text of a row is made the same way.
+        let error = format!("GET /bot{token}/getMe failed");
+        let raw = tool_row("web_search", &json!({}), Some(&error), true);
+        assert_eq!(raw.failure, Some(error.clone()));
+        let masked = masked_tool_row("web_search", &json!({}), Some(&error), true);
+        assert_eq!(
+            masked.failure.as_deref(),
+            Some("GET /[REDACTED_BOT_TOKEN]/getMe failed")
+        );
         // Ordinary commands stay as they are.
         for command in [
             "ssh -p 22 host:8080",
@@ -1697,13 +1811,13 @@ mod tests {
             "echo 1234567:short",
             "aws sns publish --topic-arn arn:aws:sns:us-east-1:123456789012:order-events-production-eu",
         ] {
-            let row = tool_row("terminal", &json!({ "command": command }), None, false);
+            let row = masked_tool_row("terminal", &json!({ "command": command }), None, false);
             assert_eq!(row.detail, command);
         }
     }
 
     #[test]
-    fn tool_row_cleans_and_redacts_detail() {
+    fn a_row_is_cleaned_and_the_masked_row_hides_a_key() {
         let args =
             json!({"command": "echo \u{1b}[31mred\u{1b}[0m\tx\u{7}\nok \u{1b}]0;title\u{7}end"});
         assert_eq!(
@@ -1711,7 +1825,12 @@ mod tests {
             "echo red x ok end"
         );
         let args = json!({"command": "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345' http://10.0.0.1:8080/x"});
-        let detail = tool_row("terminal", &args, None, false).detail;
+        let raw = tool_row("terminal", &args, None, false).detail;
+        assert!(
+            raw.contains("Bearer abcdefghijklmnopqrstuvwxyz012345"),
+            "{raw}"
+        );
+        let detail = masked_tool_row("terminal", &args, None, false).detail;
         assert!(detail.contains("[REDACTED_TOKEN]"), "{detail}");
         assert!(!detail.contains("abcdefghijklmnopqrstuvwxyz"), "{detail}");
         // Only key patterns apply: an IP address and a port stay.

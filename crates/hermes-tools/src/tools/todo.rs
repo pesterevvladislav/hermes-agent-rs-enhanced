@@ -117,8 +117,10 @@ impl TodoHandler {
     }
 
     async fn emit_snapshot(&self) {
-        // The list of a sub-agent (`parent::child`) stays out of the panel of the chat.
-        if hermes_core::session_scope::current_session().is_some_and(|s| s.contains("::")) {
+        // The panel shows the list of the chat, not of its sub-agents or background review.
+        if hermes_core::session_scope::current_session()
+            .is_some_and(|s| hermes_core::session_topic::chat_of_session(&s) != s)
+        {
             return;
         }
         if let Ok(items) = self.backend.snapshot().await {
@@ -391,6 +393,27 @@ mod tests {
             .unwrap();
         let snap = rx.recv().await.unwrap();
         assert_eq!(snap.items[0].parent.as_deref(), Some("t2"));
+    }
+
+    #[tokio::test]
+    async fn only_the_list_of_the_chat_reaches_the_panel() {
+        for (session, shown) in [
+            ("chat-1", true),
+            ("chat-1::subagent-1", false),
+            ("review-chat-1", false),
+        ] {
+            let handler = TodoHandler::new(Arc::new(MockTodoBackend::default()));
+            let mut rx = handler.subscribe();
+            hermes_core::session_scope::SESSION
+                .scope(session.to_string(), async {
+                    handler
+                        .execute(json!({"action": "create", "title": "Test task"}))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            assert_eq!(rx.try_recv().is_ok(), shown, "{session}");
+        }
     }
 
     #[tokio::test]

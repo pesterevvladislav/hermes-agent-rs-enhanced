@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +28,9 @@ pub struct TelemetryConfig {
     /// UIs need it: stdout lines would be drawn over the screen.
     #[serde(default)]
     pub log_file: Option<PathBuf>,
+    /// Size limit of `log_file` and the number of its old copies.
+    #[serde(default)]
+    pub log_limit: LogLimit,
 }
 
 impl Default for TelemetryConfig {
@@ -38,6 +41,7 @@ impl Default for TelemetryConfig {
             service_name: "hermes".to_string(),
             otlp_endpoint: None,
             log_file: None,
+            log_limit: LogLimit::default(),
         }
     }
 }
@@ -46,7 +50,7 @@ impl Default for TelemetryConfig {
 ///
 /// Honors `RUST_LOG` / `HERMES_LOG_JSON` / `HERMES_OTLP_ENDPOINT` like the CLI and HTTP binaries.
 pub fn init_telemetry_from_env(service_name: impl Into<String>, default_level: impl AsRef<str>) {
-    init_telemetry_from_env_to(service_name, default_level, None);
+    init_telemetry_from_env_to(service_name, default_level, None, LogLimit::default());
 }
 
 /// [`init_telemetry_from_env`] with an optional log file in place of stdout.
@@ -54,6 +58,7 @@ pub fn init_telemetry_from_env_to(
     service_name: impl Into<String>,
     default_level: impl AsRef<str>,
     log_file: Option<PathBuf>,
+    log_limit: LogLimit,
 ) {
     let level = tracing_subscriber::EnvFilter::try_from_default_env()
         .map(|f| f.to_string())
@@ -64,14 +69,82 @@ pub fn init_telemetry_from_env_to(
         service_name: service_name.into(),
         otlp_endpoint: std::env::var("HERMES_OTLP_ENDPOINT").ok(),
         log_file,
+        log_limit,
     };
     init_telemetry(&cfg);
 }
 
-/// Size limit of one log file. The Python Hermes has the same limits.
-const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
-/// Number of old copies: `hermes.log.1` is the newest, `hermes.log.3` the oldest.
-const LOG_COPIES: u32 = 3;
+/// Size limit of one log file and the number of its old copies: `hermes.log.1` is
+/// the newest copy. The default is 5 MB and 3 copies, as in the Python Hermes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLimit {
+    pub max_bytes: u64,
+    pub copies: u32,
+}
+
+impl LogLimit {
+    /// The limit from the `logging.max_size_mb` and `logging.backup_count` keys.
+    pub fn from_mb(max_size_mb: u64, copies: u32) -> Self {
+        Self {
+            max_bytes: max_size_mb.saturating_mul(1024 * 1024),
+            copies,
+        }
+    }
+}
+
+impl Default for LogLimit {
+    fn default() -> Self {
+        Self::from_mb(5, 3)
+    }
+}
+
+/// Open a log file for append. The file is readable only by its owner: the log
+/// holds the full text of each action.
+pub fn open_log(path: &Path) -> std::io::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    // `read`: Windows cannot lock a file that is open only for append.
+    options.create(true).read(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    // A file made by an older version can be open to other users. A file of another
+    // owner refuses the change: the log stays in use, with the mode that its owner set.
+    #[cfg(unix)]
+    let _ = file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    Ok(file)
+}
+
+fn copy_path(path: &Path, number: u32) -> PathBuf {
+    let mut name = path.to_path_buf().into_os_string();
+    name.push(format!(".{number}"));
+    name.into()
+}
+
+/// `path` becomes the copy `.1`, each old copy moves one number up, the oldest is lost.
+fn rotate(path: &Path, copies: u32) -> std::io::Result<()> {
+    if copies == 0 {
+        return std::fs::remove_file(path);
+    }
+    for number in (1..copies).rev() {
+        // A copy that does not exist yet is not an error.
+        let _ = std::fs::rename(copy_path(path, number), copy_path(path, number + 1));
+    }
+    std::fs::rename(path, copy_path(path, 1))
+}
+
+/// Rotate a log that another program writes (the output of a child process) when
+/// it is larger than the limit. Call it before that program starts.
+pub fn rotate_log_if_full(path: &Path, limit: LogLimit) -> std::io::Result<()> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > limit.max_bytes => rotate(path, limit.copies),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 /// A log file with a size limit that several hermes processes can share.
 ///
@@ -79,31 +152,18 @@ const LOG_COPIES: u32 = 3;
 /// another process has renamed.
 struct RotatingLog {
     path: PathBuf,
+    limit: LogLimit,
 }
 
 impl RotatingLog {
     fn open(&self) -> std::io::Result<File> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // `read`: Windows cannot lock a file that is open only for append.
-        std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&self.path)
-    }
-
-    fn copy_path(&self, number: u32) -> PathBuf {
-        let mut name = self.path.clone().into_os_string();
-        name.push(format!(".{number}"));
-        name.into()
+        open_log(&self.path)
     }
 
     /// An empty file takes a line of any length.
     fn is_full_for(&self, line_len: usize) -> bool {
         std::fs::metadata(&self.path)
-            .is_ok_and(|meta| meta.len() > 0 && meta.len() + line_len as u64 > LOG_MAX_BYTES)
+            .is_ok_and(|meta| meta.len() > 0 && meta.len() + line_len as u64 > self.limit.max_bytes)
     }
 
     /// The file for a line of this length, after a rotation if the line does not fit.
@@ -113,15 +173,11 @@ impl RotatingLog {
             return Ok(file);
         }
         // The lock is on the log itself. Two processes can rotate at once only if
-        // 5 MB arrive while one of them waits here; a separate lock file would close that gap.
+        // a full file arrives while one of them waits here; a separate lock file would close that gap.
         file.lock()?;
         // Another process may have rotated the log during the wait.
         if self.is_full_for(line_len) {
-            for number in (1..LOG_COPIES).rev() {
-                // A copy that does not exist yet is not an error.
-                let _ = std::fs::rename(self.copy_path(number), self.copy_path(number + 1));
-            }
-            std::fs::rename(&self.path, self.copy_path(1))?;
+            rotate(&self.path, self.limit.copies)?;
         }
         self.open()
     }
@@ -143,7 +199,10 @@ fn log_writer(config: &TelemetryConfig) -> (BoxMakeWriter, bool) {
     let Some(path) = &config.log_file else {
         return (BoxMakeWriter::new(std::io::stdout), true);
     };
-    let log = RotatingLog { path: path.clone() };
+    let log = RotatingLog {
+        path: path.clone(),
+        limit: config.log_limit,
+    };
     match log.open() {
         Ok(_) => (BoxMakeWriter::new(Arc::new(log)), false),
         Err(error) => {
@@ -394,6 +453,150 @@ mod tests {
             files,
             expected.map(|(name, size, first)| (name.to_string(), size, first.to_string()))
         );
+    }
+
+    /// Names and texts of the files in `dir`, sorted by name.
+    fn files_of(dir: &std::path::Path) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
+            .expect("log folder")
+            .map(|entry| {
+                let entry = entry.expect("log file");
+                let text = std::fs::read_to_string(entry.path()).expect("log text");
+                (entry.file_name().to_string_lossy().into_owned(), text)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn log_file_follows_the_limit_of_the_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = TelemetryConfig {
+            log_file: Some(dir.path().join("hermes.log")),
+            log_limit: LogLimit {
+                max_bytes: 1024,
+                copies: 2,
+            },
+            ..TelemetryConfig::default()
+        };
+        let writer = log_writer(&config).0;
+        // 10 lines of 400 bytes: 2 lines fit into 1 KB.
+        for n in 0..10 {
+            let line = format!("{n:02}{}x\n", "ж".repeat(198));
+            writer
+                .make_writer()
+                .write_all(line.as_bytes())
+                .expect("write a log line");
+        }
+
+        let firsts: Vec<(String, String)> = files_of(dir.path())
+            .into_iter()
+            .map(|(name, text)| (name, text[..2].to_string()))
+            .collect();
+        // Lines 0-3 are gone: there is no copy `.3`.
+        let expected = [
+            ("hermes.log", "08"),
+            ("hermes.log.1", "06"),
+            ("hermes.log.2", "04"),
+        ];
+        assert_eq!(
+            firsts,
+            expected.map(|(name, first)| (name.to_string(), first.to_string()))
+        );
+    }
+
+    #[test]
+    fn a_line_longer_than_the_limit_goes_whole_into_an_empty_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = TelemetryConfig {
+            log_file: Some(dir.path().join("hermes.log")),
+            log_limit: LogLimit {
+                max_bytes: 1024,
+                copies: 2,
+            },
+            ..TelemetryConfig::default()
+        };
+        let writer = log_writer(&config).0;
+        let long = format!("{}\n", "x".repeat(5000));
+        for line in ["short\n", long.as_str()] {
+            writer
+                .make_writer()
+                .write_all(line.as_bytes())
+                .expect("write a log line");
+        }
+
+        assert_eq!(
+            files_of(dir.path()),
+            [
+                ("hermes.log".to_string(), long.clone()),
+                ("hermes.log.1".to_string(), "short\n".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_full_file_of_another_writer_becomes_a_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gateway-autostart.log");
+        let limit = LogLimit {
+            max_bytes: 10,
+            copies: 1,
+        };
+
+        std::fs::write(&path, "small").expect("write");
+        rotate_log_if_full(&path, limit).expect("rotate");
+        assert_eq!(
+            files_of(dir.path()),
+            [("gateway-autostart.log".to_string(), "small".to_string())]
+        );
+
+        for text in ["first run, 10+ bytes", "second run, 10+ bytes"] {
+            std::fs::write(&path, text).expect("write");
+            rotate_log_if_full(&path, limit).expect("rotate");
+        }
+        // One copy: the first run is gone.
+        assert_eq!(
+            files_of(dir.path()),
+            [(
+                "gateway-autostart.log.1".to_string(),
+                "second run, 10+ bytes".to_string()
+            )]
+        );
+        // A file that does not exist is not an error.
+        rotate_log_if_full(&path, limit).expect("no file");
+    }
+
+    #[test]
+    fn the_limit_in_megabytes_of_the_config_is_a_limit_in_bytes() {
+        assert_eq!(LogLimit::default(), LogLimit::from_mb(5, 3));
+        assert_eq!(LogLimit::from_mb(2, 1).max_bytes, 2 * 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_file_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        let new = dir.path().join("new.log");
+        open_log(&new).expect("open a new file");
+        assert_eq!(mode(&new), 0o600);
+
+        // A file of an older version is open to other users.
+        let old = dir.path().join("old.log");
+        std::fs::write(&old, "old\n").expect("write");
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        open_log(&old).expect("open an old file");
+        assert_eq!(mode(&old), 0o600);
+        assert_eq!(std::fs::read_to_string(&old).expect("read"), "old\n");
     }
 
     #[test]

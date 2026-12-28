@@ -39,11 +39,12 @@ const RUNS: &[(&str, &str)] = &[
         "/goal [<objective>|show|pause|resume|clear|add|remove|subgoals]",
     ),
     ("/title", "/title [name]"),
+    ("/restart", "/restart"),
     ("/history", "/history"),
     ("/save", "/save [name]"),
     ("/load", "/load [name]"),
     ("/resume", "/resume [id|latest]"),
-    ("/export", "/export"),
+    ("/export", "/export [name]"),
     ("/rewind", "/rewind [number]"),
     ("/queue", "/queue <prompt>"),
     ("/init", "/init [notes]"),
@@ -56,7 +57,7 @@ const RUNS: &[(&str, &str)] = &[
     ("/skills", "/skills [name]"),
     ("/plugins", "/plugins [name]"),
     ("/mcp", "/mcp"),
-    ("/config", "/config [get <key>|set <key> <value>]"),
+    ("/config", "/config [get <key>]"),
     ("/plan", "/plan <task>|use <path>|show"),
     ("/sync", "/sync"),
     ("/review", "/review [scope]"),
@@ -64,6 +65,9 @@ const RUNS: &[(&str, &str)] = &[
     ("/policy", "/policy"),
     ("/diff", "/diff [path]"),
     ("/cd", "/cd [path]"),
+    ("/honor", "/honor [on|off|+N|-N]"),
+    ("/score", "/score [on|off|+N|-N]"),
+    ("/study", "/study [quiz]"),
 ];
 
 /// The chat commands that call the model inside the handler: `/stop` ends them.
@@ -120,9 +124,16 @@ struct ChatSlash {
     judge: JudgeProvider,
     goals: Mutex<HashMap<String, ChatGoal>>,
     sessions: Mutex<HashMap<String, ChatSession>>,
+    /// The "Right:" line of a `/study quiz` question, kept until the agent answered it.
+    quiz_right: Mutex<HashMap<String, String>>,
     /// Weak: the gateway holds the commands.
     gateway: Weak<Gateway>,
+    /// Whether the window of the subscription stopped the chat with this session key.
+    urgent_stopped: UrgentStoppedHook,
 }
+
+/// Tells whether the window of the subscription stopped the chat with a session key.
+pub(crate) type UrgentStoppedHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The goal judge as the chat configured it: its model, provider and personality.
 fn chat_judge(config: &GatewayConfig, chat: &GatewayRuntimeContext) -> Arc<dyn LlmProvider> {
@@ -137,8 +148,15 @@ pub(crate) fn install(
     gateway: &Arc<Gateway>,
     config: &Arc<GatewayConfig>,
     on_stop: SessionStopHook,
+    urgent_stopped: UrgentStoppedHook,
 ) {
-    install_with(gateway, config, on_stop, Arc::new(chat_judge));
+    install_with(
+        gateway,
+        config,
+        on_stop,
+        Arc::new(chat_judge),
+        urgent_stopped,
+    );
 }
 
 pub(crate) fn install_with(
@@ -146,13 +164,16 @@ pub(crate) fn install_with(
     config: &Arc<GatewayConfig>,
     on_stop: SessionStopHook,
     judge: JudgeProvider,
+    urgent_stopped: UrgentStoppedHook,
 ) {
     let slash = Arc::new(ChatSlash {
         config: config.clone(),
         judge,
         goals: Mutex::default(),
         sessions: Mutex::default(),
+        quiz_right: Mutex::default(),
         gateway: Arc::downgrade(gateway),
+        urgent_stopped,
     });
     let stopping = slash.clone();
     gateway.set_session_stop_hook(Arc::new(move |key| on_stop(key) + stopping.stop(key)));
@@ -201,10 +222,21 @@ impl ChatSlash {
             .as_ref()
             .map_or((Instant::now(), 0), |entry| (entry.armed, entry.rev));
         let mut goal = entry.map(|entry| entry.goal);
-        let (text, starts) = goal::command_starting(&mut goal, args, goal::limit_of(&self.config));
+        let (mut text, starts) =
+            goal::command_starting(&mut goal, args, goal::limit_of(&self.config));
+        // While the window holds the chat, a new goal or a resume pauses at once: no turn starts.
+        let held = starts && (self.urgent_stopped)(key);
+        if held {
+            let reason = crate::i18n::active_text("urgent.goalPaused", &[]);
+            if let Some(goal) = goal.as_mut() {
+                goal.pause(&reason);
+                // The summary of the paused goal holds the reason.
+                text = goal.summary().trim_end().to_owned();
+            }
+        }
         let next_turn = goal
             .as_ref()
-            .filter(|goal| starts && goal.is_active())
+            .filter(|goal| starts && !held && goal.is_active())
             .map(Goal::next_prompt);
         if let Some(goal) = goal {
             goals.insert(
@@ -471,15 +503,26 @@ impl ChatSlash {
         }
     }
 
-    /// `/export`: the chat as a Markdown file under `<home>/exports`, sent to the chat. A chat
-    /// names no path: it would write any file of this computer.
-    fn export_command(&self, call: &ChatCall) -> ChatReply {
+    /// `/export [name]`: the chat as a Markdown file under `<home>/exports`, sent to the chat. A
+    /// chat names no path: it would write any file of this computer.
+    fn export_command(&self, call: &ChatCall, words: &[&str]) -> ChatReply {
         let config = crate::gateway_runtime::session_config(&self.config, &call.context);
         let translator =
             crate::i18n::Translator::new(config.display.language.as_deref().unwrap_or_default());
         let id = self.with_session(call, |session| session.id.clone());
         let home = crate::app::config_home(&self.config);
-        match commands::export_session(&id, &[], &home, &call.messages, &translator) {
+        // A person in a chat names the file. The folder is always `<home>/exports`.
+        let name = words.join(" ");
+        let named = home.join("exports").join(&name).display().to_string();
+        let mut target = Vec::new();
+        if !words.is_empty() {
+            let plain = std::path::Path::new(&name).file_name() == Some(name.as_ref());
+            if !plain || std::fs::create_dir_all(home.join("exports")).is_err() {
+                return text_reply(translator.text("export.nameOnly", &[]));
+            }
+            target.push(named.as_str());
+        }
+        match commands::export_session(&id, &target, &home, &call.messages, &translator) {
             Ok((path, said)) => ChatReply {
                 text: said,
                 file: Some(ChatFile {
@@ -535,6 +578,9 @@ impl ChatSlash {
             .filter(|entry| entry.session == call.session_started)
             .map(|entry| (entry.goal.clone(), entry.rev));
         app.goal = goal.as_ref().map(|(goal, _)| goal.clone());
+        // The owner proof of a chat rests on the admin check of the sender, made by the gateway.
+        app.honor_ui.chat = true;
+        app.honor_ui.owner_input = call.sender_is_admin;
 
         let interrupt = app.interrupt_controller.clone();
         let done = {
@@ -578,10 +624,26 @@ impl ChatSlash {
         if command == "/cd" && !words.is_empty() {
             said = format!("{said}\nEvery chat of this bot now works in this folder.");
         }
+        let quiz = app.honor_ui.quiz.take();
         let messages = (app.messages != call.messages).then_some(app.messages);
         let reply = match command {
             "/diff" | "/config" => {
                 long_output(&crate::app::config_home(&self.config), &command[1..], said)
+            }
+            "/study" if quiz.is_some() => {
+                // The question runs as a normal turn; the lesson's "Right:" line follows the
+                // answer of the agent (see `after_turn`).
+                let (question, right) = quiz.unwrap_or_default();
+                if let Ok(mut map) = self.quiz_right.lock() {
+                    map.insert(
+                        call.context.session_key.clone(),
+                        crate::i18n::active_text("study.right", &[&right]),
+                    );
+                }
+                ChatReply {
+                    next_turn: Some(question),
+                    ..ChatReply::default()
+                }
             }
             _ => text_reply(said),
         };
@@ -598,8 +660,10 @@ fn text_reply(text: String) -> ChatReply {
 }
 
 /// The turn that shows the model an image of this computer.
-fn attached(path: &Path) -> ChatReply {
+fn attached(call: &ChatCall, path: &Path) -> ChatReply {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // The turn runtime attaches only a picture that was registered here, for this chat.
+    hermes_gateway::media::register_photo(&call.context.platform, &call.context.chat_id, path);
     ChatReply {
         text: format!("Attached image: {name}"),
         next_turn: Some(crate::tui::images::image_note(path)),
@@ -612,9 +676,10 @@ fn long_output(home: &Path, name: &str, text: String) -> ChatReply {
     if text.chars().count() <= MESSAGE_LIMIT {
         return text_reply(text);
     }
-    let folder = home.join("outputs");
-    let path = folder.join(format!("{name}-{}.txt", Uuid::new_v4()));
-    match std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, &text)) {
+    let path = home
+        .join("outputs")
+        .join(format!("{name}-{}.txt", Uuid::new_v4()));
+    match hermes_gateway::session::write_private(&path, text.as_bytes()) {
         Ok(()) => ChatReply {
             text: "The output is in the file.".to_owned(),
             file: Some(ChatFile {
@@ -649,6 +714,9 @@ impl ChatCommands for ChatSlash {
         let words: Vec<&str> = args.split_whitespace().collect();
         match command {
             "/goal" => self.goal_command(call, args),
+            "/restart" => text_reply(
+                "Restart the gateway from a shell: hermes-rs gateway restart --detach".to_string(),
+            ),
             "/title" => {
                 let name = words.join(" ");
                 text_reply(self.with_session(call, |session| {
@@ -662,7 +730,7 @@ impl ChatCommands for ChatSlash {
                 Some(name) => self.load_command(call, name),
             },
             "/resume" => self.resume_command(call, &words),
-            "/export" => self.export_command(call),
+            "/export" => self.export_command(call, &words),
             "/rewind" => self.rewind_command(call, &words),
             "/queue" if words.is_empty() => text_reply("Usage: /queue <prompt>".to_owned()),
             "/queue" => ChatReply {
@@ -701,7 +769,7 @@ impl ChatCommands for ChatSlash {
             "/paste" => {
                 let home = crate::app::config_home(&self.config);
                 match crate::tui::clipboard::save_image(&home).await {
-                    Some(path) => attached(&path),
+                    Some(path) => attached(call, &path),
                     None => text_reply(
                         "The clipboard of the computer that runs the bot holds no image."
                             .to_owned(),
@@ -709,7 +777,7 @@ impl ChatCommands for ChatSlash {
                 }
             }
             "/image" => match crate::tui::images::image_path(args) {
-                Some(path) => attached(&path),
+                Some(path) => attached(call, &path),
                 None => text_reply(
                     "Usage: /image <path to an image file on the computer that runs the bot>"
                         .to_owned(),
@@ -750,9 +818,68 @@ impl ChatCommands for ChatSlash {
     /// The judge of the goal reads the answer of the turn; the chat hears the verdict and an
     /// active goal queues its next prompt. Like the CLI: a failed turn pauses the goal.
     async fn after_turn(&self, call: &ChatCall, end: TurnEnd) -> ChatReply {
+        // The "Right:" line of `/study quiz` comes after the answer of the agent, as in the
+        // terminal.
+        let right = self
+            .quiz_right
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&call.context.session_key));
+        let answered = matches!(end, TurnEnd::Answered(_));
+        let mut reply = self.judge_goal_turn(call, end).await;
+        if let Some(right) = right.filter(|_| answered) {
+            reply.text = if reply.text.is_empty() {
+                right
+            } else {
+                format!("{right}\n{}", reply.text)
+            };
+        }
+        reply
+    }
+
+    fn drop_turn_state(&self, session_key: &str) {
+        if let Ok(mut map) = self.quiz_right.lock() {
+            map.remove(session_key);
+        }
+    }
+}
+
+impl ChatSlash {
+    /// The judge of a standing goal at the end of a turn.
+    async fn judge_goal_turn(&self, call: &ChatCall, end: TurnEnd) -> ChatReply {
         let Some((mut goal, rev)) = self.goal_to_judge(call) else {
             return ChatReply::default();
         };
+        // Honor stopped the goal in this turn: it waits for /goal resume.
+        let honor_paused = self.config.honor.enabled
+            && hermes_agent::honor_runtime::goal_paused(
+                &crate::app::config_home(&self.config),
+                &call.context.session_key,
+            )
+            .unwrap_or(false);
+        if honor_paused {
+            goal.pause("Paused by honor");
+            let text = status_line(&goal);
+            if !self.keep_judged(call, goal, rev) {
+                return ChatReply::default();
+            }
+            return ChatReply {
+                text,
+                ..ChatReply::default()
+            };
+        }
+        // The window of the subscription stopped the chat: the goal waits for /goal resume.
+        if (self.urgent_stopped)(&call.context.session_key) {
+            goal.pause(&crate::i18n::active_text("urgent.goalPaused", &[]));
+            let text = status_line(&goal);
+            if !self.keep_judged(call, goal, rev) {
+                return ChatReply::default();
+            }
+            return ChatReply {
+                text,
+                ..ChatReply::default()
+            };
+        }
         match end {
             TurnEnd::Failed => goal.pause("Agent request failed"),
             TurnEnd::Answered(answer) => {
@@ -944,11 +1071,12 @@ mod tests {
 
     /// The config of a gateway whose home is `home`: the files of the commands never reach the
     /// home of the real user.
-    fn config(home: &std::path::Path) -> Arc<GatewayConfig> {
+    fn config_with(home: &std::path::Path, honor: bool) -> Arc<GatewayConfig> {
         let mut config = GatewayConfig {
             home_dir: Some(home.display().to_string()),
             ..GatewayConfig::default()
         };
+        config.honor.enabled = honor;
         config.platforms.insert(
             "telegram".to_string(),
             PlatformConfig {
@@ -968,6 +1096,7 @@ mod tests {
             text: text.into(),
             message_id: None,
             is_dm: true,
+            reply_to_message_id: None,
         }
     }
 
@@ -986,8 +1115,16 @@ mod tests {
 
     impl Rig {
         async fn new(verdicts: &[&str]) -> Self {
+            Self::with_honor(verdicts, false).await
+        }
+
+        async fn with_honor(verdicts: &[&str], honor: bool) -> Self {
+            Self::build(verdicts, honor, Arc::new(|_| false)).await
+        }
+
+        async fn build(verdicts: &[&str], honor: bool, urgent_stopped: UrgentStoppedHook) -> Self {
             let home = tempfile::tempdir().unwrap();
-            let config = config(home.path());
+            let config = config_with(home.path(), honor);
             let gateway = build_gateway(&config);
             let chat = Arc::new(Chat::default());
             let judge = Arc::new(ScriptedJudge {
@@ -1000,6 +1137,7 @@ mod tests {
                 &config,
                 Arc::new(|_| 0),
                 Arc::new(move |_, _| provider.clone()),
+                urgent_stopped,
             );
             let prompts = Arc::new(Mutex::new(Vec::new()));
             let release = Arc::new(Notify::new());
@@ -1077,6 +1215,31 @@ mod tests {
         }
     }
 
+    /// A `/study quiz` answer line dies with `/new`, `/reset` and an interrupted question.
+    #[test]
+    fn the_quiz_line_is_dropped_with_the_turn_state() {
+        let home = tempfile::tempdir().unwrap();
+        let slash = ChatSlash {
+            config: config_with(home.path(), false),
+            judge: Arc::new(chat_judge),
+            goals: Mutex::default(),
+            sessions: Mutex::default(),
+            quiz_right: Mutex::default(),
+            gateway: Weak::new(),
+            urgent_stopped: Arc::new(|_| false),
+        };
+        for key in ["a", "b"] {
+            slash
+                .quiz_right
+                .lock()
+                .unwrap()
+                .insert(key.into(), "Right: x".into());
+        }
+        slash.drop_turn_state("a");
+        let left: Vec<String> = slash.quiz_right.lock().unwrap().keys().cloned().collect();
+        assert_eq!(left, ["b"]);
+    }
+
     /// `/compress` of a chat keeps what the old messages said, in a summary.
     #[tokio::test]
     async fn compress_replaces_old_messages_with_a_summary() {
@@ -1117,6 +1280,23 @@ mod tests {
         assert!(said.contains("ollama:llama3"), "{said}");
         let said = rig.ask("/model").await;
         assert!(said.contains("ollama:llama3"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_told_that_it_cannot_set_a_config_key() {
+        let rig = Rig::new(&[]).await;
+        let said = rig.ask("/config set model x/y").await;
+        assert!(said.contains("cannot"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_of_a_long_output_is_for_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let reply = long_output(home.path(), "diff", "x".repeat(MESSAGE_LIMIT + 1));
+        let file = std::fs::metadata(reply.file.unwrap().path).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
     }
 
     #[tokio::test]
@@ -1286,6 +1466,69 @@ mod tests {
         // The goal is done: no third turn starts.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(rig.prompts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_goal_paused_by_honor_does_not_continue_in_a_chat() {
+        let rig = Rig::with_honor(&["CONTINUE\nstill working"], true).await;
+        // Honor paused the goal of the chat during the turn.
+        let state = hermes_agent::honor_runtime::StepState {
+            step: -25,
+            blocked: true,
+            paused: true,
+            fired: true,
+        };
+        let home = crate::app::config_home(&config_with(rig.home.path(), true));
+        hermes_agent::honor_runtime::save_state(&home, "telegram:42", &state).unwrap();
+        rig.say("/goal ship it").await;
+        rig.shows("Goal paused (0/20) ship it").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rig.prompts().len(), 1, "{:?}", rig.prompts());
+    }
+
+    #[tokio::test]
+    async fn a_goal_does_not_continue_after_the_stop_of_the_window() {
+        // The window is open when the goal is set (the first call) and holds the chat when the
+        // turn ends (every later call).
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rig = Rig::build(
+            &["CONTINUE\nstill working"],
+            false,
+            Arc::new(move |key| {
+                key == "telegram:42" && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+            }),
+        )
+        .await;
+        rig.say("/goal ship it").await;
+        // This text is the event of the end of the turn: the goal is judged and paused, and its
+        // reply queues no next turn.
+        rig.shows("Goal paused (0/20) ship it").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(rig.prompts().len(), 1, "{:?}", rig.prompts());
+    }
+
+    /// While the window holds the chat, a new goal and a resume pause at once and start no
+    /// turn; the other commands of the goal work as before.
+    #[tokio::test]
+    async fn a_goal_waits_while_the_window_holds_the_chat() {
+        let rig = Rig::build(&[], false, Arc::new(|key| key == "telegram:42")).await;
+        let set = rig.ask("/goal ship it").await;
+        assert!(set.contains("Goal paused (0/20) ship it"), "{set}");
+        assert!(
+            set.contains(&crate::i18n::active_text("urgent.goalPaused", &[])),
+            "{set}"
+        );
+        let resumed = rig.ask("/goal resume").await;
+        assert!(resumed.contains("Goal paused"), "{resumed}");
+        assert!(
+            rig.prompts().is_empty(),
+            "no turn starts: {:?}",
+            rig.prompts()
+        );
+        let shown = rig.ask("/goal status").await;
+        assert!(shown.contains("Goal paused (0/20) ship it"), "{shown}");
+        let cleared = rig.ask("/goal clear").await;
+        assert!(cleared.contains("Goal cleared"), "{cleared}");
     }
 
     #[tokio::test]
@@ -1521,16 +1764,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_from_a_chat_takes_no_path() {
-        let rig = Rig::new(&[]).await;
-        rig.talk("export me").await;
-        let target = rig.home.path().join("target.md");
-        rig.ask(&format!("/export {}", target.display())).await;
-        assert!(!target.exists(), "a chat chose the file that was written");
-        assert!(rig.home.path().join("exports").is_dir());
-    }
-
-    #[tokio::test]
     async fn a_chat_reads_only_its_own_saved_sessions() {
         let rig = Rig::new(&[]).await;
         rig.talk("my secret").await;
@@ -1551,5 +1784,27 @@ mod tests {
         assert!(rig.ask("/load").await.contains("mine"));
         assert!(rig.ask("/resume mine").await.contains("Loaded session"));
         assert!(rig.ask("/save mine").await.contains("Session saved"));
+    }
+
+    /// A person in a chat names the file, never the folder: the export stays in `exports`.
+    #[tokio::test]
+    async fn export_from_a_chat_writes_only_into_the_exports_folder() {
+        let rig = Rig::new(&[]).await;
+        rig.talk("export me").await;
+        let outside = rig.home.path().join("outside.md");
+
+        for path in [outside.display().to_string(), "../outside.md".to_string()] {
+            let said = rig.ask(&format!("/export {path}")).await;
+            assert!(said.contains("file name"), "{said}");
+        }
+        assert!(!outside.exists());
+        assert!(rig.chat.files.lock().unwrap().is_empty());
+
+        rig.ask("/export my chat.md").await;
+        let files = rig.chat.files.lock().unwrap().clone();
+        let kept = rig.home.path().join("exports/my chat.md");
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].1, kept.display().to_string());
+        assert!(kept.is_file());
     }
 }

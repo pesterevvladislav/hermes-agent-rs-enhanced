@@ -2,9 +2,12 @@
 //! under `$HERMES_HOME/subagents` (reference `lib/subagentGlyph.ts`,
 //! `lib/agentRows.ts`, `components/agentsPanel.tsx`).
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use hermes_agent::sub_agent_orchestrator::steps_path;
+use hermes_core::Message;
 
 /// Maximum rows of the expanded agents dock (reference `PANEL_MAX_ROWS`).
 pub const PANEL_MAX_ROWS: usize = 5;
@@ -94,6 +97,92 @@ pub struct SubagentRow {
     pub started_at: DateTime<Utc>,
     /// When the child settled; `None` while it runs.
     pub ended_at: Option<DateTime<Utc>>,
+    /// Why the child failed.
+    pub error: Option<String>,
+    /// The session that started the child; a child of a child names the child session here.
+    pub parent_session_id: Option<String>,
+}
+
+/// The work of one child, read from the file next to its record.
+#[derive(Debug, Default)]
+pub struct Steps {
+    id: String,
+    /// Bytes of the file that are in `messages`.
+    read: u64,
+    messages: Vec<Message>,
+}
+
+impl Steps {
+    /// Reads what the child `id` wrote since the last call. Returns true for new steps.
+    pub fn follow(&mut self, dir: &Path, id: &str) -> bool {
+        if self.id != id {
+            *self = Self {
+                id: id.to_owned(),
+                ..Self::default()
+            };
+        }
+        let mut new = Vec::new();
+        let read = std::fs::File::open(steps_path(dir, id)).and_then(|mut file| {
+            file.seek(SeekFrom::Start(self.read))?;
+            file.read_to_end(&mut new)
+        });
+        // The child can be in the middle of the last line.
+        let Some(end) = new.iter().rposition(|byte| *byte == b'\n') else {
+            return false;
+        };
+        if read.is_err() {
+            return false;
+        }
+        self.read += end as u64 + 1;
+        self.messages.extend(
+            new[..end]
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Message>(line).ok()),
+        );
+        true
+    }
+
+    /// The steps of the child `id`; empty before the first `follow` of it.
+    pub fn of(&self, id: &str) -> &[Message] {
+        if self.id == id {
+            &self.messages
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Position of the text in the window of a child.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Scroll {
+    /// First row on the screen, counted from the start of the text, so that a new step does
+    /// not move the text. `None` follows the newest row.
+    top: Option<usize>,
+    /// First row of the last page, and the rows of a page, as the last drawing measured them.
+    last: usize,
+    page: usize,
+}
+
+impl Scroll {
+    pub fn by(&mut self, rows: isize) {
+        let top = self
+            .top
+            .map_or(self.last, |top| top.min(self.last))
+            .saturating_add_signed(rows);
+        self.top = (top < self.last).then_some(top);
+    }
+
+    /// Rows of one page, as a distance for [`Scroll::by`].
+    pub fn page(self) -> isize {
+        self.page.max(1) as isize
+    }
+
+    /// Takes the sizes of a drawing and returns the first row to draw.
+    pub fn measure(&mut self, rows: usize, page: usize) -> usize {
+        self.last = rows.saturating_sub(page);
+        self.page = page;
+        self.top.map_or(self.last, |top| top.min(self.last))
+    }
 }
 
 impl SubagentRow {
@@ -247,25 +336,52 @@ pub fn read_lineage(dir: &Path) -> Vec<SubagentRow> {
     let mut rows: Vec<SubagentRow> = entries
         .flatten()
         .filter_map(|entry| {
-            let text = std::fs::read_to_string(entry.path()).ok()?;
+            let path = entry.path();
+            // The files with the steps are next to the records and can be large.
+            if path.extension().is_none_or(|extension| extension != "json") {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?;
             let file: LineageFile = serde_json::from_str(&text).ok()?;
             let started = parse_time(&file.started_at)?;
             let ended = file.ended_at.as_deref().and_then(parse_time);
             let meta = lineage_meta(&file);
             Some(SubagentRow {
                 id: file.sub_agent_id,
-                task: file.task,
+                task: file.title.unwrap_or(file.task),
                 meta,
                 depth: file.depth,
                 status: SubagentStatus::from_lineage(&file.status),
                 elapsed_secs: (ended.unwrap_or(now) - started).num_seconds().max(0) as u64,
                 started_at: started,
                 ended_at: ended,
+                error: file.error,
+                parent_session_id: file.parent_session_id,
             })
         })
         .collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     rows
+}
+
+/// The records of one chat: the children that the chat started, and the children of those.
+pub fn read_chat_lineage(dir: &Path, chat_id: &str) -> Vec<SubagentRow> {
+    let mut rows = read_lineage(dir);
+    rows.retain(|row| belongs_to_chat(row, chat_id));
+    rows
+}
+
+/// Whether a child belongs to the chat. A child session id is `<parent session id>::<child id>`,
+/// so the children of a child carry the id of the chat before `::`. A plain prefix of
+/// another chat id does not count, and a record without a parent belongs to no chat.
+pub fn belongs_to_chat(row: &SubagentRow, chat_id: &str) -> bool {
+    let Some(parent) = row.parent_session_id.as_deref() else {
+        return false;
+    };
+    !chat_id.is_empty()
+        && parent
+            .strip_prefix(chat_id)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
 fn parse_time(raw: &str) -> Option<DateTime<Utc>> {
@@ -279,6 +395,8 @@ fn parse_time(raw: &str) -> Option<DateTime<Utc>> {
 struct LineageFile {
     sub_agent_id: String,
     task: String,
+    #[serde(default)]
+    title: Option<String>,
     status: String,
     depth: u32,
     started_at: String,
@@ -289,6 +407,10 @@ struct LineageFile {
     provider: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    parent_session_id: Option<String>,
 }
 
 /// «provider:model · effort»; parts the record lacks are left out.
@@ -370,6 +492,8 @@ mod tests {
             elapsed_secs: 0,
             started_at: time(start),
             ended_at: end.map(time),
+            error: None,
+            parent_session_id: None,
         };
         let rows = vec![
             row("a", "2026-12-17T10:00:00Z", Some("2026-12-17T10:00:50Z")),
@@ -398,6 +522,8 @@ mod tests {
             elapsed_secs,
             started_at: time(),
             ended_at: None,
+            error: None,
+            parent_session_id: None,
         };
         let rows = vec![
             row("subagent-a", SubagentStatus::Running, 1, 30),
@@ -456,6 +582,7 @@ mod tests {
             serde_json::json!({
                 "sub_agent_id": "subagent-b",
                 "task": "write the test",
+                "title": "Parser test",
                 "depth": 2,
                 "status": "completed",
                 "started_at": "2026-12-17T10:00:00Z",
@@ -471,6 +598,8 @@ mod tests {
         assert_eq!(rows[0].status, SubagentStatus::Running);
         assert_eq!(rows[0].task, "fix the parser");
         assert_eq!(rows[1].status, SubagentStatus::Completed);
+        // A row shows the title of the call when it has one.
+        assert_eq!(rows[1].task, "Parser test");
         assert_eq!(rows[1].elapsed_secs, 90);
         assert!(read_lineage(&dir.path().join("missing")).is_empty());
     }

@@ -403,6 +403,7 @@ mod tests {
                         cache_control: None,
                         reasoning_signature: None,
                         sent_at: None,
+                        images: Vec::new(),
                         finish_reason: None,
                     },
                     finish_reason: Some("stop".into()),
@@ -444,6 +445,7 @@ mod tests {
             cache_control: None,
             reasoning_signature: None,
             sent_at: None,
+            images: Vec::new(),
             finish_reason: None,
         }
     }

@@ -36,6 +36,50 @@ pub enum AgentError {
 
     #[error("Interrupted{0}", message.as_ref().map(|m| format!(": {}", m)).unwrap_or_default())]
     Interrupted { message: Option<String> },
+
+    /// The safety system of the provider declined the request. A chat that still holds the
+    /// declined turn is declined again, so the same request is never repeated.
+    #[error(
+        "Model {model} declined the request{}",
+        refusal_details(category.as_deref(), explanation.as_deref(), request_id.as_deref())
+    )]
+    Refused {
+        model: String,
+        category: Option<String>,
+        explanation: Option<String>,
+        request_id: Option<String>,
+    },
+}
+
+impl AgentError {
+    /// True when another model may answer a request that this model declined.
+    ///
+    /// These two categories are about the request itself, not about the model.
+    pub fn may_ask_another_model(&self) -> bool {
+        match self {
+            Self::Refused { category, .. } => !matches!(
+                category.as_deref(),
+                Some("reasoning_extraction" | "general_harms")
+            ),
+            _ => true,
+        }
+    }
+}
+
+fn refusal_details(
+    category: Option<&str>,
+    explanation: Option<&str>,
+    request_id: Option<&str>,
+) -> String {
+    let category = category.unwrap_or("not given");
+    let mut text = format!(" (category: {category})");
+    if let Some(explanation) = explanation {
+        text.push_str(&format!(": {explanation}"));
+    }
+    if let Some(id) = request_id {
+        text.push_str(&format!(" [request {id}]"));
+    }
+    text
 }
 
 /// Error type for tool execution failures.

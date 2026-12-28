@@ -39,6 +39,8 @@ pub enum DmDecision {
 #[derive(Debug, Clone)]
 struct PlatformAccess {
     allowed_users: HashSet<String>,
+    /// The `allowed_users` of the config. A user approved at run time is not in it.
+    configured_users: HashSet<String>,
     admin_users: HashSet<String>,
     unauthorized_dm_behavior: UnauthorizedDmBehavior,
 }
@@ -111,6 +113,7 @@ impl DmManager {
                 name.clone(),
                 PlatformAccess {
                     allowed_users: cfg.allowed_users.iter().cloned().collect(),
+                    configured_users: cfg.allowed_users.iter().cloned().collect(),
                     admin_users: cfg.admin_users.iter().cloned().collect(),
                     unauthorized_dm_behavior: behavior,
                 },
@@ -136,6 +139,18 @@ impl DmManager {
                 .platforms
                 .get(platform)
                 .is_some_and(|access| access.admin_users.contains(user_id))
+    }
+
+    /// Whether the text of this sender counts as typed by the owner: with an admin configured
+    /// for the platform only an admin; without one a user of the `allowed_users` of the
+    /// config. A user approved at run time, a stranger and an open bot never do.
+    pub fn is_owner_on(&self, user_id: &str, platform: &str) -> bool {
+        if self.has_admins_on(platform) {
+            return self.is_admin_on(user_id, platform);
+        }
+        self.platforms
+            .get(platform)
+            .is_some_and(|access| access.configured_users.contains(user_id))
     }
 
     /// True when somebody is an admin for this platform.
@@ -304,6 +319,24 @@ mod tests {
             ("slack".to_string(), platform_block(false, &["300"], &[])),
         ]);
         DmManager::from_platforms(&platforms)
+    }
+
+    #[test]
+    fn only_admins_or_configured_users_without_admins_are_the_owner() {
+        // Admins set: only the admin; an allowed user is not.
+        let dm = two_platforms();
+        assert!(dm.is_owner_on("1", "telegram"));
+        assert!(!dm.is_owner_on("100", "telegram"));
+        assert!(!dm.is_owner_on("stranger", "telegram"));
+        // No admin: a user of the config, not one approved at run time and not a stranger.
+        let mut dm = two_platforms();
+        assert!(dm.is_owner_on("200", "discord"));
+        assert!(!dm.is_owner_on("stranger", "discord"));
+        dm.approve_on("201", "discord");
+        assert!(dm.is_allowed_on("201", "discord"));
+        assert!(!dm.is_owner_on("201", "discord"));
+        // A platform that is not configured gives nobody the mark.
+        assert!(!dm.is_owner_on("200", "matrix"));
     }
 
     #[tokio::test]

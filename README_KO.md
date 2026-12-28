@@ -6,7 +6,7 @@
 
 [Nous Research](https://nousresearch.com)의 [Hermes Agent](https://github.com/NousResearch/hermes-agent)를 Rust로 재작성한 프로덕션 버전.
 
-`110,000줄 이상의 Rust` · `1,428개 테스트` · `17개 크레이트` · `~16MB 바이너리`
+`110,000줄 이상의 Rust` · `3,600+개 테스트` · `19개 크레이트` · `~16MB 바이너리`
 
 **[English](./README.md)** · **[中文](./README_ZH.md)** · **[日本語](./README_JA.md)** · **[한국어](./README_KO.md)**
 
@@ -119,12 +119,18 @@ cargo install --git https://github.com/Lumio-Research/hermes-agent-rs hermes-cli
 docker run --rm -it -v ~/.hermes:/root/.hermes ghcr.io/lumio-research/hermes-agent-rs
 ```
 
+## 알려진 위험
+
+1. **래퍼 명령에 "Always Allow"를 누르면 허용 범위가 넓어집니다.** 규칙은 명령줄의 시작 부분입니다. `bash -c '…'`는 `bash`, `sudo -n …`은 `sudo`, `env A=1 …`은 `env`, `timeout 60 …`은 `timeout 60`으로 저장됩니다. 이후 해당 폴더에서는 같은 시작 부분을 가진 모든 명령이 확인 없이 실행되며, 하위 에이전트와 cron 작업도 마찬가지입니다. `approval.deny` 거부 규칙과 내장 금지 규칙은 계속 적용됩니다. 버튼을 누르기 전에 카드 내용을 확인하세요. `approval.allow_permanent: false`로 버튼을 없앨 수 있습니다.
+2. **`admin_users`가 없으면 봇 사용이 허용된 모든 사용자가 봇을 임의의 폴더로 옮길 수 있습니다.** `/cd PATH`는 모든 채팅에서 봇의 작업 폴더를 바꿉니다. `/export NAME`은 `<home>/exports`에만 파일을 씁니다. 두 명 이상이 봇을 사용한다면 `admin_users`를 설정하세요.
+3. **Python Hermes의 `MEDIA:/path` 줄은 해석하지 않습니다.** 해당 줄은 채팅에 텍스트로 남습니다. 에이전트는 `send_message`(`file` 또는 `files`)로 파일을 보냅니다.
+
 ## 기여하기
 
 기여를 환영합니다. 제출 전에 테스트를 실행해 주세요:
 
 ```bash
-cargo test --workspace        # 1,428개 테스트
+cargo test --workspace        # 테스트
 cargo clippy --workspace      # 린트
 cargo fmt --all --check       # 포맷
 ```
@@ -133,6 +139,6 @@ cargo fmt --all --check       # 포맷
 
 ## 라이선스
 
-MIT — [LICENSE](LICENSE) 참조.
+Unlicense — [LICENSE](LICENSE) 참조.
 
 [Nous Research](https://nousresearch.com)의 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 기반.

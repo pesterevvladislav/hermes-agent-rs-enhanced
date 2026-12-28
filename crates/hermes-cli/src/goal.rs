@@ -154,6 +154,15 @@ impl Goal {
         }
     }
 
+    /// Make the goal active again, for example after a restart of the process. The
+    /// counters stay; a finished goal stays finished.
+    pub(crate) fn wake(&mut self) {
+        if self.is_open() {
+            self.status = Status::Active;
+            self.notice = None;
+        }
+    }
+
     fn park(&mut self, reason: &str) {
         if self.is_active() {
             self.status = Status::Parked;
@@ -248,6 +257,15 @@ impl Goal {
         ]
     }
 
+    /// Count a turn that no judge sees, because the children it started are still at work.
+    /// The limit so also ends a goal that only delegates.
+    pub(crate) fn spend_turn(&mut self) {
+        self.turns = self.turns.saturating_add(1);
+        if self.turns >= self.limit {
+            self.park("Turn budget reached");
+        }
+    }
+
     /// `Some(reason)` when the judge said DONE but the goal implements a plan: the goal stays
     /// active until a fresh review approves it (`approve`, `refuse`, `wait_for_review`).
     pub(crate) fn record_verdict(&mut self, verdict: &str) -> Option<String> {
@@ -330,6 +348,8 @@ pub(crate) async fn judge(
     }
 }
 
+/// `command_starting` without the flag; only the tests of the goal use it.
+#[cfg(test)]
 pub(crate) fn command(goal: &mut Option<Goal>, input: &str, limit: u8) -> String {
     apply(goal, input, limit, &mut false)
 }
@@ -420,6 +440,28 @@ fn apply(goal: &mut Option<Goal>, input: &str, limit: u8, starts: &mut bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_woken_goal_keeps_its_counters() {
+        let mut goal = Goal::for_plan(std::path::Path::new("plans/a.md"), 5);
+        goal.turns = 2;
+        goal.review_rounds = 1;
+        goal.review_findings = vec!["a finding".into()];
+        goal.pause("the process restarts");
+        assert!(!goal.is_active());
+
+        goal.wake();
+        assert!(goal.is_active());
+        assert!(goal.notice.is_none());
+        assert_eq!((goal.turns, goal.limit, goal.review_rounds), (2, 5, 1));
+        assert_eq!(goal.review_findings, vec!["a finding".to_string()]);
+        assert_eq!(goal.criteria.len(), 1);
+
+        goal.approve("All marked");
+        goal.wake();
+        assert!(!goal.is_open(), "a finished goal stays finished");
+        assert_eq!(goal.notice.as_deref(), Some("All marked"));
+    }
 
     #[test]
     fn an_open_goal_holds_its_plan_until_it_is_done() {

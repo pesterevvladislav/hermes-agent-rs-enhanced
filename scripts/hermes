@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# 优先直接跑已编译的 CLI，避免每次 `cargo run` 与 rust-analyzer 抢 target 锁。
+# Use the newest executable so a release build also updates profile launchers.
 # 需要强制走 cargo 时：HERMES_USE_CARGO=1 scripts/hermes …
 set -eu
 SCRIPT="$(readlink -f -- "$0")"
@@ -21,6 +21,10 @@ if grep -qs "$BILI/bili/" "$HERMES_HOME/config.yaml" "$HERMES_HOME"/profiles/*/c
     echo "billion-context did not start on port 8787, see ~/.local/state/billion-context/bili.log" >&2
 fi
 BIN="$ROOT/target/debug/hermes"
+RELEASE="$ROOT/target/release/hermes"
+if [ -x "$RELEASE" ] && { [ ! -x "$BIN" ] || [ ! "$BIN" -nt "$RELEASE" ]; }; then
+  BIN="$RELEASE"
+fi
 if [ "${HERMES_USE_CARGO:-}" != 1 ] && [ -x "$BIN" ]; then
   exec "$BIN" "$@"
 fi

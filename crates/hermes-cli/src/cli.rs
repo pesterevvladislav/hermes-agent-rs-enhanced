@@ -58,6 +58,10 @@ pub enum CliCommand {
         /// Skip confirmation for dangerous tools.
         #[arg(long)]
         yolo: bool,
+        /// Run one turn of the chat of `--resume=ID` for the messages that wait in its
+        /// Telegram topic. The bot starts this for a chat whose terminal is closed.
+        #[arg(long, hide = true, conflicts_with = "query")]
+        from_topic: bool,
     },
 
     /// Start or manage unified runtime (API server + gateway + cron).
@@ -388,10 +392,16 @@ pub enum CliCommand {
     ///   hermes-rs send --to telegram:123456789 "hello"
     ///   hermes-rs send -q --to telegram:-1001234567890:42 "hello topic"
     ///   echo "report" | hermes-rs send --to telegram:123456789
+    ///   hermes-rs send --to telegram:123456789 --new-topic "Build" "started"
     Send {
         /// Target: `telegram:CHAT_ID[:THREAD_ID]` (THREAD_ID is a forum topic).
         #[arg(long)]
         to: String,
+
+        /// Create a topic with this name in the private chat of `--to`, send the text there
+        /// and print the address of the topic (also with `-q`).
+        #[arg(long, value_name = "NAME")]
+        new_topic: Option<String>,
 
         /// Print nothing on success (an error is still printed, exit code 1).
         #[arg(short = 'q', long)]
@@ -495,6 +505,7 @@ impl Cli {
                 query: Some(prompt.clone()),
                 preload_skill: None,
                 yolo: false,
+                from_topic: false,
             },
             _ => self.command.clone().unwrap_or(CliCommand::Hermes),
         }
@@ -776,6 +787,24 @@ mod tests {
     }
 
     #[test]
+    fn cli_parse_chat_of_a_closed_terminal_takes_no_text() {
+        let args = ["hermes", "--resume=abc", "chat", "--from-topic"];
+        let cli = Cli::try_parse_from(Cli::normalize_args(args.map(String::from))).unwrap();
+        assert_eq!(cli.resume.as_deref(), Some("abc"));
+        assert!(matches!(
+            cli.effective_command(),
+            CliCommand::Chat {
+                query: None,
+                from_topic: true,
+                ..
+            }
+        ));
+        // A text on the command line is refused: every process list would show it.
+        let args = ["hermes", "chat", "--from-topic", "-q", "text"];
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
     fn cli_parse_send_text_to_topic() {
         let cli = Cli::try_parse_from(vec![
             "hermes",
@@ -786,10 +815,39 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Some(CliCommand::Send { to, quiet, text }) => {
+            Some(CliCommand::Send {
+                to,
+                new_topic,
+                quiet,
+                text,
+            }) => {
                 assert_eq!(to, "telegram:1234567890:42");
+                assert!(new_topic.is_none());
                 assert!(!quiet);
                 assert_eq!(text.as_deref(), Some("hello topic"));
+            }
+            _ => panic!("Expected Send command"),
+        }
+    }
+
+    #[test]
+    fn cli_parse_send_new_topic_takes_a_name_with_spaces() {
+        let cli = Cli::try_parse_from(vec![
+            "hermes",
+            "send",
+            "--to",
+            "telegram:1234567890",
+            "--new-topic",
+            "Build 7",
+            "started",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(CliCommand::Send {
+                new_topic, text, ..
+            }) => {
+                assert_eq!(new_topic.as_deref(), Some("Build 7"));
+                assert_eq!(text.as_deref(), Some("started"));
             }
             _ => panic!("Expected Send command"),
         }

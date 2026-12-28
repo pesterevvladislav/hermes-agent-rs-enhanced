@@ -642,6 +642,20 @@ fn mention_pattern(name: &str) -> regex::Regex {
         .expect("an escaped name is a valid pattern")
 }
 
+/// Up to this size a text document comes whole in the message (`MAX_TEXT_INJECT_BYTES` of the
+/// Python gateway).
+const MAX_INLINE_TEXT_BYTES: u64 = 100 * 1024;
+
+/// The text of a small text document. A PDF can be valid UTF-8 and is no text.
+// The content decides, not a list of extensions.
+async fn inline_text(path: &std::path::Path) -> Option<String> {
+    if tokio::fs::metadata(path).await.ok()?.len() > MAX_INLINE_TEXT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(tokio::fs::read(path).await.ok()?).ok()?;
+    (!text.contains('\0') && !text.starts_with("%PDF")).then_some(text)
+}
+
 /// Where the files of the chats are saved.
 fn file_cache_dir() -> std::path::PathBuf {
     hermes_config::hermes_home().join("cache").join("telegram")
@@ -680,6 +694,7 @@ fn gateway_message(msg: &IncomingMessage, text: String) -> crate::gateway::Incom
         text,
         message_id: Some(msg.message_id.to_string()),
         is_dm: !msg.is_group,
+        reply_to_message_id: msg.reply_to_message_id.map(|id| id.to_string()),
     }
 }
 
@@ -943,6 +958,10 @@ impl Drop for OpenCard<'_> {
 }
 
 /// Telegram Bot API platform adapter.
+/// Set for the bot that a restart starts: it answers the messages that came during the
+/// restart. A bot without it drops what waited before its start.
+pub const KEEP_WAITING_ENV: &str = "HERMES_RS_KEEP_WAITING";
+
 pub struct TelegramAdapter {
     base: BasePlatformAdapter,
     config: TelegramConfig,
@@ -951,6 +970,8 @@ pub struct TelegramAdapter {
     api_base: String,
     /// Current offset for long polling (tracks last processed update).
     poll_offset: AtomicI64,
+    /// The first poll drops the messages that came while no bot ran.
+    skip_waiting: AtomicBool,
     /// Notify handle to signal the polling loop to stop.
     stop_signal: Arc<Notify>,
     /// Current backoff delay in milliseconds for reconnection logic.
@@ -985,7 +1006,43 @@ pub struct TelegramAdapter {
     send_turns: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// The address of the Bot API methods from `platforms.telegram.base_url`, for a Bot API server
+/// of the operator. `None`: the public server.
+pub fn telegram_api_base(
+    platform_cfg: &hermes_config::PlatformConfig,
+    token: &str,
+) -> Result<Option<String>, String> {
+    let Some(base) = hermes_config::extra_string(platform_cfg, "base_url") else {
+        return Ok(None);
+    };
+    // Only HTTP: the token is a part of the address.
+    let url = reqwest::Url::parse(&base)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .ok_or("platforms.telegram.base_url must be an http or https address")?;
+    // A bare server address gets the `/bot` path of the Bot API; a path is used as written.
+    let base = match url.path() {
+        "" | "/" => format!("{}/bot", base.trim_end_matches('/')),
+        _ => base,
+    };
+    Ok(Some(format!("{base}{token}")))
+}
+
 impl TelegramAdapter {
+    /// A Telegram adapter that talks to the Bot API server of the `telegram` platform block.
+    pub fn for_platform(
+        config: TelegramConfig,
+        platform_cfg: &hermes_config::PlatformConfig,
+    ) -> Result<Self, GatewayError> {
+        let base =
+            telegram_api_base(platform_cfg, &config.token).map_err(GatewayError::Platform)?;
+        let adapter = Self::new(config)?;
+        Ok(match base {
+            Some(base) => adapter.with_api_base(base),
+            None => adapter,
+        })
+    }
+
     /// Create a new Telegram adapter with the given configuration.
     pub fn new(config: TelegramConfig) -> Result<Self, GatewayError> {
         let base = BasePlatformAdapter::new(&config.token).with_proxy(config.proxy.clone());
@@ -1001,6 +1058,7 @@ impl TelegramAdapter {
             client,
             api_base,
             poll_offset: AtomicI64::new(0),
+            skip_waiting: AtomicBool::new(false),
             stop_signal: Arc::new(Notify::new()),
             pending_choices: Default::default(),
             choice_users: None,
@@ -1023,9 +1081,22 @@ impl TelegramAdapter {
         &self.config
     }
 
+    /// The address of the Bot API methods. It holds the token: never log it.
+    #[cfg(test)]
+    pub(crate) fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
     /// Point the adapter at another Bot API root (tests use a local fake server).
     pub fn with_api_base(mut self, base: impl Into<String>) -> Self {
         self.api_base = base.into();
+        self
+    }
+
+    /// A bot that starts drops the messages that came while no bot ran: nobody waits for an
+    /// answer to them. A restart keeps them, see [`KEEP_WAITING_ENV`].
+    pub fn skip_waiting(self, on: bool) -> Self {
+        self.skip_waiting.store(on, Ordering::SeqCst);
         self
     }
 
@@ -1188,7 +1259,11 @@ impl TelegramAdapter {
             let typed = msg.text.clone().or_else(|| msg.caption.clone());
             while let Some(wait) = join_wait(&msg) {
                 match tokio::time::timeout(wait, inbox.recv()).await {
-                    Ok(Some(next)) if continues(&msg, &next) => {
+                    Ok(Some(mut next)) if continues(&msg, &next) => {
+                        // Each part of an album carries the reply: the first quoted it.
+                        if next.media_group_id.is_some() {
+                            next.reply_to_message = None;
+                        }
                         if let Some(part) = self.compose(&next).await {
                             incoming.text.push('\n');
                             incoming.text.push_str(&part.text);
@@ -1227,6 +1302,7 @@ impl TelegramAdapter {
             return;
         }
         if let Some((_, place)) = opened.iter().find(|(id, _)| *id == message_id) {
+            crate::media::share_photos(&incoming.platform, &incoming.chat_id, place);
             incoming.chat_id = place.clone();
             return;
         }
@@ -1255,6 +1331,7 @@ impl TelegramAdapter {
                 if opened.len() > RECENT_MESSAGES {
                     opened.pop_front();
                 }
+                crate::media::share_photos(&incoming.platform, &incoming.chat_id, &place);
                 incoming.chat_id = place;
             }
             Ok(None) => {}
@@ -1369,6 +1446,11 @@ impl TelegramAdapter {
             .and_then(|extension| extension.to_str())
             .unwrap_or_default()
             .to_lowercase();
+        let command = msg.caption.as_deref().and_then(split_command).is_some();
+        let text = match msg.document.is_some() && !command {
+            true => inline_text(&path).await,
+            false => None,
+        };
         let path = path.display();
         if msg.voice.is_some() {
             let answer = hermes_tools::TranscriptionHandler
@@ -1395,11 +1477,25 @@ impl TelegramAdapter {
             });
         }
         Some(match extension.as_str() {
-            "jpg" | "jpeg" | "png" | "gif" | "webp" => format!(
-                "[{lead} {label}. It is saved at: {path}. Examine it with the vision_analyze tool \
-                 using image_url: {path}]"
-            ),
-            _ => format!("[{lead} {label}. It is saved at: {path}]"),
+            "jpg" | "jpeg" | "png" | "gif" | "webp" => {
+                // The turn runtime attaches only pictures that were saved here.
+                crate::media::register_photo(
+                    &incoming.platform,
+                    &incoming.chat_id,
+                    std::path::Path::new(&path.to_string()),
+                );
+                format!(
+                    "[{lead} {label}. It is saved at: {path}. Examine it with the vision_analyze tool \
+                     using image_url: {path}]"
+                )
+            }
+            _ => match text {
+                Some(text) => format!(
+                    "[{lead} {label}. It is saved at: {path}]\n[Content of {}]:\n{text}",
+                    safe_file_name(file.name.unwrap_or("document"))
+                ),
+                None => format!("[{lead} {label}. It is saved at: {path}]"),
+            },
         })
     }
 
@@ -1899,15 +1995,16 @@ impl TelegramAdapter {
         })
     }
 
-    /// Two to ten pictures as one album (`sendMediaGroup`). `Ok(false)` when Telegram did
-    /// not take it, so that the caller sends them one by one. An error means the request may
-    /// have arrived: it is never sent again (Python `telegram_album.py`).
+    /// Two to ten pictures as one album (`sendMediaGroup`): the ids of its messages.
+    /// `Ok(None)` when Telegram did not take it, so that the caller sends them one by one. An
+    /// error means the request may have arrived: it is never sent again (Python
+    /// `telegram_album.py`).
     async fn send_album(
         &self,
         chat_id: &str,
         file_paths: &[&String],
         caption: Option<&str>,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<Option<Vec<i64>>, GatewayError> {
         let url = format!("{}/sendMediaGroup", self.api_base);
         let (chat_id, thread_id) = send_target(chat_id);
         let mut media = Vec::new();
@@ -1950,11 +2047,11 @@ impl TelegramAdapter {
             // The connection failed or the flood limit held: the album is not in the chat.
             Err(GatewayError::ConnectionFailed(e)) => {
                 warn!("Telegram album not sent, sending photo by photo: {e}");
-                return Ok(false);
+                return Ok(None);
             }
             Err(e) if e.to_string().contains("retry_after=") => {
                 warn!("Telegram album not sent, sending photo by photo: {e}");
-                return Ok(false);
+                return Ok(None);
             }
             Err(e) => return Err(e),
         };
@@ -1964,11 +2061,16 @@ impl TelegramAdapter {
                 e.without_url()
             ))
         })?;
-        if result.result.is_none() {
+        let Some(messages) = result.result else {
             let why = result.description.unwrap_or_default();
             warn!("Telegram refused the album, sending photo by photo: {why}");
-        }
-        Ok(result.result.is_some())
+            return Ok(None);
+        };
+        let ids = messages.as_array().into_iter().flatten();
+        Ok(Some(
+            ids.filter_map(|message| message["message_id"].as_i64())
+                .collect(),
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -1979,10 +2081,13 @@ impl TelegramAdapter {
     pub async fn get_updates(&self) -> Result<Vec<Update>, GatewayError> {
         let offset = self.poll_offset.load(Ordering::SeqCst);
         let url = format!("{}/getUpdates", self.api_base);
+        // Offset -1 gives only the newest waiting update; the next request confirms it and
+        // all before it.
+        let skip = self.skip_waiting.load(Ordering::SeqCst);
 
         let body = serde_json::json!({
-            "offset": offset,
-            "timeout": self.config.poll_timeout,
+            "offset": if skip { -1 } else { offset },
+            "timeout": if skip { 0 } else { self.config.poll_timeout },
             "allowed_updates": ["message", "edited_message", "callback_query"],
         });
 
@@ -1991,6 +2096,14 @@ impl TelegramAdapter {
         if let Some(updates) = resp.result {
             if let Some(last) = updates.last() {
                 self.poll_offset.store(last.update_id + 1, Ordering::SeqCst);
+            }
+            if skip {
+                self.skip_waiting.store(false, Ordering::SeqCst);
+                info!(
+                    dropped = !updates.is_empty(),
+                    "the bot started: Telegram messages that came before the start get no answer"
+                );
+                return Ok(Vec::new());
             }
             Ok(updates)
         } else {
@@ -2660,6 +2773,15 @@ impl PlatformAdapter for TelegramAdapter {
         Ok(ids.first().map(|id| id.to_string()))
     }
 
+    async fn send_message_parts(
+        &self,
+        chat_id: &str,
+        text: &str,
+    ) -> Result<Vec<String>, GatewayError> {
+        let ids = self.send_text(chat_id, text, None, None).await?;
+        Ok(ids.iter().map(i64::to_string).collect())
+    }
+
     async fn send_with_options(
         &self,
         chat_id: &str,
@@ -2782,30 +2904,41 @@ impl PlatformAdapter for TelegramAdapter {
         chat_id: &str,
         file_paths: &[String],
         caption: Option<&str>,
-    ) -> Result<(), GatewayError> {
-        let (photos, others): (Vec<&String>, Vec<&String>) = file_paths.iter().partition(|path| {
+    ) -> Result<Vec<String>, GatewayError> {
+        let method_of = |path: &str| {
             let ext = std::path::Path::new(path)
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_lowercase();
-            Self::media_method_for_extension(&ext).0 == "sendPhoto"
-        });
+            Self::media_method_for_extension(&ext)
+        };
+        let (photos, others): (Vec<&String>, Vec<&String>) = file_paths
+            .iter()
+            .partition(|path| method_of(path).0 == "sendPhoto");
+        let mut ids = Vec::new();
         let mut caption = caption;
         for group in photos.chunks(10) {
             let caption = caption.take();
-            if group.len() > 1 && self.send_album(chat_id, group, caption).await? {
-                continue;
+            if group.len() > 1 {
+                if let Some(album) = self.send_album(chat_id, group, caption).await? {
+                    ids.extend(album);
+                    continue;
+                }
             }
             let mut caption = caption;
             for path in group {
-                self.send_file(chat_id, path, caption.take()).await?;
+                let (method, field) = method_of(path);
+                let sent = self.send_multipart(chat_id, path, caption.take(), method, field);
+                ids.push(sent.await?);
             }
         }
         for path in others {
-            self.send_file(chat_id, path, caption.take()).await?;
+            let (method, field) = method_of(path);
+            let sent = self.send_multipart(chat_id, path, caption.take(), method, field);
+            ids.push(sent.await?);
         }
-        Ok(())
+        Ok(ids.iter().map(i64::to_string).collect())
     }
 
     fn is_running(&self) -> bool {
@@ -3181,6 +3314,17 @@ mod tests {
 
         let incoming = TelegramAdapter::parse_update(&update).unwrap();
         assert_eq!(incoming.reply_to_message_id, Some(10));
+        // The gateway gets the id of the answered message, and none for a plain message.
+        let routed = gateway_message(&incoming, "replying".into());
+        assert_eq!(routed.reply_to_message_id.as_deref(), Some("10"));
+        let plain = IncomingMessage {
+            reply_to_message_id: None,
+            ..incoming.clone()
+        };
+        assert_eq!(
+            gateway_message(&plain, String::new()).reply_to_message_id,
+            None
+        );
         assert_eq!(incoming.message_thread_id, Some(999));
         // The thread of a reply in a group without topics is no topic.
         assert_eq!(incoming.topic_id, None);
@@ -4171,6 +4315,65 @@ mod tests {
             }
         });
         root
+    }
+
+    /// A started bot confirms the newest waiting update without a turn for it, then reads on
+    /// from the next one. A request that failed is made again.
+    #[tokio::test]
+    async fn a_bot_that_skips_the_waiting_messages_gives_none_of_them() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}/bot{FAKE_TOKEN}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let waiting = r#"{"ok":true,"result":[{"update_id":41,"message":{"message_id":5,"date":0,"chat":{"id":7,"type":"private"},"text":"old"}}]}"#;
+            let replies = [
+                ("500 Internal Server Error", r#"{"ok":false}"#),
+                ("200 OK", waiting),
+                ("200 OK", r#"{"ok":true,"result":[]}"#),
+            ];
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                let mut buf = vec![0u8; 16384];
+                while !data.ends_with(b"}") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "the request ended without a body");
+                    data.extend_from_slice(&buf[..n]);
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                requests.push(String::from_utf8(data).unwrap());
+            }
+            requests
+        });
+        let adapter = TelegramAdapter::new(TelegramConfig {
+            token: FAKE_TOKEN.into(),
+            webhook_url: None,
+            polling: true,
+            proxy: Default::default(),
+            parse_markdown: false,
+            parse_html: false,
+            poll_timeout: 1,
+            bot_username: None,
+        })
+        .unwrap()
+        .with_api_base(root)
+        .skip_waiting(true);
+
+        assert!(adapter.get_updates().await.is_err());
+        assert!(adapter.get_updates().await.unwrap().is_empty());
+        assert!(adapter.get_updates().await.unwrap().is_empty());
+
+        let requests = server.await.unwrap();
+        assert!(requests[0].contains("\"offset\":-1"), "{}", requests[0]);
+        assert!(requests[1].contains("\"offset\":-1"), "{}", requests[1]);
+        assert!(requests[1].contains("\"timeout\":0"), "{}", requests[1]);
+        assert!(requests[2].contains("\"offset\":42"), "{}", requests[2]);
     }
 
     /// Guard: the reference lost the messages sent while the bot was off. A new

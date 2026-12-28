@@ -95,10 +95,16 @@ pub fn hide_process_memory() {
 
 /// Remove the inherited secrets from the environment of `cmd`. A variable that
 /// the caller set on `cmd` itself stays. Every command of an agent passes here, so it also gets
-/// the Telegram topic of its session.
+/// the Telegram topic and the chat of its session.
 pub fn scrub_secret_env(cmd: &mut Command) {
-    if let Some(topic) = crate::session_topic::current_session_topic() {
-        cmd.env(crate::session_topic::SESSION_TOPIC_ENV, topic);
+    use crate::session_topic::{
+        current_session_topic, SessionChat, SESSION_CHAT_ENV, SESSION_TOPIC_ENV,
+    };
+    if let Some(topic) = current_session_topic() {
+        cmd.env(SESSION_TOPIC_ENV, topic);
+    }
+    if let Some(chat) = SessionChat::current().and_then(|c| serde_json::to_string(&c).ok()) {
+        cmd.env(SESSION_CHAT_ENV, chat);
     }
     let explicit: Vec<_> = cmd
         .as_std()

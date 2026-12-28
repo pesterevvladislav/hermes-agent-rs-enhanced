@@ -29,6 +29,7 @@ use super::cursor_backend::TuiTerminal;
 use super::subagents::{self, SubagentStatus};
 use super::{LiveSegment, TuiState};
 
+mod honor;
 mod status;
 mod transcript;
 use crate::goal::GoalRow;
@@ -241,10 +242,14 @@ fn unknown_screen(area: Rect) -> Buffer {
     Buffer::filled(area, ratatui::buffer::Cell::new("\u{E000}"))
 }
 
-/// Draw `rows` one per buffer row: text keeps a one-cell margin on both sides, a bar runs from
-/// the first to the last cell.
+/// Draw `rows` over the whole buffer.
 fn paint_rows(rows: &[Line<'static>], buffer: &mut Buffer) {
-    let area = buffer.area;
+    paint_rows_in(rows, buffer.area, buffer);
+}
+
+/// Draw `rows` one per row of `area`: text keeps a one-cell margin on both sides, a bar runs
+/// from the first to the last cell.
+fn paint_rows_in(rows: &[Line<'static>], area: Rect, buffer: &mut Buffer) {
     for (offset, line) in rows.iter().enumerate().take(usize::from(area.height)) {
         let y = area.y + offset as u16;
         if transcript::is_bar(line) {
@@ -331,6 +336,19 @@ pub(super) struct View {
     translator: Translator,
     /// Image previews for markdown image lines.
     previews: super::images::Previewer,
+    /// Rows of the open window of a sub-agent. All steps are too many to draw in each frame.
+    agent_rows: Option<(AgentRows, Vec<Line<'static>>)>,
+}
+
+/// What the rows of the window of a sub-agent depend on.
+#[derive(PartialEq)]
+struct AgentRows {
+    id: String,
+    steps: usize,
+    running: bool,
+    width: usize,
+    show_reasoning: bool,
+    hide_tools: bool,
 }
 
 /// One collapsible section of the introduction panel.
@@ -408,6 +426,7 @@ impl View {
             intro_width: 0,
             translator: Translator::new("en"),
             previews: super::images::Previewer::new(super::images::terminal_graphics()),
+            agent_rows: None,
         }
     }
 
@@ -706,6 +725,7 @@ impl View {
             tool_icons: self.tool_icons,
             show_reasoning: state.show_reasoning,
             hide_tools: state.hide_tools,
+            running: false,
             outcomes: &state.tool_outcomes,
         };
         let rows: Vec<_> = batch
@@ -851,9 +871,133 @@ impl View {
             let now = std::time::Instant::now();
             frame.render_widget(self.status_row(state, model, full, now), wide(y));
         }
-        if state.agents_overlay {
-            self.render_agents_overlay(frame, area, state);
+        if let Some(row) = state.agents_detail_row() {
+            self.render_agent(frame, area, state, &row);
+        } else {
+            self.agent_rows = None;
+            if state.agents_overlay {
+                self.render_agents_overlay(frame, area, state);
+            }
         }
+    }
+
+    /// The window of one sub-agent: its task, what it did so far and why it failed. It takes
+    /// the whole screen but a small margin, and wraps every line.
+    fn render_agent(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        state: &mut TuiState,
+        row: &subagents::SubagentRow,
+    ) {
+        let popup = if area.width >= 60 && area.height >= 16 {
+            area.inner(ratatui::layout::Margin::new(2, 1))
+        } else {
+            area
+        };
+        frame.render_widget(Clear, popup);
+        let block = ratatui::widgets::Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.palette.border));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        // `paint_rows_in` keeps one cell free on both sides.
+        let width = usize::from(inner.width.saturating_sub(2).max(1));
+        let secondary = Style::default().fg(self.palette.colors.secondary);
+        let foreground = Style::default().fg(self.palette.colors.foreground);
+        let wrapped = |text: &str, style: Style| -> Vec<Line<'static>> {
+            wrap(Line::from(Span::styled(clean(text), style)), width, 0)
+        };
+        let mut head = wrapped(&row.id, foreground);
+        head.extend(wrapped(
+            &format!(
+                "{} · depth {} · {}",
+                row.status.label(),
+                row.depth,
+                format_elapsed(std::time::Duration::from_secs(row.elapsed_secs))
+            ),
+            Style::default().fg(subagent_tone(row.status, &self.palette)),
+        ));
+        if !row.meta.is_empty() {
+            head.extend(wrapped(&row.meta, secondary));
+        }
+        head.push(Line::default());
+        let mut foot = Vec::new();
+        if let Some(id) = &state.agents_steering {
+            foot.extend(wrapped(
+                &format!("steer {id}: {}▏", state.agents_steer_text),
+                foreground,
+            ));
+            foot.extend(wrapped("Enter send · Esc cancel", secondary));
+        } else {
+            foot.extend(wrapped(
+                &self.translator.text("hubs.agents.hint.detail", &[]),
+                secondary,
+            ));
+        }
+
+        let steps = state.agents_steps.of(&row.id);
+        let key = AgentRows {
+            id: row.id.clone(),
+            steps: steps.len(),
+            running: row.status.live(),
+            width,
+            show_reasoning: state.show_reasoning,
+            hide_tools: state.hide_tools,
+        };
+        if self.agent_rows.as_ref().is_none_or(|(old, _)| *old != key) {
+            let mut rows: Vec<_> = row
+                .task
+                .lines()
+                .flat_map(|line| wrapped(line, secondary))
+                .collect();
+            rows.push(Line::default());
+            if steps.is_empty() {
+                rows.extend(wrapped(
+                    &self.translator.text("hubs.agents.noSteps", &[]),
+                    secondary,
+                ));
+            }
+            let env = transcript::Env {
+                p: &self.palette,
+                width,
+                previews: &self.previews,
+                links: &self.links,
+                tool_icons: self.tool_icons,
+                show_reasoning: key.show_reasoning,
+                hide_tools: key.hide_tools,
+                running: key.running,
+                outcomes: &Default::default(),
+            };
+            rows.extend(
+                transcript::Batch::new(steps)
+                    .all_lines(&env)
+                    .into_iter()
+                    .flat_map(|line| wrap(line, width, 0)),
+            );
+            let red = Style::default().fg(self.palette.colors.error);
+            for line in row.error.iter().flat_map(|error| error.lines()) {
+                rows.extend(wrapped(line, red));
+            }
+            self.agent_rows = Some((key, rows));
+        }
+        let rows = self.agent_rows.as_ref().map_or(&[][..], |(_, rows)| rows);
+
+        // The text gets the rows that the head and the keys leave; the keys come first.
+        let height = usize::from(inner.height);
+        let foot_height = foot.len().min(height);
+        let head_height = head.len().min((height - foot_height) / 2);
+        let page = height - foot_height - head_height;
+        let top = state.agents_scroll.measure(rows.len(), page);
+        let part = |y: usize, height: usize| {
+            Rect::new(inner.x, inner.y + y as u16, inner.width, height as u16)
+        };
+        let buffer = frame.buffer_mut();
+        paint_rows_in(&head, part(0, head_height), buffer);
+        paint_rows_in(&rows[top..], part(head_height, page), buffer);
+        paint_rows_in(&foot, part(height - foot_height, foot_height), buffer);
     }
 
     /// Ctrl+T overlay: the spawn tree as a centered popup.
@@ -881,36 +1025,7 @@ impl View {
         let text_width = usize::from(inner.width.saturating_sub(1));
         let rows = state.agents_rows();
         let mut lines: Vec<Line<'static>> = Vec::new();
-        let selected = rows.get(state.agents_selected);
-        if state.agents_detail {
-            if let Some(row) = selected {
-                lines.push(Line::styled(
-                    format!(" {}", truncate_width(&row.id, text_width)),
-                    Style::default().fg(p.colors.foreground),
-                ));
-                lines.push(Line::styled(
-                    format!(
-                        " {} · depth {} · {}",
-                        row.status.label(),
-                        row.depth,
-                        format_elapsed(std::time::Duration::from_secs(row.elapsed_secs))
-                    ),
-                    Style::default().fg(subagent_tone(row.status, p)),
-                ));
-                if !row.meta.is_empty() {
-                    lines.push(Line::styled(
-                        format!(" {}", truncate_width(&row.meta, text_width)),
-                        Style::default().fg(p.colors.secondary),
-                    ));
-                }
-                for chunk in row.task.lines() {
-                    lines.push(Line::styled(
-                        format!(" {}", truncate_width(chunk, text_width)),
-                        Style::default().fg(p.colors.secondary),
-                    ));
-                }
-            }
-        } else if rows.is_empty() {
+        if rows.is_empty() {
             lines.push(Line::styled(
                 if state.subagents.is_empty() {
                     " no sub-agents yet"
@@ -969,8 +1084,6 @@ impl View {
         }
         let footer = if state.agents_steering.is_some() {
             " Enter send · Esc cancel".to_owned()
-        } else if state.agents_detail {
-            " h back · q close".to_owned()
         } else {
             let history = state
                 .agents_history_index
@@ -1023,6 +1136,7 @@ impl View {
                 tool_icons: self.tool_icons,
                 show_reasoning: state.show_reasoning,
                 hide_tools: state.hide_tools,
+                running: false,
                 outcomes: &state.tool_outcomes,
             };
             for (index, message) in new.iter().enumerate() {
@@ -1104,7 +1218,9 @@ impl View {
                 );
             }
         }
-        let live = self.live_lines(state, width);
+        // After a resize the old scrollback offset no longer counts the same rows.
+        let visible_end = height + if resized { 0 } else { self.live_skip };
+        let live = self.live_lines(state, width, visible_end);
         if resized {
             self.live_skip = printed_rows(&live, &self.live_printed);
         }
@@ -1354,18 +1470,14 @@ impl View {
         lines
     }
 
-    fn live_lines(&self, state: &TuiState, width: usize) -> Live {
+    fn live_lines(&self, state: &TuiState, width: usize, visible_end: usize) -> Live {
         let p = &self.palette;
         let mut live = Live::default();
         let mut open = false;
         let mut block = None;
         let mut lines = Vec::new();
         if let Some(user) = &state.pending_input {
-            lines.extend(gutter(
-                "❯ ",
-                body_lines(user, p.styles.user_input),
-                p.styles.user_input,
-            ));
+            lines.extend(user_lines(user, p));
         }
         live.push(&mut lines, width);
         live.stable = live.rows.len();
@@ -1445,22 +1557,28 @@ impl View {
                     if index == last_index {
                         live.answer = block;
                         // Only the inline window moves rows out while they stream.
-                        stable = if self.inline {
-                            let done = finished_prefix(text);
-                            markdown(done, p, width, &self.previews, &Links::default())
-                                .into_iter()
-                                .flat_map(|line| wrap(line, width, 0))
-                                .flat_map(|line| wrap(line, width, 2))
-                                .count()
-                        } else {
-                            0
-                        };
+                        stable = 0;
                     }
                 }
             }
             let before = live.rows.len();
             live.push(&mut lines, width);
             if !open {
+                if self.inline && index == last_index && live.len() > visible_end {
+                    if let LiveSegment::Text(text) = segment {
+                        stable = markdown(
+                            finished_prefix(text),
+                            p,
+                            width,
+                            &self.previews,
+                            &Links::default(),
+                        )
+                        .into_iter()
+                        .flat_map(|line| wrap(line, width, 0))
+                        .flat_map(|line| wrap(line, width, 2))
+                        .count();
+                    }
+                }
                 live.stable = before + stable.min(live.rows.len() - before);
                 open = stable < live.rows.len() - before;
             }
@@ -2099,6 +2217,29 @@ fn bounded_live_tail(text: &str, max_chars: usize, max_lines: usize) -> String {
     format!("{label}\n{tail}")
 }
 
+/// The text of a user message. A report about finished sub-agents is written for the model:
+/// the chat shows one row for each of them.
+fn user_lines(content: &str, p: &Palette) -> Vec<Line<'static>> {
+    let finished = crate::gateway_runtime::finished_tasks(content);
+    if finished.is_empty() {
+        return gutter(
+            "❯ ",
+            body_lines(content, p.styles.user_input),
+            p.styles.user_input,
+        );
+    }
+    let label = crate::i18n::active_text("libText.messages.backgroundAgentWorkFinished", &[]);
+    finished
+        .into_iter()
+        .map(|task| {
+            Line::styled(
+                format!("▸ {label}: {}", clean(task)),
+                p.styles.system_message,
+            )
+        })
+        .collect()
+}
+
 /// The rows of a user or system message. The rows of the answer and its tool calls come from
 /// `transcript`, which knows the messages around them.
 fn plain_lines(message: &Message, p: &Palette) -> Vec<Line<'static>> {
@@ -2106,11 +2247,7 @@ fn plain_lines(message: &Message, p: &Palette) -> Vec<Line<'static>> {
     match message.role {
         MessageRole::User => {
             let mut lines = vec![Line::default()];
-            lines.extend(gutter(
-                "❯ ",
-                body_lines(content, p.styles.user_input),
-                p.styles.user_input,
-            ));
+            lines.extend(user_lines(content, p));
             lines.push(Line::default());
             lines
         }
@@ -2616,6 +2753,59 @@ mod tests {
     }
 
     #[test]
+    fn inline_skips_prefix_layout_until_scroll() {
+        let mut view = View::new(&Theme::default_theme());
+        view.set_inline();
+        let mut state = TuiState::default();
+        state.push_text("первая\nвторая\nтретья");
+        let fits = view.live_lines(&state, 80, 3);
+        let scrolls = view.live_lines(&state, 80, 2);
+        assert_eq!(fits.rows, scrolls.rows);
+        assert_eq!(fits.stable, 0);
+        assert_eq!(scrolls.stable, 1);
+    }
+
+    #[test]
+    #[ignore = "release timing replay"]
+    fn replay_inline_markdown() {
+        let mut view = View::new(&Theme::default_theme());
+        view.set_inline();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut state = TuiState {
+            processing: true,
+            ..TuiState::default()
+        };
+        let mut times = Vec::new();
+        let text = "1. Use `Vec` to store items and iterate safely.\n".repeat(322);
+        let count = text.chars().count();
+        let mut chars = text.chars();
+        let mut printed = 0;
+        for i in 0..3970 {
+            let size = (i + 1) * count / 3970 - i * count / 3970;
+            let part: String = chars.by_ref().take(size).collect();
+            let start = std::time::Instant::now();
+            state.push_text(&part);
+            terminal
+                .draw(|f| view.render(f, &mut state, None, "test-model", "s", None))
+                .unwrap();
+            for line in view.take_flush() {
+                printed += usize::from(line_text(&line).contains("iterate safely"));
+            }
+            times.push(start.elapsed().as_nanos());
+        }
+        assert_eq!(printed, view.live_skip);
+        assert!(printed > 0);
+        times.sort_unstable();
+        eprintln!(
+            "frames={} ns={} p50={} p95={}",
+            times.len(),
+            times.iter().sum::<u128>(),
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
+    }
+
+    #[test]
     fn inline_running_turn_prints_each_row_once() {
         let mut view = View::new(&Theme::default_theme());
         view.set_inline();
@@ -2869,6 +3059,8 @@ mod tests {
             elapsed_secs: 5,
             started_at: chrono::Utc::now(),
             ended_at: None,
+            error: None,
+            parent_session_id: None,
         }];
         let screen =
             |terminal: &mut Terminal<TestBackend>, view: &mut View, state: &mut TuiState| {
@@ -2901,6 +3093,116 @@ mod tests {
         assert!(detail.contains("depth 1"));
         assert!(detail.contains("anthropic:claude-opus-5-5 · high"));
         assert!(detail.contains("h back"));
+    }
+
+    /// The window of a child shows what the child does, and no text is cut at its edge.
+    #[test]
+    fn the_window_of_a_child_shows_its_steps_and_wraps_its_task() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = |status: &str| {
+            let task = format!("{} end-of-the-task", "a long task text ".repeat(20));
+            let record = serde_json::json!({
+                "sub_agent_id": "subagent-a",
+                "parent_session_id": "session-a",
+                "task": task,
+                "depth": 1,
+                "status": status,
+                "started_at": chrono::Utc::now().to_rfc3339(),
+                "error": (status == "failed").then_some("the limit of the provider"),
+            });
+            std::fs::write(dir.path().join("subagent-a.json"), record.to_string()).unwrap();
+        };
+        let mut steps = Vec::new();
+        for n in 0..30 {
+            let id = format!("c{n}");
+            steps.push(Message::assistant_with_tool_calls(
+                Some(format!("I look at part {n}")),
+                vec![hermes_core::ToolCall {
+                    id: id.clone(),
+                    function: hermes_core::FunctionCall {
+                        name: "terminal".into(),
+                        arguments: serde_json::json!({ "command": format!("cat part-{n}") })
+                            .to_string(),
+                    },
+                }],
+            ));
+            steps.push(Message::tool_result(id, "text"));
+        }
+        // The last command still runs, and its result is half written.
+        let half = serde_json::to_string(&steps.pop().unwrap()).unwrap();
+        let mut file: String = steps
+            .iter()
+            .map(|step| serde_json::to_string(step).unwrap() + "\n")
+            .collect();
+        file.push_str(&half[..half.len() / 2]);
+        let path = dir.path().join("subagent-a.jsonl");
+        std::fs::write(&path, &file).unwrap();
+        record("started");
+
+        let mut view = View::new(&Theme::default_theme());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut state = TuiState {
+            agents_since: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+            agents_overlay: true,
+            agents_detail: true,
+            ..TuiState::default()
+        };
+        let mut screen = |state: &mut TuiState| {
+            state.poll_subagents(dir.path(), "session-a");
+            let frame = terminal
+                .draw(|f| view.render(f, state, None, "test-model", "session-a", None))
+                .unwrap();
+            frame
+                .buffer
+                .content
+                .chunks(100)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let press = |state: &mut TuiState, code: KeyCode| {
+            state.handle_key_with_history(KeyEvent::new(code, KeyModifiers::NONE), &[], &mut 0);
+        };
+
+        // The window opens at the newest step. A command at work is not a failed one.
+        let newest = screen(&mut state);
+        assert!(newest.contains("I look at part 29"), "{newest}");
+        assert!(newest.contains("cat part-29"), "{newest}");
+        assert!(!newest.contains('✗'), "{newest}");
+        assert!(!newest.contains("I look at part 0"), "{newest}");
+
+        press(&mut state, KeyCode::Char('g'));
+        let oldest = screen(&mut state);
+        assert!(oldest.contains("end-of-the-task"), "{oldest}");
+        assert!(oldest.contains("I look at part 0"), "{oldest}");
+
+        // A new step does not move the text that is being read.
+        file.push_str(&half[half.len() / 2..]);
+        file.push('\n');
+        file.push_str(&serde_json::to_string(&Message::assistant("all parts are fine")).unwrap());
+        file.push('\n');
+        std::fs::write(&path, &file).unwrap();
+        record("failed");
+        let same = screen(&mut state);
+        assert!(same.contains("I look at part 0"), "{same}");
+
+        press(&mut state, KeyCode::Char('G'));
+        let end = screen(&mut state);
+        assert!(end.contains("all parts are fine"), "{end}");
+        assert!(end.contains("the limit of the provider"), "{end}");
+        press(&mut state, KeyCode::PageUp);
+        press(&mut state, KeyCode::Up);
+        let above = screen(&mut state);
+        assert!(!above.contains("all parts are fine"), "{above}");
+        assert!(above.contains("I look at part 2"), "{above}");
+        press(&mut state, KeyCode::PageDown);
+        press(&mut state, KeyCode::Down);
+        assert_eq!(screen(&mut state), end);
+
+        press(&mut state, KeyCode::Esc);
+        assert!(state.agents_overlay && !state.agents_detail);
     }
 
     #[test]
@@ -2998,14 +3300,14 @@ mod tests {
         state.push_reasoning("tailmarker");
         let view = View::new(&Theme::default_theme());
         let shown = |rows: &[Line<'static>]| rows.iter().map(line_text).collect::<Vec<_>>();
-        let rows = shown(&view.live_lines(&state, 80));
+        let rows = shown(&view.live_lines(&state, 80, 24));
         assert!(
             rows.iter().any(|row| row.contains("tailmarker")),
             "{rows:?}"
         );
         // Folded: only the header row.
         state.show_reasoning = false;
-        let rows = shown(&view.live_lines(&state, 80));
+        let rows = shown(&view.live_lines(&state, 80, 24));
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(rows[0].contains("Thinking"));
     }
@@ -3092,6 +3394,7 @@ mod tests {
             tool_icons: true,
             show_reasoning: false,
             hide_tools: true,
+            running: false,
             outcomes: &outcomes,
         };
         let rows: Vec<String> = transcript::Batch::new(&messages)
@@ -3223,7 +3526,11 @@ mod tests {
             std::time::Duration::from_millis(400),
         );
         let mut view = View::new(&Theme::default_theme());
-        let rows: Vec<_> = view.live_lines(&state, 80).iter().map(line_text).collect();
+        let rows: Vec<_> = view
+            .live_lines(&state, 80, 24)
+            .iter()
+            .map(line_text)
+            .collect();
         // The running call shows the spinner mark; the finished one its time. A result whose
         // start left only a preview still shows the preview as the argument.
         assert_eq!(
@@ -3233,7 +3540,11 @@ mod tests {
         assert_eq!(rows[1], "📖 Read notes.md  0.4s");
         assert_eq!(rows.len(), 2, "{rows:?}");
         view.set_tool_icons(false);
-        let rows: Vec<_> = view.live_lines(&state, 80).iter().map(line_text).collect();
+        let rows: Vec<_> = view
+            .live_lines(&state, 80, 24)
+            .iter()
+            .map(line_text)
+            .collect();
         assert!(rows[0].starts_with("● $ echo привет"), "{rows:?}");
         assert!(rows[1].starts_with("● Read notes.md"), "{rows:?}");
     }
@@ -3242,7 +3553,7 @@ mod tests {
     fn typing_cursor_stays_off_when_a_tool_or_reasoning_came_after_the_text() {
         let view = View::new(&Theme::default_theme());
         let rows_of = |state: &TuiState| {
-            view.live_lines(state, 80)
+            view.live_lines(state, 80, 24)
                 .iter()
                 .map(line_text)
                 .collect::<Vec<_>>()
@@ -3359,6 +3670,7 @@ mod tests {
             tool_icons,
             show_reasoning: false,
             hide_tools: false,
+            running: false,
             outcomes: &outcomes,
         };
         transcript::Batch::new(messages)

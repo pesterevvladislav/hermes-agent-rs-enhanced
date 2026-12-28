@@ -299,7 +299,7 @@ async fn transcribe_whisper(wav_bytes: &[u8], config: &SttConfig) -> Result<Stri
             )
         })?;
 
-    let client = reqwest::Client::new();
+    let client = crate::net::shared_client();
     let part = reqwest::multipart::Part::bytes(wav_bytes.to_vec())
         .file_name("audio.wav")
         .mime_str("audio/wav")
@@ -361,7 +361,7 @@ async fn transcribe_deepgram(wav_bytes: &[u8], config: &SttConfig) -> Result<Str
         url.push_str(&format!("&language={lang}"));
     }
 
-    let client = reqwest::Client::new();
+    let client = crate::net::shared_client();
     let resp = client
         .post(&url)
         .header("Authorization", format!("Token {}", api_key))
@@ -395,7 +395,7 @@ async fn transcribe_custom(
     wav_bytes: &[u8],
     _config: &SttConfig,
 ) -> Result<String, ToolError> {
-    let client = reqwest::Client::new();
+    let client = crate::net::shared_client();
     let mut req = client
         .post(endpoint)
         .header("Content-Type", "audio/wav")

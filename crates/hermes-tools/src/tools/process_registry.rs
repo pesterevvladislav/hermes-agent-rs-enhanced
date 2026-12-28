@@ -4,6 +4,7 @@
 //! - **spawn**: Start a background process with stdout/stderr capture
 //! - **list**: List all tracked processes with status
 //! - **status**: Get detailed status of a specific process
+//! - **wait**: Block until a process ends, the given time is over, or the user interrupts
 //! - **output**: Retrieve captured stdout/stderr (ring buffer, default 10MB)
 //! - **stop**: Gracefully terminate a process (SIGTERM → timeout → SIGKILL)
 //! - **restart**: Stop then re-spawn a process
@@ -33,7 +34,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tokio::task::AbortHandle;
 
+use hermes_core::tool_cancel::DRAIN;
 use hermes_core::{tool_schema, BackgroundJob, JsonSchema, ToolError, ToolHandler, ToolSchema};
 
 // ---------------------------------------------------------------------------
@@ -134,9 +137,32 @@ enum Captured {
     Rings {
         stdout: Arc<Mutex<RingBuffer>>,
         stderr: Arc<Mutex<RingBuffer>>,
+        /// The tasks that fill the rings: each one ends when its stream closes.
+        readers: Vec<AbortHandle>,
     },
     /// Adopted from a terminal backend: both streams go to this file.
     Log(PathBuf),
+}
+
+impl Captured {
+    /// The rings still get output.
+    fn is_read(&self) -> bool {
+        match self {
+            Captured::Rings { readers, .. } => readers.iter().any(|r| !r.is_finished()),
+            Captured::Log(_) => false,
+        }
+    }
+}
+
+/// How [`ProcessManager::wait`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// The process is over.
+    Ended,
+    /// The time to wait is over, the process runs on.
+    WindowOver,
+    /// The user interrupted the turn, the process runs on.
+    Interrupted,
 }
 
 /// Internal state for a running process.
@@ -166,6 +192,15 @@ impl Drop for ManagedProcess {
 
 /// Default ring buffer capacity: 10 MB.
 const DEFAULT_BUFFER_CAPACITY: usize = 10 * 1024 * 1024;
+
+/// The action `wait` without a `timeout`, as in the Python original.
+const DEFAULT_WAIT_SECS: u64 = 180;
+
+/// Pause between two looks at a process during a wait.
+const WAIT_STEP: Duration = Duration::from_millis(100);
+
+/// Bytes at the end of each stream that the action `wait` returns.
+const WAIT_TAIL: usize = 2000;
 
 /// Manages background processes with output capture.
 pub struct ProcessManager {
@@ -230,6 +265,7 @@ impl ProcessManager {
 
         // After `env_vars`: what the caller passes on purpose stays.
         hermes_core::secret_env::scrub_secret_env(&mut cmd);
+        hermes_core::agent_mark::mark_agent_process(&mut cmd);
 
         // In a read-only scope (`/plan`) the process gets the kernel write ban, or
         // it does not start.
@@ -247,18 +283,15 @@ impl ProcessManager {
         let stderr_buf = Arc::new(Mutex::new(RingBuffer::new(self.buffer_capacity)));
 
         // Spawn tasks to capture stdout and stderr
+        let mut readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
             let buf = stdout_buf.clone();
-            tokio::spawn(async move {
-                capture_output(stdout, buf).await;
-            });
+            readers.push(tokio::spawn(capture_output(stdout, buf)).abort_handle());
         }
 
         if let Some(stderr) = child.stderr.take() {
             let buf = stderr_buf.clone();
-            tokio::spawn(async move {
-                capture_output(stderr, buf).await;
-            });
+            readers.push(tokio::spawn(capture_output(stderr, buf)).abort_handle());
         }
 
         let info = ProcessInfo {
@@ -279,6 +312,7 @@ impl ProcessManager {
             output: Captured::Rings {
                 stdout: stdout_buf,
                 stderr: stderr_buf,
+                readers,
             },
         };
 
@@ -336,6 +370,62 @@ impl ProcessManager {
         } else {
             None
         }
+    }
+
+    /// Wait until the process ends, for `window` at most. The end of the window and an
+    /// interrupt of the turn end the wait only: the process runs on. The registry is
+    /// free between two looks, so other calls reach it during the wait.
+    pub async fn wait(
+        &self,
+        name: &str,
+        window: Duration,
+    ) -> Result<(WaitEnd, ProcessInfo), ToolError> {
+        let cancel = hermes_core::tool_cancel::current_tool_cancel();
+        let started = tokio::time::Instant::now();
+        let mut ended_at = None;
+        loop {
+            let (info, is_read) = {
+                let mut procs = self.processes.lock().await;
+                let proc = procs.get_mut(name).ok_or_else(|| {
+                    ToolError::ExecutionFailed(format!("No process named '{name}'"))
+                })?;
+                refresh_status(proc).await;
+                (proc.info.clone(), proc.output.is_read())
+            };
+            let running = info.status == ProcessStatus::Running;
+            if !running {
+                // The last output can come after the exit. A child that the process left
+                // behind keeps the streams open, so this time is limited.
+                let ended = *ended_at.get_or_insert_with(tokio::time::Instant::now);
+                if !is_read || ended.elapsed() >= DRAIN {
+                    return Ok((WaitEnd::Ended, info));
+                }
+            } else if cancel.is_cancelled() {
+                return Ok((WaitEnd::Interrupted, info));
+            } else if started.elapsed() >= window {
+                return Ok((WaitEnd::WindowOver, info));
+            }
+            tokio::select! {
+                _ = cancel.cancelled(), if running => {}
+                _ = tokio::time::sleep(WAIT_STEP) => {}
+            }
+        }
+    }
+
+    /// The last `max` bytes of stdout and of stderr. The log of an adopted command
+    /// holds both streams, so its stderr is empty here.
+    async fn tails(&self, name: &str, max: usize) -> Result<(String, String), ToolError> {
+        let one_log = matches!(
+            self.processes.lock().await.get(name).map(|p| &p.output),
+            Some(Captured::Log(_))
+        );
+        let stdout = self.output(name, "stdout", Some(max)).await?;
+        let stderr = if one_log {
+            String::new()
+        } else {
+            self.output(name, "stderr", Some(max)).await?
+        };
+        Ok((stdout, stderr))
     }
 
     /// Get captured output for a process.
@@ -430,6 +520,67 @@ impl ProcessManager {
         }
         procs.remove(name).is_some()
     }
+
+    /// Prepare the processes for an `exec` of this process. A background command of
+    /// the terminal writes to a log file and lives on: it is listed in `kept`. A
+    /// process whose output this process reads would lose its pipes, and `Drop`
+    /// does not run at `exec`: it is stopped here, with a short grace time.
+    pub async fn hand_over(&self) -> HandOver {
+        let mut kept = Vec::new();
+        let mut to_stop = Vec::new();
+        {
+            let mut procs = self.processes.lock().await;
+            for (name, proc) in procs.iter_mut() {
+                refresh_status(proc).await;
+                if proc.info.status != ProcessStatus::Running {
+                    continue;
+                }
+                match &proc.output {
+                    Captured::Log(log) => kept.push(KeptCommand {
+                        name: name.clone(),
+                        pid: proc.info.pid,
+                        command: proc
+                            .info
+                            .args
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| proc.info.command.clone()),
+                        log: log.clone(),
+                    }),
+                    Captured::Rings { .. } => to_stop.push(name.clone()),
+                }
+            }
+        }
+        kept.sort_by(|a, b| a.name.cmp(&b.name));
+        to_stop.sort();
+        // The lock is free again: `stop` takes it for each process.
+        let mut stopped = Vec::new();
+        for name in to_stop {
+            match self.stop(&name, Duration::from_secs(1)).await {
+                Ok(_) => stopped.push(name),
+                Err(e) => tracing::warn!(name = %name, error = %e, "A process did not stop"),
+            }
+        }
+        HandOver { kept, stopped }
+    }
+}
+
+/// A background command of the terminal that goes on after the `exec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptCommand {
+    pub name: String,
+    pub pid: u32,
+    pub command: String,
+    pub log: PathBuf,
+}
+
+/// What [`ProcessManager::hand_over`] did, both lists sorted by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandOver {
+    /// Commands that run on.
+    pub kept: Vec<KeptCommand>,
+    /// Names of the processes that were stopped.
+    pub stopped: Vec<String>,
 }
 
 impl Default for ProcessManager {
@@ -637,6 +788,55 @@ impl ToolHandler for ProcessRegistryHandler {
                 }
             }
 
+            "wait" => {
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolError::InvalidParams("Missing 'name'".into()))?;
+                let secs = match params.get("timeout") {
+                    None | Some(Value::Null) => DEFAULT_WAIT_SECS,
+                    Some(v) => v.as_u64().filter(|secs| *secs > 0).ok_or_else(|| {
+                        ToolError::InvalidParams(format!("timeout must be positive (got {v})"))
+                    })?,
+                };
+                let tail = params
+                    .get("tail")
+                    .and_then(|v| v.as_u64())
+                    .map_or(WAIT_TAIL, |n| n as usize);
+
+                let (end, info) = self.manager.wait(name, Duration::from_secs(secs)).await?;
+                let (output, stderr) = self.manager.tails(name, tail).await?;
+                let (status, note) = match end {
+                    WaitEnd::Ended => (format!("{:?}", info.status).to_lowercase(), None),
+                    WaitEnd::WindowOver => (
+                        "timeout".to_string(),
+                        Some(format!(
+                            "Wait window of {secs}s elapsed: the process is still running. \
+                             This is not an error. Do other work, or wait again."
+                        )),
+                    ),
+                    WaitEnd::Interrupted => (
+                        "interrupted".to_string(),
+                        Some("The user interrupted the wait. The process is still running.".into()),
+                    ),
+                };
+                let mut result = json!({
+                    "status": status,
+                    "name": info.name,
+                    "pid": info.pid,
+                    "process_running": end != WaitEnd::Ended,
+                    "exit_code": info.exit_code,
+                    "output": output,
+                });
+                if !stderr.is_empty() {
+                    result["stderr"] = stderr.into();
+                }
+                if let Some(note) = note {
+                    result["note"] = note.into();
+                }
+                Ok(result.to_string())
+            }
+
             "output" | "logs" => {
                 let name = params
                     .get("name")
@@ -742,7 +942,7 @@ impl ToolHandler for ProcessRegistryHandler {
             }
 
             other => Err(ToolError::InvalidParams(format!(
-                "Unknown action: '{other}'. Use: spawn, list, status, output, stop, restart, remove"
+                "Unknown action: '{other}'. Use: spawn, list, status, wait, output, stop, restart, remove"
             ))),
         }
     }
@@ -753,8 +953,8 @@ impl ToolHandler for ProcessRegistryHandler {
             "action".into(),
             json!({
                 "type": "string",
-                "description": "Action to perform",
-                "enum": ["spawn", "list", "status", "output", "stop", "restart", "remove"],
+                "description": "Action to perform. 'wait' blocks until the process ends and returns its exit code and output: use it instead of repeated 'status' or 'output' calls",
+                "enum": ["spawn", "list", "status", "wait", "output", "stop", "restart", "remove"],
                 "default": "list"
             }),
         );
@@ -807,21 +1007,20 @@ impl ToolHandler for ProcessRegistryHandler {
             "tail".into(),
             json!({
                 "type": "integer",
-                "description": "Number of bytes to read from the end of the output buffer"
+                "description": "Number of bytes to read from the end of the output buffer ('wait' returns 2000 by default)"
             }),
         );
         props.insert(
             "timeout".into(),
             json!({
                 "type": "integer",
-                "description": "Timeout in seconds for graceful stop (default: 5)",
-                "default": 5
+                "description": "Seconds. 'stop': time for a graceful stop (default: 5). 'wait': longest time to block (default: 180); the process runs on after it"
             }),
         );
         tool_schema(
             "process_registry",
             "Manage background processes: spawn with stdout/stderr capture, list running processes, \
-             read output logs, gracefully stop (SIGTERM→SIGKILL), and restart. \
+             wait until a process ends, read output logs, gracefully stop (SIGTERM→SIGKILL), and restart. \
              Output is captured in a 10MB ring buffer per stream.",
             JsonSchema::object(props, vec![]),
         )
@@ -1133,6 +1332,92 @@ mod tests {
         assert!(v["output"].as_str().unwrap().contains("output test"));
     }
 
+    /// Start `sh -c script` as process `name` through the handler.
+    async fn start_script(handler: &ProcessRegistryHandler, name: &str, script: &str) {
+        handler
+            .execute(json!({
+                "action": "spawn", "name": name, "command": "sh", "args": ["-c", script]
+            }))
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for(handler: &ProcessRegistryHandler, params: Value) -> Value {
+        let result = handler.execute(params).await.unwrap();
+        serde_json::from_str(&result).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wait_returns_the_exit_code_and_the_output_when_the_process_ends() {
+        let handler = ProcessRegistryHandler::default();
+        let script = "sleep 0.3; echo first; echo problem >&2; exit 3";
+        start_script(&handler, "job", script).await;
+
+        let v = wait_for(
+            &handler,
+            json!({"action": "wait", "name": "job", "timeout": 30}),
+        )
+        .await;
+
+        assert_eq!(v["status"], "failed", "{v}");
+        assert_eq!(v["exit_code"], 3);
+        assert_eq!(v["process_running"], false);
+        assert_eq!(v["output"], "first\n");
+        assert_eq!(v["stderr"], "problem\n");
+    }
+
+    #[tokio::test]
+    async fn wait_window_ends_and_the_process_goes_on() {
+        let handler = ProcessRegistryHandler::default();
+        start_script(&handler, "long", "echo started; exec sleep 60").await;
+        output_line(&handler.manager, "long").await;
+
+        let v = wait_for(
+            &handler,
+            json!({"action": "wait", "name": "long", "timeout": 1}),
+        )
+        .await;
+
+        assert_eq!(v["status"], "timeout", "{v}");
+        assert_eq!(v["process_running"], true);
+        assert_eq!(v["output"], "started\n");
+        let info = handler.manager.status("long").await.unwrap();
+        assert_eq!(info.status, ProcessStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_ends_the_wait_and_not_the_process() {
+        use hermes_core::tool_cancel::{CancellationToken, TOOL_CANCEL};
+
+        let handler = ProcessRegistryHandler::default();
+        start_script(&handler, "long", "exec sleep 60").await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let params = json!({"action": "wait", "name": "long", "timeout": 30});
+        let v = TOOL_CANCEL.scope(cancel, wait_for(&handler, params)).await;
+
+        assert_eq!(v["status"], "interrupted", "{v}");
+        let info = handler.manager.status("long").await.unwrap();
+        assert_eq!(info.status, ProcessStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn wait_refuses_a_zero_timeout_and_an_unknown_name() {
+        let handler = ProcessRegistryHandler::default();
+        for (params, expected) in [
+            (json!({"action": "wait"}), "Missing 'name'"),
+            (json!({"action": "wait", "name": "nope"}), "No process"),
+            (
+                json!({"action": "wait", "name": "nope", "timeout": 0}),
+                "timeout must be positive",
+            ),
+        ] {
+            let err = handler.execute(params).await.unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
     #[tokio::test]
     async fn handler_invalid_action() {
         let handler = ProcessRegistryHandler::default();
@@ -1187,6 +1472,50 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_background_command_lives_on_and_a_read_process_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("job.log");
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        let child = command.spawn().unwrap();
+        let mgr = ProcessManager::new().with_buffer_capacity(1024);
+        let adopted = mgr
+            .adopt(BackgroundJob {
+                command: "sleep 60".to_string(),
+                workdir: None,
+                log: log.clone(),
+                child,
+            })
+            .await;
+        let read = mgr
+            .spawn("reader", "sleep", &["60"], None, None)
+            .await
+            .unwrap();
+
+        let handed = mgr.hand_over().await;
+
+        assert_eq!(
+            handed.kept,
+            vec![KeptCommand {
+                name: adopted.name.clone(),
+                pid: adopted.pid,
+                command: "sleep 60".to_string(),
+                log,
+            }]
+        );
+        assert_eq!(handed.stopped, vec!["reader".to_string()]);
+        let adopted_lives = alive(&adopted.pid.to_string());
+        let read_lives = alive(&read.pid.to_string());
+        // The test ends the adopted command itself.
+        mgr.stop(&adopted.name, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(adopted_lives, "the background command was stopped");
+        assert!(!read_lives, "the read process still runs");
     }
 
     #[cfg(target_os = "linux")]

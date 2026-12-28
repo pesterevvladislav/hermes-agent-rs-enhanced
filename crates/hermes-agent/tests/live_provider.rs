@@ -106,6 +106,42 @@ async fn ollama_streams_a_non_empty_answer() {
 }
 
 #[tokio::test]
+#[ignore = "needs a local Ollama model with tool support"]
+async fn ollama_selects_telegram_topic() {
+    use hermes_core::ToolHandler;
+    struct Capture;
+    #[async_trait::async_trait]
+    impl hermes_tools::tools::messaging::MessagingBackend for Capture {
+        async fn send(
+            &self,
+            platform: &str,
+            recipient: &str,
+            message: &str,
+        ) -> Result<String, hermes_core::ToolError> {
+            assert_eq!(
+                (platform, recipient, message),
+                ("telegram", "42:7", "Ready")
+            );
+            Ok(json!({"status":"sent","message_ids":[1]}).to_string())
+        }
+    }
+    let handler =
+        hermes_tools::tools::messaging::SendMessageHandler::new(std::sync::Arc::new(Capture));
+    let reply = stream_once(
+        &[Message::user("Send the exact message Ready to Telegram chat 42, existing topic 7. Call send_message with platform telegram, recipient string 42, thread_id integer 7, and message.")],
+        &[handler.schema()],
+    ).await;
+    let (name, args) = reply.calls.first().expect("missing tool call");
+    assert_eq!(name, "send_message");
+    let params: Value = serde_json::from_str(args).unwrap();
+    assert_eq!(params["thread_id"], 7);
+    let answer = handler.execute(params).await.unwrap();
+    let result: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(result["channel"], "telegram:42:7");
+    assert_eq!(result["message_ids"], json!([1]));
+}
+
+#[tokio::test]
 #[ignore = "needs the local ollama server with qwen:latest"]
 async fn ollama_calls_the_tool_with_object_arguments() {
     let reply = stream_once(

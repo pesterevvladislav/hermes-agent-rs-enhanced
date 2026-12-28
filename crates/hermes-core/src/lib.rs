@@ -3,10 +3,12 @@
 //! Foundation crate defining all shared types, traits, and error types
 //! used across the hermes-agent-rust workspace.
 
+pub mod agent_mark;
 pub mod approval_chat;
 pub mod checkpoints;
 pub mod errors;
 pub mod output;
+pub mod private_file;
 pub mod read_only;
 pub mod secret_env;
 pub mod session_scope;
@@ -27,9 +29,9 @@ pub use errors::{AgentError, ConfigError, GatewayError, ToolError};
 // Re-export all core types
 pub use types::{
     AgentResult, BudgetConfig, CacheControl, CacheType, CommandOutput, FunctionCall,
-    FunctionCallDelta, LlmResponse, Message, MessageRole, ReasoningContent, ReasoningFormat, Skill,
-    SkillMeta, StreamChunk, StreamDelta, ToolCall, ToolCallDelta, ToolErrorRecord, ToolResult,
-    UsageStats,
+    FunctionCallDelta, ImageAttachment, LlmResponse, Message, MessageRole, ReasoningContent,
+    ReasoningFormat, Skill, SkillMeta, StreamChunk, StreamDelta, ToolCall, ToolCallDelta,
+    ToolErrorRecord, ToolResult, UsageStats,
 };
 
 // Re-export tool schema types
@@ -42,7 +44,7 @@ pub use traits::{
 };
 
 // Re-export AgentService supporting types
-pub use traits::{AgentOverrides, AgentReply};
+pub use traits::{AgentOverrides, AgentReply, SubscriptionWindow};
 
 // Re-export tool call parser public API
 pub use tool_call_parser::{

@@ -209,7 +209,10 @@ fn pty_frames_cover_cyrillic_paste_and_color_modes() {
         }
 
         fn spawn_sized(env: &[(&str, &str)], rows: u16) -> Self {
-            let home = tempfile::tempdir().unwrap();
+            Self::spawn_in(tempfile::tempdir().unwrap(), env, rows)
+        }
+
+        fn spawn_in(home: tempfile::TempDir, env: &[(&str, &str)], rows: u16) -> Self {
             let (writer, slave) = open_terminal_sized(rows, 100).unwrap();
             let mut reader = writer.try_clone().unwrap();
             let mut command = Command::new(env!("CARGO_BIN_EXE_hermes"));
@@ -314,6 +317,25 @@ fn pty_frames_cover_cyrillic_paste_and_color_modes() {
             .chars()
             .all(|wanted| chars.any(|candidate| candidate == wanted))
     }
+
+    // An export needs a chat with a message: an empty chat is refused.
+    let home = home_with_provider(&spawn_provider("answer-to-export"));
+    let mut session = Session::spawn_in(home, &[], 24);
+    session.send(b"hello\r");
+    session.wait(|text| contains_in_order(text, "answer-to-export"));
+    session.output.clear();
+    session.send(b"/ex");
+    session.wait(|text| contains_in_order(text, "/export"));
+    session.output.clear();
+    session.send(b"\r");
+    let exports = session._home.path().join("exports");
+    session.wait(|text| exports.is_dir() && contains_in_order(text, "Chat exported to"));
+    assert_eq!(std::fs::read_dir(exports).unwrap().count(), 1);
+    session.output.clear();
+    let second = session._home.path().join("another chat.md");
+    session.send(format!("/export {}\r", second.display()).as_bytes());
+    session.wait(|_| second.is_file());
+    session.quit();
 
     // Cyrillic input and a bracketed paste reach the composer.
     let mut session = Session::spawn(&[("COLORTERM", "truecolor")]);
@@ -2069,13 +2091,26 @@ fn fake_tool(home: &std::path::Path, name: &str, script: &str) -> String {
 /// attaches a file.
 #[test]
 fn clipboard_and_file_pictures_are_attached_to_the_draft() {
+    // A real 1x1 PNG: the content check refuses bytes that only look like a picture by name.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xA7, 0x35, 0x81, 0x84, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
     let home = home_with_provider("http://127.0.0.1:9/v1");
+    let clip = home.path().join("clip.png");
+    std::fs::write(&clip, TINY_PNG).unwrap();
     let path = fake_tool(
         home.path(),
         "wl-paste",
-        "[ \"$1\" = --list-types ] && { echo image/png; exit; }\nprintf PNG",
+        &format!(
+            "[ \"$1\" = --list-types ] && {{ echo image/png; exit; }}\ncat '{}'",
+            clip.display()
+        ),
     );
-    std::fs::write(home.path().join("dot.png"), b"PNG").unwrap();
+    std::fs::write(home.path().join("dot.png"), TINY_PNG).unwrap();
     let mut hermes = Hermes::start(home.path(), &[], &[("PATH", &path)]);
     hermes.send("/paste\r");
     hermes.wait_for("[Image #1]");
@@ -2083,8 +2118,10 @@ fn clipboard_and_file_pictures_are_attached_to_the_draft() {
     hermes.wait_for("[Image #2]");
     hermes.send("\x15/image dot.png\r");
     hermes.wait_for("❯ [Image #1]");
+    // The stored copy is named by the hash of its bytes, and the
+    // two clipboard pictures and dot.png are the same bytes, so images/ holds one file.
     let saved = std::fs::read_dir(home.path().join("images")).unwrap();
-    assert_eq!(saved.count(), 2);
+    assert_eq!(saved.count(), 1);
     hermes.send("\x15");
     hermes.exit_with("/quit\r");
 }
@@ -2108,4 +2145,41 @@ fn a_finished_turn_runs_the_notify_command_once() {
     hermes.exit_with("/quit\r");
     let calls = std::fs::read_to_string(&notified).unwrap();
     assert_eq!(calls, "Hermes: turn finished\n");
+}
+
+/// `/restart` replaces the process with the same binary: the same terminal shows the same chat
+/// again and the note of the new process.
+#[test]
+fn restart_opens_the_same_chat_in_the_same_terminal() {
+    fn in_order(text: &str, expected: &str) -> bool {
+        let mut chars = text.chars();
+        expected
+            .chars()
+            .all(|wanted| chars.any(|candidate| candidate == wanted))
+    }
+
+    let home = home_with_provider(&spawn_provider("RESTART-ANSWER-7"));
+    let mut hermes = Hermes::start(home.path(), &[], &[]);
+    hermes.send("marker-before-restart\r");
+    hermes.wait_for("RESTART-ANSWER-7");
+    hermes.send("/restart\r");
+    // Only the new process draws this note.
+    hermes.wait_for("was restarted");
+    let screen = hermes.screen();
+    assert!(
+        in_order(&screen, "marker-before-restart")
+            && in_order(&screen, "hermes-rs was restarted. Go on with the work."),
+        "screen after restart:\n{screen}"
+    );
+    assert!(
+        hermes.child.0.try_wait().unwrap().is_none(),
+        "the process ended instead of replacing itself"
+    );
+    // The start state of a chat is taken once by the new process.
+    let dir = home.path().join("restart");
+    let left = std::fs::read_dir(&dir)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "restart files left in {dir:?}");
+    hermes.exit_with(CTRL_C);
 }

@@ -102,6 +102,7 @@ impl LocalBackend {
         #[cfg(unix)]
         hermes_core::tool_cancel::new_session(&mut cmd);
         hermes_core::secret_env::scrub_secret_env(&mut cmd);
+        hermes_core::agent_mark::mark_agent_process(&mut cmd);
         // `run_command` restricts the other paths; this one spawns by itself.
         hermes_core::read_only::restrict(&mut cmd).map_err(spawn_error)?;
 

@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn telegram_home_channel_env_fills_an_existing_block_only() {
         unsafe {
-            std::env::set_var("TELEGRAM_HOME_CHANNEL", " 123456789 ");
+            std::env::set_var("TELEGRAM_HOME_CHANNEL", " 1234567890 ");
         }
         let mut without_block = GatewayConfig::default();
         apply_python_named_platform_env(&mut without_block);
@@ -159,7 +159,7 @@ mod tests {
         with_block.platforms.insert("telegram".into(), yaml_block);
         apply_python_named_platform_env(&mut with_block);
         let tg = with_block.platforms.get("telegram").unwrap();
-        assert_eq!(tg.home_channel.as_deref(), Some("123456789"));
+        assert_eq!(tg.home_channel.as_deref(), Some("1234567890"));
         assert!(!tg.enabled, "the variable only sets the address");
         unsafe {
             std::env::remove_var("TELEGRAM_HOME_CHANNEL");

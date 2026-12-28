@@ -236,7 +236,7 @@ impl FileSearch {
 
 /// Make nucleo take the text literally: a space would split words, and `!` `^` `'` at the
 /// start or `$` at the end would be operators. Other characters are already literal.
-// Nucleo has no escape for a backslash, so a query that starts with `\!`, `\^`, `\'`
+// The matcher (nucleo) has no escape for a backslash, so a query that starts with `\!`, `\^`, `\'`
 // or ends with `\$` loses that backslash; upgrade path = build the atoms without parsing.
 fn escape_query(query: &str) -> String {
     let mut out = String::with_capacity(query.len() + 2);

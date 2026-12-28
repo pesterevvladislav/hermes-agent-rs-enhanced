@@ -144,6 +144,7 @@ impl ToolHandler for DelegateTaskHandler {
                     "type": "object",
                     "properties": {
                         "task": {"type": "string", "description": "The task for this sub-agent"},
+                        "title": {"type": "string", "description": "Short name of this sub-agent's work"},
                         "context": {"type": "string"},
                         "toolset": {"type": "string"},
                         "model": {"type": "string"},
@@ -152,6 +153,13 @@ impl ToolHandler for DelegateTaskHandler {
                     },
                     "required": ["task"]
                 }
+            }),
+        );
+        props.insert(
+            "title".into(),
+            json!({
+                "type": "string",
+                "description": "Short name of the sub-agent's work, a few words. It marks the messages of the sub-agent and its row in the list. Default: the start of the task."
             }),
         );
         props.insert(
@@ -270,6 +278,19 @@ mod tests {
         assert_eq!(result, "Delegated task: one\nDelegated task: two");
         let schema = serde_json::to_string(&handler.schema()).unwrap();
         assert!(schema.contains("\"tasks\"") && schema.contains("\"role\""));
+    }
+
+    /// One call and each entry of a batch can name the sub-agent.
+    #[test]
+    fn the_schema_has_a_title_for_a_call_and_for_a_batch_entry() {
+        let handler = DelegateTaskHandler::new(Arc::new(MockDelegationBackend));
+        let schema = serde_json::to_value(handler.schema()).unwrap();
+        let props = &schema["parameters"]["properties"];
+        assert_eq!(props["title"]["type"], "string", "{schema}");
+        assert_eq!(
+            props["tasks"]["items"]["properties"]["title"]["type"], "string",
+            "{schema}"
+        );
     }
 
     #[tokio::test]

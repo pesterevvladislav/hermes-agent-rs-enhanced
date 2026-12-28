@@ -30,6 +30,12 @@ pub mod copilot_acp;
 pub mod credential_pool;
 pub mod fallback;
 pub mod honcho_provider;
+pub mod honor;
+pub mod honor_lessons;
+pub mod honor_rules;
+pub mod honor_runtime;
+pub mod honor_store;
+pub mod images;
 pub mod interrupt;
 pub mod local_agent_service;
 pub mod memory_manager;
@@ -51,6 +57,7 @@ pub mod steer;
 pub mod sub_agent_orchestrator;
 pub mod subdirectory_hints;
 pub mod tool_redact;
+pub mod urgent;
 
 // Re-export primary agent types
 pub use agent_loop::{
@@ -62,7 +69,7 @@ pub use agent_loop::{
 pub use compression::summarize_messages_with_llm;
 pub use context::{
     load_context_files, load_soul_md, load_soul_md_from, switch_personality, ContextManager,
-    SystemPromptBuilder,
+    Identity, IdentityText, SystemPromptBuilder, SUB_AGENT_IDENTITY,
 };
 
 // Re-export budget enforcement

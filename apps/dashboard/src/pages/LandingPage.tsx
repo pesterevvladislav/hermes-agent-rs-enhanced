@@ -132,7 +132,7 @@ export default function LandingPage() {
                 <li>✓ All 10 LLM providers</li>
                 <li>✓ 30+ tools</li>
                 <li>✓ CLI + TUI</li>
-                <li>✓ Open source (MIT)</li>
+                <li>✓ Open source (Unlicense)</li>
                 <li className="text-midground/30">✗ Cloud hosting</li>
                 <li className="text-midground/30">✗ Platform connections</li>
                 <li className="text-midground/30">✗ Web dashboard</li>

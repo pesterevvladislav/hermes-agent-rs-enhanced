@@ -99,6 +99,7 @@ pub fn arb_message() -> impl Strategy<Value = Message> {
                     cache_control,
                     reasoning_signature: None,
                     sent_at: None,
+                    images: Vec::new(),
                     finish_reason: None,
                 }
             },

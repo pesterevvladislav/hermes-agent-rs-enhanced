@@ -22,7 +22,7 @@ pub const WAIT_WARNING: Duration = Duration::from_secs(1800);
 /// `SUPERVISED_REPLACEMENT_VERIFY_TIMEOUT`).
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub use hermes_core::session_topic::SESSION_TOPIC_ENV;
+pub use hermes_core::session_topic::{SESSION_CHAT_ENV, SESSION_TOPIC_ENV};
 
 /// Pause between two looks at a process or at the running work.
 const POLL: Duration = Duration::from_millis(100);
@@ -74,8 +74,45 @@ pub fn report_target(topic: Option<&str>) -> Option<&str> {
     chat.contains(':').then_some(topic)
 }
 
+/// The size limit of a log file from the `logging:` keys of the config.
+pub fn log_limit_of(config: &hermes_config::GatewayConfig) -> hermes_telemetry::LogLimit {
+    hermes_telemetry::LogLimit::from_mb(config.logging.max_size_mb, config.logging.backup_count)
+}
+
 #[cfg(unix)]
-pub use deployer::{forget_request, hand_over, replace_gateway, request_restart, Replaced};
+pub use deployer::{
+    forget_request, hand_over, replace_gateway, request_restart, start_gateway_if_absent, Replaced,
+};
+
+/// A terminal starts the bot of its home when Telegram is set up, `platforms.telegram.autostart`
+/// is not off and no bot runs. The terminal does not wait for the bot.
+#[cfg(unix)]
+pub fn autostart_gateway(config: &hermes_config::GatewayConfig) {
+    let wanted = config.platforms.get("telegram").is_some_and(|telegram| {
+        telegram.enabled
+            && telegram.switch("autostart", true)
+            && crate::live_messaging::telegram_adapter_for_send(config).is_ok()
+    });
+    if !wanted {
+        return;
+    }
+    let home = crate::app::config_home(config);
+    let limit = log_limit_of(config);
+    std::thread::spawn(move || {
+        let started = std::env::current_exe().and_then(|exe| {
+            let exe = crate::topic_runner::binary_path(exe);
+            start_gateway_if_absent(&exe, &["gateway", "start"], &home, limit)
+        });
+        match started {
+            Ok(Some(pid)) => tracing::info!(pid, "the terminal started the gateway"),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "the terminal did not start the gateway"),
+        }
+    });
+}
+
+#[cfg(not(unix))]
+pub fn autostart_gateway(_config: &hermes_config::GatewayConfig) {}
 
 #[cfg(unix)]
 mod deployer {
@@ -89,7 +126,10 @@ mod deployer {
 
     use hermes_core::AgentError;
 
-    use super::{gateway_pid_is_alive, read_gateway_pid, remove_pid_file, POLL, SESSION_TOPIC_ENV};
+    use super::{
+        gateway_pid_is_alive, read_gateway_pid, remove_pid_file, POLL, SESSION_CHAT_ENV,
+        SESSION_TOPIC_ENV,
+    };
 
     /// How a restart ended with a running gateway.
     #[derive(Debug)]
@@ -134,8 +174,12 @@ mod deployer {
                     let value = OsString::from_vec(entry[at + 1..].to_vec());
                     Some((OsString::from_vec(entry[..at].to_vec()), value))
                 })
-                // The topic belongs to one session, not to the gateway of all chats.
-                .filter(|(name, _)| name != SESSION_TOPIC_ENV)
+                // They belong to one session, not to the gateway of all chats.
+                .filter(|(name, _)| {
+                    name != SESSION_TOPIC_ENV
+                        && name != SESSION_CHAT_ENV
+                        && name != hermes_core::agent_mark::AGENT_MARK_ENV
+                })
                 .collect();
             Ok(Self {
                 args: start_args(args.into_iter().skip(1).collect()),
@@ -150,6 +194,10 @@ mod deployer {
                 .args(&self.args)
                 .env_clear()
                 .envs(self.env.iter().cloned())
+                // The new gateway is no process of an agent, even when an agent asked for it.
+                .env_remove(hermes_core::agent_mark::AGENT_MARK_ENV)
+                // The successor answers the messages that came during the restart.
+                .env(hermes_gateway::platforms::telegram::KEEP_WAITING_ENV, "1")
                 .current_dir(&self.folder)
                 .stdin(Stdio::null());
             new_session(&mut command);
@@ -341,7 +389,10 @@ mod deployer {
             .create(true)
             .append(true)
             .open(logs.join("gateway-restart.log"))?;
-        command.stdout(log.try_clone()?).stderr(log);
+        command
+            .env_remove(hermes_core::agent_mark::AGENT_MARK_ENV)
+            .stdout(log.try_clone()?)
+            .stderr(log);
         new_session(&mut command);
         command.spawn()
     }
@@ -441,9 +492,68 @@ mod deployer {
         Ok(true)
     }
 
+    /// Start the bot of `home` as its own process when none runs there. `None`: a bot runs.
+    /// Terminals that start at once take turns at a lock file, and the turn ends when the pid
+    /// file of the new bot exists: the next terminal finds that bot.
+    // The check is per home. Two profiles with one bot token still start two bots;
+    // key the lock by the token if that happens.
+    pub fn start_gateway_if_absent(
+        exe: &Path,
+        args: &[&str],
+        home: &Path,
+        log_limit: hermes_telemetry::LogLimit,
+    ) -> io::Result<Option<u32>> {
+        let logs = home.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        let append = |path: PathBuf| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        };
+        let turn = append(home.join("gateway-start.lock"))?;
+        turn.lock()?;
+        let pid_path = home.join("gateway.pid");
+        let runs = || read_gateway_pid(&pid_path).is_some_and(gateway_pid_is_alive);
+        if runs() {
+            return Ok(None);
+        }
+        let log_path = logs.join("gateway-autostart.log");
+        // The bot writes this file through its stdout, so the size is checked here,
+        // before the bot starts.
+        hermes_telemetry::rotate_log_if_full(&log_path, log_limit)?;
+        let log = hermes_telemetry::open_log(&log_path)?;
+        let mut command = Command::new(exe);
+        command
+            .args(args)
+            .env("HERMES_HOME", home)
+            .env_remove(hermes_core::agent_mark::AGENT_MARK_ENV)
+            // A terminal that runs inside a restarted bot starts a new bot, not a successor.
+            .env_remove(hermes_gateway::platforms::telegram::KEEP_WAITING_ENV)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        new_session(&mut command);
+        let mut child = command.spawn()?;
+        let pid = child.id();
+        while !runs() {
+            if let Some(status) = child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "the gateway ended at once ({status}): see {}",
+                    log_path.display()
+                )));
+            }
+            std::thread::sleep(POLL);
+        }
+        // Reaped when it ends: a zombie still looks alive.
+        std::thread::spawn(move || child.wait());
+        Ok(Some(pid))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        use hermes_telemetry::LogLimit;
         use std::os::unix::fs::PermissionsExt;
 
         #[test]
@@ -462,6 +572,94 @@ mod deployer {
             assert_eq!(args(&["--deploy"]), "--deploy --binary /own");
             assert_eq!(args(&["--binary", "/new"]), "--binary /new");
             assert_eq!(args(&["--binary=/new"]), "--binary=/new");
+        }
+
+        #[test]
+        fn two_terminals_that_start_at_once_get_one_bot() {
+            let home = tempfile::tempdir().unwrap();
+            let script = home.path().join("gateway.sh");
+            // The stand-in takes a moment to write its pid file, as the real bot does.
+            let fake =
+                "sleep 0.2\necho $$ > \"$HERMES_HOME/gateway.pid\"\nwhile :; do sleep 0.05; done\n";
+            std::fs::write(&script, fake).unwrap();
+            let start = || {
+                let args = [script.to_str().unwrap()];
+                start_gateway_if_absent(
+                    Path::new("/bin/sh"),
+                    &args,
+                    home.path(),
+                    LogLimit::default(),
+                )
+                .unwrap()
+            };
+            let (first, second) = std::thread::scope(|scope| {
+                let first = scope.spawn(start);
+                let second = scope.spawn(start);
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            let pid = first
+                .xor(second)
+                .expect("exactly one terminal started the bot");
+            assert_eq!(
+                read_gateway_pid(&home.path().join("gateway.pid")),
+                Some(pid)
+            );
+            assert_eq!(start(), None, "a bot that runs is not started again");
+            // The bot has its own session: the hang-up of the terminal does not reach it.
+            assert_eq!(
+                unsafe { libc::getsid(pid as libc::pid_t) },
+                pid as libc::pid_t
+            );
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+
+            // A bot that ends at once is an error, not a wait without end.
+            let empty = tempfile::tempdir().unwrap();
+            let error = start_gateway_if_absent(
+                Path::new("/bin/false"),
+                &[],
+                empty.path(),
+                LogLimit::default(),
+            );
+            assert!(error
+                .unwrap_err()
+                .to_string()
+                .contains("gateway-autostart.log"));
+        }
+
+        #[test]
+        fn a_full_autostart_log_becomes_a_copy_before_the_bot_starts() {
+            let home = tempfile::tempdir().unwrap();
+            let logs = home.path().join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let log = logs.join("gateway-autostart.log");
+            let limit = LogLimit {
+                max_bytes: 10,
+                copies: 1,
+            };
+            let script = home.path().join("gateway.sh");
+            std::fs::write(&script, "echo new run\n").unwrap();
+            let start = || {
+                let args = [script.to_str().unwrap()];
+                // The stand-in ends at once: the start is an error, the log is written.
+                start_gateway_if_absent(Path::new("/bin/sh"), &args, home.path(), limit)
+                    .unwrap_err();
+            };
+
+            // Below the limit: the new run is added to the old text.
+            std::fs::write(&log, "old\n").unwrap();
+            start();
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "old\nnew run\n");
+
+            // Above the limit: the old text is the copy, the log holds only the new run.
+            start();
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "new run\n");
+            assert_eq!(
+                std::fs::read_to_string(logs.join("gateway-autostart.log.1")).unwrap(),
+                "old\nnew run\n"
+            );
+            // A new log file is readable only by its owner.
+            let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
 
         /// A stand-in for a gateway: it writes its pid file and leaves on SIGUSR1.
@@ -555,6 +753,51 @@ mod deployer {
         fn start_data_without_a_folder_is_refused() {
             let refused = Started::handed_over(std::process::id(), Vec::new());
             assert!(refused.is_err());
+        }
+
+        #[test]
+        fn a_restart_tells_its_successor_to_keep_the_waiting_messages() {
+            let folder = tempfile::tempdir().unwrap();
+            let started = Started {
+                args: ["-c", "printenv HERMES_RS_KEEP_WAITING > kept"]
+                    .iter()
+                    .map(OsString::from)
+                    .collect(),
+                folder: folder.path().to_path_buf(),
+                env: vec![("PATH".into(), std::env::var_os("PATH").unwrap())],
+            };
+
+            let status = started.spawn(Path::new("/bin/sh")).unwrap().wait().unwrap();
+
+            assert!(status.success(), "{status}");
+            let kept = std::fs::read_to_string(folder.path().join("kept")).unwrap();
+            assert_eq!(kept.trim(), "1");
+        }
+
+        #[test]
+        fn a_restart_drops_the_agent_mark_of_its_successor() {
+            let folder = tempfile::tempdir().unwrap();
+            let mark = hermes_core::agent_mark::AGENT_MARK_ENV;
+            let started = Started {
+                args: [
+                    "-c",
+                    "printenv HERMES_AGENT_PROCESS > seen; echo done > ran",
+                ]
+                .iter()
+                .map(OsString::from)
+                .collect(),
+                folder: folder.path().to_path_buf(),
+                env: vec![
+                    ("PATH".into(), std::env::var_os("PATH").unwrap()),
+                    (mark.into(), "1".into()),
+                ],
+            };
+
+            started.spawn(Path::new("/bin/sh")).unwrap().wait().unwrap();
+
+            assert!(folder.path().join("ran").exists());
+            let seen = std::fs::read_to_string(folder.path().join("seen")).unwrap_or_default();
+            assert_eq!(seen.trim(), "", "the successor kept the mark");
         }
 
         #[test]

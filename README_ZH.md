@@ -6,7 +6,7 @@
 
 [Nous Research](https://nousresearch.com) 出品的 [Hermes Agent](https://github.com/NousResearch/hermes-agent) Rust 重写版。
 
-`110,000+ 行 Rust 代码` · `1,428 个测试` · `17 个 crate` · `~16MB 二进制`
+`110,000+ 行 Rust 代码` · `3,600+ 个测试` · `19 个 crate` · `~16MB 二进制`
 
 **[English](./README.md)** · **[中文](./README_ZH.md)** · **[日本語](./README_JA.md)** · **[한국어](./README_KO.md)**
 
@@ -119,12 +119,18 @@ cargo install --git https://github.com/Lumio-Research/hermes-agent-rs hermes-cli
 docker run --rm -it -v ~/.hermes:/root/.hermes ghcr.io/lumio-research/hermes-agent-rs
 ```
 
+## 已知风险
+
+1. **对包装命令点击 "Always Allow" 会放行很大的范围。** 规则记录的是命令行的开头：`bash -c '…'` 记为 `bash`，`sudo -n …` 记为 `sudo`，`env A=1 …` 记为 `env`，`timeout 60 …` 记为 `timeout 60`。此后在该目录中，任何以此开头的命令都不再询问即可执行，子代理和 cron 任务也一样。`approval.deny` 拒绝规则和内置禁令仍然生效。点击按钮前请先看清卡片内容。设置 `approval.allow_permanent: false` 可移除该按钮。
+2. **未设置 `admin_users` 时，机器人的任何获准用户都可以把它切换到任意目录。** `/cd PATH` 会为所有聊天切换机器人的工作目录。`/export NAME` 只会写入 `<home>/exports`。如果不止一人使用机器人，请设置 `admin_users`。
+3. **不解析 Python Hermes 的 `MEDIA:/path` 行。** 这样的行在聊天中保持为普通文本。代理通过 `send_message`（`file` 或 `files`）发送文件。
+
 ## 贡献
 
 欢迎贡献。提交前请运行测试：
 
 ```bash
-cargo test --workspace        # 1,428 个测试
+cargo test --workspace        # 测试
 cargo clippy --workspace      # 代码检查
 cargo fmt --all --check       # 格式检查
 ```
@@ -133,6 +139,6 @@ cargo fmt --all --check       # 格式检查
 
 ## 许可证
 
-MIT — 见 [LICENSE](LICENSE)。
+Unlicense — 见 [LICENSE](LICENSE)。
 
 基于 [Nous Research](https://nousresearch.com) 的 [Hermes Agent](https://github.com/NousResearch/hermes-agent)。

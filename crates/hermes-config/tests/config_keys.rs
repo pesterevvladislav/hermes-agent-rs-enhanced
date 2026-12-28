@@ -47,6 +47,7 @@ fn a_key_that_nothing_reads_is_named_in_a_warning() {
     let (_, log) = load(
         "modle: openai:typo\n\
          _config_version: 12\n\
+         _default_plugins_installed: [some-plugin]\n\
          toolsets: [web]\n\
          agent:\n  max_turns: 5\n  reasoning_effort: low\n\
          approvals:\n  timeout: 10\n\
@@ -60,6 +61,7 @@ fn a_key_that_nothing_reads_is_named_in_a_warning() {
     assert!(log.contains("modle"), "{log}");
     for read in [
         "_config_version",
+        "_default_plugins_installed",
         "toolsets",
         "max_turns",
         "reasoning_effort",

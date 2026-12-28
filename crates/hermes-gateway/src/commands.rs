@@ -153,8 +153,11 @@ pub struct ChatCall {
     pub turn_started: Instant,
     /// The history of the session now.
     pub messages: Vec<Message>,
-    /// The sender is an admin of the platform.
+    /// The sender is a configured admin of the platform.
     pub admin: bool,
+    /// The sender may give the proof of the owner: a configured admin, or with no admin
+    /// configured a user of the `allowed_users` of the config.
+    pub sender_is_admin: bool,
 }
 
 /// A file that a chat command gives to the chat.
@@ -223,6 +226,10 @@ pub trait ChatCommands: Send + Sync {
     /// A turn of the chat ended and its answer is delivered; a turn that the chat interrupted
     /// does not come here.
     async fn after_turn(&self, call: &ChatCall, end: TurnEnd) -> ChatReply;
+
+    /// The chat dropped its turn state: `/new`, `/reset`, or a turn that was interrupted and
+    /// gets no `after_turn`. What a command kept for the answer of that turn is dead.
+    fn drop_turn_state(&self, _session_key: &str) {}
 }
 
 /// The rows of the commands that [`ChatCommands`] of a gateway run (process-wide, like the
