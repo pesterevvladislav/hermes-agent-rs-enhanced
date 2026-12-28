@@ -2,12 +2,31 @@
 
 Rust로 만든 AI 에이전트입니다. 파일을 수정하고, 명령을 실행하고, 웹을 검색하고, 브라우저를 다룹니다. 작업은 터미널, Telegram 또는 HTTP로 맡길 수 있습니다.
 
-Rust가 필요하며, Claude 또는 Codex 구독, API 키, Ollama 중 하나도 있어야 합니다. 저장소의 루트에서 다음 명령을 실행하세요.
+Claude 또는 Codex 구독, API 키, Ollama 중 하나가 필요합니다. 명령 하나로 에이전트를 설치하세요.
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+새 터미널을 여세요. 그런 다음 모델을 연결하고 에이전트를 시작하세요.
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[사용자 가이드](docs/userguide/ko/README.md)** · [권한과 위험](docs/userguide/ko/permissions.md)

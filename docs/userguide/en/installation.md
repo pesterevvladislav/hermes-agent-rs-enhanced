@@ -2,6 +2,37 @@
 
 This page shows how to build Hermes, start the first chat and keep the settings apart from Python Hermes.
 
+## Install with one command
+
+The installer needs no administrator rights. It adds the command `hermes-rs` for the current user and keeps the settings in `~/.hermes-rs`.
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Open a new terminal. Then connect a model and start the agent:
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+You need the next two sections only if you build the program from the source code.
+
 ## Build and start
 
 You need Git, Rust and Cargo. Run these commands in the root of the repository:

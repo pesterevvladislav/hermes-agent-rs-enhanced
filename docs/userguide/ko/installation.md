@@ -2,6 +2,37 @@
 
 이 페이지에서는 Hermes를 빌드하고, 첫 대화를 시작하고, 설정을 Python Hermes와 분리하는 방법을 설명합니다.
 
+## 명령 하나로 설치
+
+설치 프로그램에는 관리자 권한이 필요하지 않습니다. 현재 사용자용 `hermes-rs` 명령을 추가하고 설정을 `~/.hermes-rs`에 저장합니다.
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+새 터미널을 여세요. 그런 다음 모델을 연결하고 에이전트를 시작하세요.
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+다음 두 절은 소스 코드에서 프로그램을 빌드할 때만 필요합니다.
+
 ## 빌드와 시작
 
 Git, Rust, Cargo가 필요합니다. 저장소의 루트에서 다음 명령을 실행하세요.

@@ -4,14 +4,37 @@
 
 وكيل ذكاء اصطناعي بلغة Rust. يعدّل الملفات وينفّذ الأوامر ويبحث في الويب ويستخدم المتصفح. كلّفه بمهمة من الطرفية أو Telegram أو عبر HTTP.
 
-يلزمك Rust واشتراك Claude أو Codex أو مفتاح API أو Ollama. نفّذ في جذر المستودع:
+يلزمك اشتراك Claude أو Codex أو مفتاح API أو Ollama. ثبّت الوكيل بأمر واحد.
+
+</div>
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+<div dir="rtl">
+
+افتح طرفية جديدة. ثم اربط نموذجًا وشغّل الوكيل:
 
 </div>
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+hermes-rs setup
+hermes-rs
 ```
 
 <div dir="rtl">

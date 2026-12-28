@@ -2,6 +2,37 @@
 
 このページでは、Hermesをビルドして最初のチャットを始める方法と、Python Hermesと設定を分ける方法を説明します。
 
+## コマンド1つでインストール
+
+インストーラーに管理者権限は必要ありません。現在のユーザー用に `hermes-rs` コマンドを追加し、設定を `~/.hermes-rs` に保存します。
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+新しいターミナルを開きます。次に、モデルを接続してエージェントを起動します。
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+次の2つのセクションは、ソースコードからビルドする場合にだけ必要です。
+
 ## ビルドと起動
 
 Git、Rust、Cargoが必要です。リポジトリのルートで次のコマンドを実行します。

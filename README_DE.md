@@ -2,12 +2,31 @@
 
 KI-Agent in Rust. Er ändert Dateien, führt Befehle aus, sucht im Web und bedient einen Browser. Aufgaben erhält er im Terminal, per Telegram oder HTTP.
 
-Nötig sind Rust und ein Claude- oder Codex-Abo, ein API-Schlüssel oder Ollama. Im Stammordner des Repositorys:
+Nötig ist ein Claude- oder Codex-Abo, ein API-Schlüssel oder Ollama. Ein Befehl installiert den Agenten.
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Danach ein neues Terminal öffnen, ein Modell verbinden und den Agenten starten:
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[Handbuch](docs/userguide/de/README.md)** · [Berechtigungen und Risiken](docs/userguide/de/permissions.md)

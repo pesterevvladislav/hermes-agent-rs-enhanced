@@ -2,6 +2,37 @@
 
 Bu sayfa Hermes'i nasıl derleyeceğinizi, ilk sohbeti nasıl başlatacağınızı ve ayarları Python Hermes'ten nasıl ayrı tutacağınızı gösterir.
 
+## Tek komutla kurulum
+
+Kurulum programı yönetici izni gerektirmez. Geçerli kullanıcı için `hermes-rs` komutunu ekler ve ayarları `~/.hermes-rs` klasöründe tutar.
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Yeni bir terminal açın. Ardından bir model bağlayın ve ajanı başlatın:
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+Sonraki iki bölüm yalnızca programı kaynak koddan derliyorsanız gerekir.
+
 ## Derleme ve başlatma
 
 Git, Rust ve Cargo gerekir. Şu komutları deponun kök klasöründe çalıştırın:

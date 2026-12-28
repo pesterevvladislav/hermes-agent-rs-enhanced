@@ -2,12 +2,31 @@
 
 用 Rust 编写的 AI 代理。它能修改文件、运行命令、搜索网页，还能操作浏览器。你可以在终端、Telegram 或通过 HTTP 给它布置任务。
 
-你需要 Rust，以及以下三者之一：Claude 或 Codex 订阅、API 密钥、Ollama。在仓库根目录运行：
+你需要以下三者之一：Claude 或 Codex 订阅、API 密钥、Ollama。一条命令即可安装代理。
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+打开一个新终端。然后连接模型并启动代理：
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[用户指南](docs/userguide/zh-CN/README.md)** · [权限与风险](docs/userguide/zh-CN/permissions.md)

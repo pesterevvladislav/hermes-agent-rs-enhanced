@@ -2,6 +2,37 @@
 
 Здесь описано, как собрать Hermes, открыть первый чат и не смешать настройки с Python Hermes.
 
+## Установите одной командой
+
+Установщику не нужны права администратора. Он добавляет команду `hermes-rs` для текущего пользователя и хранит настройки в `~/.hermes-rs`.
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Откройте новый терминал. Затем подключите модель и запустите агента:
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+Следующие два раздела нужны, только если вы собираете программу из исходного кода.
+
 ## Соберите и запустите
 
 Нужны Git, Rust и Cargo. Выполните команды в корне репозитория:

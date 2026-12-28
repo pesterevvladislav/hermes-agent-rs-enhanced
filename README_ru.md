@@ -2,12 +2,31 @@
 
 ИИ-агент на Rust. Он меняет файлы, запускает команды, ищет в интернете и работает с браузером. Задачу можно дать в терминале, в Telegram или по HTTP.
 
-Нужны Rust и подписка Claude или Codex, ключ API или Ollama. В корне репозитория выполните:
+Нужна подписка Claude или Codex, ключ API или Ollama. Установите агента одной командой.
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Откройте новый терминал. Затем подключите модель и запустите агента:
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[Руководство](docs/userguide/ru/README.md)** · [Разрешения и риски](docs/userguide/ru/permissions.md)

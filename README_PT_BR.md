@@ -2,12 +2,31 @@
 
 Agente de IA escrito em Rust. Ele altera arquivos, executa comandos, pesquisa na web e usa o navegador. Passe uma tarefa pelo terminal, pelo Telegram ou por HTTP.
 
-Requer Rust e uma assinatura do Claude ou do Codex, uma chave de API ou o Ollama. Na raiz do repositório:
+Requer uma assinatura do Claude ou do Codex, uma chave de API ou o Ollama. Instale o agente com um único comando.
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Abra um novo terminal. Depois, conecte um modelo e inicie o agente:
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[Guia](docs/userguide/pt-BR/README.md)** · [Permissões e riscos](docs/userguide/pt-BR/permissions.md)

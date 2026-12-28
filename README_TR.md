@@ -2,12 +2,31 @@
 
 Rust ile yazılmış yapay zekâ ajanı. Dosya düzenler, komut çalıştırır, web'de arama yapar, tarayıcı kullanır. Görevi terminalden, Telegram'dan veya HTTP ile verin.
 
-Rust'ın yanında Claude veya Codex aboneliği, API anahtarı ya da Ollama gerekir. Deponun kök klasöründe:
+Claude veya Codex aboneliği, API anahtarı ya da Ollama gerekir. Ajanı tek komutla kurun.
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Yeni bir terminal açın. Ardından bir model bağlayın ve ajanı başlatın:
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[Kılavuz](docs/userguide/tr/README.md)** · [İzinler ve riskler](docs/userguide/tr/permissions.md)

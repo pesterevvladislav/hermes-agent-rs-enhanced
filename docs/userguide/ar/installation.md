@@ -4,6 +4,45 @@
 
 تشرح هذه الصفحة كيف تبني Hermes، وتبدأ أول محادثة، وتفصل إعداداته عن إعدادات نسخة Python من Hermes.
 
+## التثبيت بأمر واحد
+
+لا يحتاج برنامج التثبيت إلى صلاحيات المسؤول. يضيف الأمر `hermes-rs` للمستخدم الحالي ويحفظ الإعدادات في `~/.hermes-rs`.
+
+</div>
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+<div dir="rtl">
+
+افتح طرفية جديدة. ثم اربط نموذجًا وشغّل الوكيل:
+
+</div>
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+<div dir="rtl">
+
+تحتاج إلى القسمين التاليين فقط إذا كنت تبني البرنامج من الشيفرة المصدرية.
+
 ## البناء والتشغيل
 
 تحتاج إلى Git وRust وCargo. نفّذ هذه الأوامر في المجلد الجذر للمستودع:

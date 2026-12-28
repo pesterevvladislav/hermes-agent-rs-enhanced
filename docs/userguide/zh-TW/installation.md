@@ -2,6 +2,37 @@
 
 本頁說明如何建置 Hermes、開始第一次對話，並讓設定與 Python 版 Hermes 分開。
 
+## 一行指令安裝
+
+安裝程式不需要系統管理員權限。它會為目前的使用者加入 `hermes-rs` 指令，並把設定存放在 `~/.hermes-rs`。
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+開啟新的終端機。接著連接模型並啟動代理：
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+只有從原始碼建置程式時，才需要後面兩節。
+
 ## 建置與啟動
 
 你需要 Git、Rust 和 Cargo。請在儲存庫的根目錄執行這些指令：

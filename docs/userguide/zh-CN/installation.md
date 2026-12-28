@@ -2,6 +2,37 @@
 
 本页介绍如何构建 Hermes、开始第一次对话，以及如何让它的设置与 Python 版 Hermes 互不干扰。
 
+## 一条命令安装
+
+安装程序不需要管理员权限。它为当前用户添加 `hermes-rs` 命令，并把设置保存在 `~/.hermes-rs`。
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+打开一个新终端。然后连接模型并启动代理：
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+只有从源代码构建程序时，才需要后面两节。
+
 ## 构建并启动
 
 你需要 Git、Rust 和 Cargo。在仓库根目录运行以下命令：

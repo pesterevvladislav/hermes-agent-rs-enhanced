@@ -2,6 +2,37 @@
 
 Questa pagina mostra come compilare Hermes, avviare la prima chat e tenere le impostazioni separate da quelle di Hermes Python.
 
+## Installa con un solo comando
+
+Il programma di installazione non richiede diritti di amministratore. Aggiunge il comando `hermes-rs` per l'utente corrente e tiene le impostazioni in `~/.hermes-rs`.
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Apri un nuovo terminale. Poi collega un modello e avvia l'agente:
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+Le due sezioni successive servono solo se compili il programma dal codice sorgente.
+
 ## Compila e avvia
 
 Ti servono Git, Rust e Cargo. Esegui questi comandi nella radice del repository:

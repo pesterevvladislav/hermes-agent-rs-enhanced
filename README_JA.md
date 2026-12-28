@@ -2,12 +2,31 @@
 
 Rustで書かれたAIエージェントです。ファイルの編集、コマンドの実行、Web検索、ブラウザの操作ができます。タスクは、ターミナル、Telegram、HTTPのいずれかで渡します。
 
-Rustのほかに、ClaudeまたはCodexのサブスクリプション、APIキー、Ollamaのいずれかが必要です。リポジトリのルートで次のコマンドを実行します。
+ClaudeまたはCodexのサブスクリプション、APIキー、Ollamaのいずれかが必要です。コマンド1つでエージェントをインストールできます。
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+新しいターミナルを開きます。次に、モデルを接続してエージェントを起動します。
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[ユーザーガイド](docs/userguide/ja/README.md)** · [権限とリスク](docs/userguide/ja/permissions.md)

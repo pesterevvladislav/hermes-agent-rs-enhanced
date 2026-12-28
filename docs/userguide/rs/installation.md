@@ -2,6 +2,37 @@
 
 Na ovoj stranici je opisano kako da kompajlirate Hermes, započnete prvi razgovor i odvojite podešavanja od Python Hermesa.
 
+## Instalacija jednom komandom
+
+Instalacionom programu nisu potrebna administratorska prava. On dodaje komandu `hermes-rs` za trenutnog korisnika i čuva podešavanja u `~/.hermes-rs`.
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Otvorite novi terminal. Zatim povežite model i pokrenite agenta:
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+Sledeća dva odeljka su vam potrebna samo ako kompajlirate program iz izvornog koda.
+
 ## Kompajliranje i pokretanje
 
 Potrebni su vam Git, Rust i Cargo. Pokrenite ove komande u korenskom direktorijumu repozitorijuma:

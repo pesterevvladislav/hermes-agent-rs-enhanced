@@ -2,12 +2,31 @@
 
 AI agent napisan u Rustu. Menja fajlove, pokreće komande, pretražuje veb i koristi pregledač. Zadatke mu dajete u terminalu, u Telegramu ili preko HTTP-a.
 
-Potrebni su Rust i pretplata na Claude ili Codex, API ključ ili Ollama. U korenskom direktorijumu repozitorijuma pokrenite:
+Potrebna je pretplata na Claude ili Codex, API ključ ili Ollama. Instalirajte agenta jednom komandom.
+
+**Linux**
 
 ```bash
-cargo build -p hermes-cli
-scripts/hermes setup
-scripts/hermes
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Otvorite novi terminal. Zatim povežite model i pokrenite agenta:
+
+```bash
+hermes-rs setup
+hermes-rs
 ```
 
 **[Uputstvo](docs/userguide/rs/README.md)** · [Dozvole i rizici](docs/userguide/rs/permissions.md)

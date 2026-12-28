@@ -2,6 +2,37 @@
 
 Cette page montre comment compiler Hermes, ouvrir la première conversation et séparer ses réglages de ceux de Hermes en Python.
 
+## Installer avec une seule commande
+
+Le programme d’installation ne demande pas de droits d’administrateur. Il ajoute la commande `hermes-rs` pour l’utilisateur actuel et garde les réglages dans `~/.hermes-rs`.
+
+**Linux**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**macOS**
+
+```bash
+curl -fsSL https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/pesterevvladislav/hermes-agent-rs-enhanced/releases/latest/download/install.ps1 | iex
+```
+
+Ouvrez un nouveau terminal. Connectez ensuite un modèle et lancez l’agent&nbsp;:
+
+```bash
+hermes-rs setup
+hermes-rs
+```
+
+Les deux sections suivantes ne servent que si vous compilez le programme à partir du code source.
+
 ## Compiler et lancer
 
 Il vous faut Git, Rust et Cargo. Exécutez ces commandes à la racine du dépôt&nbsp;:
